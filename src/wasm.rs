@@ -1881,6 +1881,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             log.declare(tool.name(), effect);
         }
     }
+    let recovery = Arc::new(tools::Recovery::new(&config.tools));
     shared.extend(tools::tools(config.tools));
     #[cfg(not(nanocode_gates_only))]
     if config.log_query {
@@ -2052,6 +2053,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
             let builder = tools
                 .into_builder()
+                .tool_recovery(recovery.clone())
                 .effect_gate(log.gate())
                 .tool_settings(settings);
             match config.cell_yield_ms {
