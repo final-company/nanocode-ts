@@ -1,6 +1,9 @@
 name: release
 
+# Upstream releases by hand; the fork releases every push to final (FORK.md).
 on:
+  push:
+    branches: [final]
   workflow_dispatch:
 
 permissions: {}
@@ -12,7 +15,7 @@ concurrency:
 jobs:
   release:
     name: Release
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/final'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     permissions:
@@ -35,9 +38,9 @@ jobs:
           print=$(node scripts/wasm.mjs)
           echo "fingerprint=$print" >> "$GITHUB_OUTPUT"
           echo "sdk=$(jq -r .revision sdk-revision.json)" >> "$GITHUB_OUTPUT"
-          head=$(git ls-remote origin refs/heads/master | cut -f1)
+          head=$(git ls-remote origin refs/heads/final | cut -f1)
           if [ "$head" != "$GITHUB_SHA" ]; then
-            echo "::notice::master moved to $head, which its own run releases"
+            echo "::notice::final moved to $head, which its own run releases"
             echo "release=false" >> "$GITHUB_OUTPUT"
           elif gh release view "build-${GITHUB_SHA::7}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "::notice::build-${GITHUB_SHA::7} already exists"
@@ -84,6 +87,8 @@ jobs:
 
       - if: steps.plan.outputs.release == 'true'
         working-directory: nanocode-ts
+        env:
+          RELEASE_BRANCH: final
         run: node scripts/release.mjs
 
       - if: "!cancelled() && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'"
