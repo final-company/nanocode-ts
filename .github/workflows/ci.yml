@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches-ignore: [master]
+    branches-ignore: [final]
   workflow_call:
   workflow_dispatch:
 
@@ -10,7 +10,7 @@ permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/final' }}
 
 jobs:
   check:
