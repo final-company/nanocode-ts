@@ -62,6 +62,14 @@ jobs:
           ref: ${{ steps.plan.outputs.sdk }}
           repository: nanocodexyz/nanocode
 
+      # FORK.md: the SDK changes this fork carries until upstream takes them.
+      - if: steps.plan.outputs.release == 'true' && steps.plan.outputs.wasm == 'true'
+        name: Apply SDK patches
+        run: |
+          for patch in nanocode-ts/patches/nanocode/*.patch; do
+            git -C nanocodex apply "$GITHUB_WORKSPACE/$patch"
+          done
+
       - if: steps.plan.outputs.release == 'true' && steps.plan.outputs.wasm == 'true'
         working-directory: nanocode-ts
         run: |
