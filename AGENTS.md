@@ -228,6 +228,7 @@ Applies to this file, interface copy, and commit messages.
 - `npm run check` runs `vp check --fix` for formatting and lint. `npm run check:types` runs `tsc` for every platform tsconfig.
 - `node scripts/wasm.mjs` prints the WebAssembly fingerprint. `node scripts/publish-wasm.mjs` writes or uploads its release asset.
 - `node scripts/release.mjs` publishes the pushed `HEAD` as the release `build-<short commit>`: it builds and uploads the WebAssembly release first when its fingerprint has none, then checks the types and packs the package.
+- Before tagging a release that gakonst/swarms will pin, pin the packed `nanocode-ts-<short commit>.tgz` in a Swarms checkout as `file:` with `src/shared/Connect.ts` naming `build-<short commit>`, and run `SWARMS_DST_PRERELEASE=1 pnpm dst` there; once `node scripts/release.mjs` has published it, pin the release URL and run `pnpm dst` again without the flag.
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` check Rust.
 
 ## Local reference checks
