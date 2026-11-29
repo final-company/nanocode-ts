@@ -1293,8 +1293,6 @@ fn antigravity_harness(
             notice: None,
         })
         .sender(Arc::new(transport::WorkerTransport::ANTIGRAVITY))
-        .files(Arc::new(workspace::HostFiles))
-        .shell(Arc::new(workspace::HostShell))
         .model(model.as_str());
     Ok(match workspace {
         Some(root) => harness.app_data(
