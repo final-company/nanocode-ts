@@ -1470,7 +1470,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             )
         })
         .transpose()?;
-    let claude_only = claude.is_some() && codex.is_none();
     let hedging = hedging(&config.hedge)?;
     let claude_search_tokens = claude.as_ref().map(|endpoint| endpoint.max_tokens);
     let escalation = config
@@ -1596,7 +1595,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let executors = CodeModeExecutors::new();
     let hand_tools = Arc::new(remote::ToolSelections::new(
         config.hand_tools.unwrap_or_default(),
-        matches!(config.codex_orchestration, CodexOrchestration::Jobs),
         claude_direct,
         config.headless,
     ));
@@ -1772,7 +1770,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         )?));
     }
     if let Some(harness) = codex {
-        let jobs = matches!(config.codex_orchestration, CodexOrchestration::Jobs);
         let hosted_search =
             codex_hosted_search && config.web_search.enabled(Provider::Codex) && !host_search[1];
         builder = builder.openai(
@@ -1784,12 +1781,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 .into_builder()
                 .web_search(hosted_search)
                 .build()
-                .map_err(configuration)?
-                .with_background_jobs(jobs),
+                .map_err(configuration)?,
             ),
         );
     }
-    if !config.subagents.unwrap_or(!(single_hand && claude_only)) {
+    if !config.subagents.unwrap_or(true) {
         builder = builder.without_subagents();
     } else if config.remote_children {
         builder = builder.child_host(children::HostChildren);

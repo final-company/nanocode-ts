@@ -67,12 +67,11 @@ pub struct ToolSelection {
 
 pub struct ToolSelections(HashMap<String, ToolSelection>);
 
-const CODEX_SHELL_TOOLS: [&str; 3] = ["exec_command", "write_stdin", "apply_patch"];
+const CODEX_HAND_TOOLS: [&str; 4] = ["apply_patch", "exec_command", "view_image", "write_stdin"];
 
 impl ToolSelections {
     pub fn new(
         mut selections: HashMap<String, ToolSelection>,
-        jobs: bool,
         claude_direct: bool,
         headless: bool,
     ) -> Self {
@@ -81,7 +80,7 @@ impl ToolSelections {
                 .entry("claude".to_owned())
                 .or_insert_with(|| ToolSelection {
                     include: None,
-                    exclude: CODEX_SHELL_TOOLS
+                    exclude: CODEX_HAND_TOOLS
                         .iter()
                         .map(|name| (*name).to_owned())
                         .collect(),
@@ -109,20 +108,15 @@ impl ToolSelections {
                     .map(|name| (*name).to_owned())
                     .collect(),
             });
-        for backend in ["claude", "codex"] {
-            if backend == "codex" && jobs {
-                continue;
-            }
-            selections
-                .entry(backend.to_owned())
-                .or_default()
-                .exclude
-                .extend(
-                    nanocode::process::JOB_TOOLS
-                        .iter()
-                        .map(|name| (*name).to_owned()),
-                );
-        }
+        selections
+            .entry("claude".to_owned())
+            .or_default()
+            .exclude
+            .extend(
+                nanocode::process::JOB_TOOLS
+                    .iter()
+                    .map(|name| (*name).to_owned()),
+            );
         Self(selections)
     }
 }
