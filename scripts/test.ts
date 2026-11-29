@@ -89,6 +89,7 @@ try {
         'test/bash-jq.test.ts',
         'test/board*.test.ts',
         'test/session-lifecycle.test.ts',
+        'test/session-reads.test.ts',
         'test/test-fixtures.test.ts',
       ],
       {
