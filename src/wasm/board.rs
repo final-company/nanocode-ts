@@ -104,6 +104,25 @@ impl Verifier for Trusted {
 }
 
 pub(crate) async fn execute(request: Request) -> Result<Value, String> {
+    answer(request).await.map(canonical)
+}
+
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut fields = fields
+                .into_iter()
+                .map(|(key, value)| (key, canonical(value)))
+                .collect::<Vec<_>>();
+            fields.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(fields.into_iter().collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonical).collect()),
+        value => value,
+    }
+}
+
+async fn answer(request: Request) -> Result<Value, String> {
     match request {
         Request::Checkpoint { board } => {
             let mut boards = take(board)?;
