@@ -45,7 +45,7 @@ use nanocode::{
         Submitted, TurnInbox, TurnRecord, TurnState,
     },
     tool_contract::{Tool, ToolCollection},
-    turnlog::{Effects, OneLog, Policy},
+    turnlog::{CHILD_SCOPE_CHARS, Effects, OneLog, Policy},
 };
 use nanocode_code_mode::remote::PLACEMENT_INSTRUCTIONS;
 use serde::{Deserialize, Serialize};
@@ -1028,16 +1028,26 @@ async fn fire_root_region(client: &ClaudeClient, session: &str) {
     }
 }
 
+const SEQ_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+
 async fn log(scope: &str) -> Result<Arc<Log>, String> {
     if let Some(log) = LOGS.with_borrow(|logs| logs.get(scope).cloned()) {
         return Ok(log);
     }
+    let max_row_bytes = store::value_limit()
+        .map(|limit| {
+            let key = scope.len().max(CHILD_SCOPE_CHARS) + SEQ_DIGITS;
+            limit.checked_sub(key).ok_or_else(|| {
+                format!("thread {scope} leaves no room for a turn log row under the host's {limit}-byte row limit")
+            })
+        })
+        .transpose()?;
     let over = OneLog::over(
         threads::threads().await.map_err(text)?,
         scope,
         &Policy {
             effects: Effects::default(),
-            max_row_bytes: store::value_limit(),
+            max_row_bytes,
             restarts: RESTARTS.get().unwrap_or(u64::MAX),
             retain_finished: RETAIN_FINISHED.get(),
             snapshot_ratio: 2,

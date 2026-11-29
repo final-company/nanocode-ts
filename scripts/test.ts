@@ -91,6 +91,7 @@ try {
         'test/cloudflare-transport.test.ts',
         'test/session-lifecycle.test.ts',
         'test/session-reads.test.ts',
+        'test/session-writes.test.ts',
         'test/test-fixtures.test.ts',
       ],
       {

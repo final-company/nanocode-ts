@@ -4730,7 +4730,8 @@ ${input.request_id}`
       const claimed = index < 0 ? undefined : heads.splice(index, 1)[0]
       if (!claimed) this.dropModelHeads(scope)
       const id = claimed?.id ?? crypto.randomUUID()
-      const written = claimed !== undefined || header.length + body.byteLength <= valueLimit
+      const written =
+        claimed !== undefined || Sql.bytes([scope, id, header]) + body.byteLength <= valueLimit
       if (claimed) this.counts.model_head_claims++
       else if (written) {
         this.ctx.storage.sql.exec(

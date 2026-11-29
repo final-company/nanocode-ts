@@ -15,16 +15,26 @@ export function create(storage: Sql.Storage, options: create.Options = {}): Cont
           [...storage.sql.exec('SELECT 1 FROM blob_parts WHERE key = ? LIMIT 1', key).raw()].length
         )
           return
+
+        const keyed = Sql.bytes([key, 0])
+        const room = partBytes - keyed
+        if (room <= 0)
+          throw new Sql.TooLargeError({
+            bytes: keyed,
+            max: partBytes,
+            query: 'INSERT INTO blob_parts',
+          })
+
         for (
           let offset = 0, part = 0;
           offset < bytes.length || part === 0;
-          offset += partBytes, part++
+          offset += room, part++
         ) {
           storage.sql.exec(
             'INSERT INTO blob_parts (key, part, bytes) VALUES (?, ?, ?)',
             key,
             part,
-            bytes.slice(offset, offset + partBytes).buffer,
+            bytes.slice(offset, offset + room).buffer,
           )
         }
       })

@@ -34,6 +34,18 @@ export type Host = Contracts.SqlHost & {
 
 export const valueLimitBytes = 8_388_608
 
+const integerBytes = BigInt64Array.BYTES_PER_ELEMENT
+
+export function bytes(values: readonly Contracts.SqlValue[]): number {
+  let total = 0
+  for (const value of values) {
+    if (typeof value === 'string') total += new TextEncoder().encode(value).length
+    else if (value instanceof ArrayBuffer) total += value.byteLength
+    else if (typeof value === 'number') total += integerBytes
+  }
+  return total
+}
+
 export function create(storage: Storage, options: create.Options = {}): Host {
   const valueLimit = options.valueLimit ?? valueLimitBytes
   if (!Number.isSafeInteger(valueLimit) || valueLimit <= 0)
@@ -43,20 +55,18 @@ export function create(storage: Storage, options: create.Options = {}): Host {
     storage,
     transaction(kind, operation, statements, access = 'write') {
       for (const [query, ...values] of statements) {
-        for (const value of values) {
-          const bytes =
+        let most = 0
+        for (const value of values)
+          most +=
             typeof value === 'string'
-              ? value.length * 3 <= valueLimit
-                ? 0
-                : new TextEncoder().encode(value).length
+              ? value.length * 3
               : value instanceof ArrayBuffer
                 ? value.byteLength
-                : 0
-          if (bytes > valueLimit)
-            throw new Error(
-              `a bound value of ${bytes} bytes exceeds the host's ${valueLimit}-byte SQL value limit: ${query.slice(0, 80)}`,
-            )
-        }
+                : integerBytes
+        if (most <= valueLimit) continue
+
+        const bound = bytes(values)
+        if (bound > valueLimit) throw new TooLargeError({ bytes: bound, max: valueLimit, query })
       }
 
       const started = performance.now()
@@ -93,4 +103,23 @@ export declare namespace create {
     observe?: ((observation: Observation) => void) | undefined
     valueLimit?: number | undefined
   }
+}
+
+export class TooLargeError extends Error {
+  readonly bytes: number
+  readonly max: number
+
+  override name = 'Sql.TooLargeError'
+
+  constructor(options: TooLargeError.Options) {
+    super(
+      `a statement binding ${options.bytes} bytes exceeds the host's ${options.max}-byte SQL row limit: ${options.query.slice(0, 80)}`,
+    )
+    this.bytes = options.bytes
+    this.max = options.max
+  }
+}
+
+export declare namespace TooLargeError {
+  type Options = { bytes: number; max: number; query: string }
 }

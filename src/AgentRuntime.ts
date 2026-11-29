@@ -904,7 +904,8 @@ async function create(
       const fits =
         region.put &&
         body !== undefined &&
-        (state.sql.value_limit === undefined || body.byteLength <= state.sql.value_limit)
+        (state.sql.value_limit === undefined ||
+          state.encoder.encode(region.session_id).length + body.byteLength <= state.sql.value_limit)
       if (region.put && !fits) state.counters.root_regions_dropped++
       return [
         ...statements,
