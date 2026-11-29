@@ -88,6 +88,7 @@ try {
         ...process.argv.slice(2),
         'test/bash-jq.test.ts',
         'test/board*.test.ts',
+        'test/cloudflare-transport.test.ts',
         'test/session-lifecycle.test.ts',
         'test/session-reads.test.ts',
         'test/test-fixtures.test.ts',

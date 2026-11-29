@@ -20,6 +20,37 @@ export type Model = {
   web_search?: boolean
 }
 
+export class ReconnectExhaustedError extends Error {
+  readonly attempts: number
+  readonly reason: 'attempts' | 'deadline' | 'reposts'
+  readonly reposts: number
+  readonly turnId: string
+  readonly waitedMs: number
+
+  override readonly name = 'Transport.ReconnectExhaustedError'
+
+  constructor(options: ReconnectExhaustedError.Options) {
+    super(
+      `turn ${options.turnId} stopped reconnecting at its ${options.reason} bound after ${options.attempts} attempts, ${options.reposts} reposts and ${options.waitedMs} ms`,
+    )
+    this.attempts = options.attempts
+    this.reason = options.reason
+    this.reposts = options.reposts
+    this.turnId = options.turnId
+    this.waitedMs = options.waitedMs
+  }
+}
+
+export declare namespace ReconnectExhaustedError {
+  type Options = {
+    attempts: number
+    reason: 'attempts' | 'deadline' | 'reposts'
+    reposts: number
+    turnId: string
+    waitedMs: number
+  }
+}
+
 type Sink = {
   push(event: LiveEvent.LiveEvent): void
   note(kind: Transcript.EntryKind, text: string): void
@@ -32,7 +63,17 @@ function identifier(prefix: string): string {
 
 export function create(options: create.Options): create.ReturnType {
   const base = options.url ?? ''
+  const ceilingMs = 15_000
   const reconnectMs = options.reconnectMs ?? 1000
+  if (!(reconnectMs > 0)) throw new RangeError('reconnectMs must be positive')
+
+  const backoff = [reconnectMs]
+  while (backoff.at(-1)! < ceilingMs) backoff.push(Math.min(backoff.at(-1)! * 2, ceilingMs))
+  const bound = options.reconnect ?? {
+    attempts: backoff.length,
+    deadlineMs: backoff.reduce((sum, ms) => sum + ms, 0),
+  }
+
   const warmMs = options.warmMs ?? 10_000
   let state: Session = options.session?.load() ?? {}
   let warmed: string | undefined
@@ -115,6 +156,32 @@ export function create(options: create.Options): create.ReturnType {
     return settled || Boolean(signal?.aborted)
   }
 
+  const request = async (url: string, init: RequestInit, ms: number, signal?: AbortSignal) => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), Math.max(0, ms))
+
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      })
+    } catch {
+      return undefined
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const missing = async (response: Response | undefined) => {
+    if (response?.status !== 404) {
+      void response?.body?.cancel().catch(() => undefined)
+      return false
+    }
+
+    const answer = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined
+    return answer?.error === 'request not found'
+  }
+
   const reconnect = async (
     requestId: string,
     sink: Sink,
@@ -122,43 +189,78 @@ export function create(options: create.Options): create.ReturnType {
     signal?: AbortSignal,
     body?: string,
   ) => {
+    let attempts = 0
     let delay = reconnectMs
+    let reposts = 0
+    let since = performance.now()
+
+    const left = () => bound.deadlineMs - (performance.now() - since)
+    const exhausted = (reason: ReconnectExhaustedError['reason']) =>
+      new ReconnectExhaustedError({
+        attempts,
+        reason,
+        reposts,
+        turnId: requestId,
+        waitedMs: Math.round(performance.now() - since),
+      })
+
     while (!signal?.aborted) {
-      const known = await fetch(path(`turns/${encodeURIComponent(requestId)}`, session), {
-        headers: headers(),
-        signal,
-      }).catch(() => undefined)
-      void known?.body?.cancel().catch(() => undefined)
-      if (known?.status === 404 && body === undefined) {
+      if (left() <= 0) throw exhausted('deadline')
+      if (attempts >= bound.attempts) throw exhausted('attempts')
+      attempts += 1
+
+      const absent = await missing(
+        await request(
+          path(`turns/${encodeURIComponent(requestId)}`, session),
+          { headers: headers() },
+          left(),
+          signal,
+        ),
+      )
+      if (signal?.aborted) return
+      if (absent && body === undefined) {
         sink.note('error', 'The session object reset before it saved this turn. Send it again.')
         return
       }
-      const response = await (
-        known?.status === 404
-          ? fetch(path(`turns?live=1&after=${session.cursor ?? 0}`, session), {
+      if (absent && reposts >= bound.attempts) throw exhausted('reposts')
+      if (absent) reposts += 1
+
+      const cursor = session.cursor
+      const response = await (absent
+        ? request(
+            path(`turns?live=1&after=${session.cursor ?? 0}`, session),
+            {
               method: 'POST',
               headers: headers({ accept: 'text/event-stream', 'content-type': 'application/json' }),
               body,
-              signal,
-            })
-          : fetch(path(`events?live=1&after=${session.cursor ?? 0}`, session), {
-              headers: headers({ accept: 'text/event-stream' }),
-              signal,
-            })
-      ).catch(() => undefined)
+            },
+            left(),
+            signal,
+          )
+        : request(
+            path(`events?live=1&after=${session.cursor ?? 0}`, session),
+            { headers: headers({ accept: 'text/event-stream' }) },
+            left(),
+            signal,
+          ))
       if (
         response &&
         (response.status === 408 || response.status === 429 || response.status >= 500)
       ) {
         const after = Number(response.headers.get('retry-after'))
         void response.body?.cancel().catch(() => undefined)
-        await pause(signal, after > 0 ? after * 1000 : delay)
-        delay = Math.min(delay * 2, 15_000)
+        await pause(signal, Math.max(0, Math.min(after > 0 ? after * 1000 : delay, left())))
+        delay = Math.min(delay * 2, ceilingMs)
         continue
       }
       if (response && (await follow(response, requestId, sink, session, signal, true))) return
-      delay = response ? reconnectMs : Math.min(delay * 2, 15_000)
-      await pause(signal, delay)
+
+      if (session.cursor !== cursor) {
+        attempts = 0
+        delay = reconnectMs
+        since = performance.now()
+      } else delay = Math.min(delay * 2, ceilingMs)
+      await pause(signal, Math.max(0, Math.min(delay, left())))
     }
   }
 
@@ -446,6 +548,7 @@ export declare namespace create {
     hand?(session: string, signal?: AbortSignal): Promise<string | undefined>
     headers?(): Record<string, string>
     model(): Model
+    reconnect?: { attempts: number; deadlineMs: number } | undefined
     reconnectMs?: number
     session?: { load(): Session; save(session: Session): void }
     url?: string
