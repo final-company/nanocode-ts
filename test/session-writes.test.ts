@@ -161,6 +161,45 @@ async function turn(session: Session): Promise<void> {
   assert.equal(report?.status, 'completed', JSON.stringify(report))
 }
 
+const snapshotRatio = 1
+
+test('bytes written per turn stay flat over a long session', async () => {
+  const turns = 1200
+  const written: Written = { statements: 0, bytes: 0, most: 0 }
+  const session = await open(Sql.create(storage(join(root, 'flat.sqlite'), written)), 's')
+  const counts: number[] = []
+  try {
+    for (let index = 0; index < turns; index++) {
+      const before = written.bytes
+      await turn(session)
+      counts.push(written.bytes - before)
+    }
+  } finally {
+    await session.runtime.dispose()
+  }
+
+  const half = turns / 2
+  const mean = (values: readonly number[]) =>
+    values.reduce((sum, value) => sum + value, 0) / values.length
+  const first = mean(counts.slice(0, half))
+  const last = mean(counts.slice(half))
+  assert.ok(
+    last <= first * (1 + 1 / snapshotRatio),
+    'turns ' +
+      (half + 1) +
+      '..' +
+      turns +
+      ' wrote ' +
+      Math.round(last) +
+      ' bytes per turn, turns 1..' +
+      half +
+      ' ' +
+      Math.round(first) +
+      ': ' +
+      counts.join(' '),
+  )
+})
+
 async function limited(options: { reported: boolean; valueLimit: number }) {
   const written: Written = { statements: 0, bytes: 0, most: 0 }
   const path = join(root, 'limit-' + options.reported + '.sqlite')
