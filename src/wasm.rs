@@ -1096,10 +1096,6 @@ fn described(record: &TurnRecord) -> Result<Value, String> {
     }))
 }
 
-const CLAUDE_AUTO_COMPACT_WINDOW_TOKENS: u64 = 200_000;
-
-const CLAUDE_COMPACT_RESERVE_TOKENS: u64 = 33_000;
-
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one session setting of the Claude harness"
@@ -1108,7 +1104,7 @@ fn claude_harness(
     endpoint: Endpoint,
     hedging: Arc<Hedging>,
     stream_tool_input: bool,
-    auto_compact_window_tokens: u64,
+    auto_compact_window_tokens: Option<u64>,
     environment: Option<ClaudeEnvironment>,
     orchestration: ClaudeOrchestration,
     refusal_fallback: RefusalFallback,
@@ -1146,27 +1142,30 @@ fn claude_harness(
         }
     };
     let harness = harness.configure(move |claude| {
-        let mut claude = claude
+        let claude = claude
             .hedging(Arc::clone(&hedging))
-            .tool_input_deltas(stream_tool_input)
-            .auto_compact_window_tokens(auto_compact_window_tokens)
-            .refusal_fallback_scope(match refusal_fallback {
-                RefusalFallback::ReturnOnce => nanocode::claude::RefusalFallbackScope::ReturnOnce,
-                RefusalFallback::Session => nanocode::claude::RefusalFallbackScope::Session,
-            })
-            .brief_final(levers.brief_final)
-            .brief_finish(levers.brief_finish)
-            .finish_ambiguity(levers.finish_ambiguity)
-            .finish_check(levers.finish_check)
-            .fold_finish(levers.fold_finish)
-            .lean_cells(levers.lean_cells)
-            .tool_repair(levers.tool_repair)
-            .low_effort_rounds(levers.low_effort_rounds)
-            .persist_finish(levers.persist_finish)
-            .persistence_nudge(levers.persistence_nudge)
-            .omit_media_on_empty_cut(levers.omit_media_on_empty_cut)
-            .skip_finish_check(levers.skip_finish_check)
-            .stop_at_target(levers.stop_at_target);
+            .tool_input_deltas(stream_tool_input);
+        let mut claude = match auto_compact_window_tokens {
+            Some(tokens) => claude.auto_compact_window_tokens(tokens),
+            None => claude,
+        }
+        .refusal_fallback_scope(match refusal_fallback {
+            RefusalFallback::ReturnOnce => nanocode::claude::RefusalFallbackScope::ReturnOnce,
+            RefusalFallback::Session => nanocode::claude::RefusalFallbackScope::Session,
+        })
+        .brief_final(levers.brief_final)
+        .brief_finish(levers.brief_finish)
+        .finish_ambiguity(levers.finish_ambiguity)
+        .finish_check(levers.finish_check)
+        .fold_finish(levers.fold_finish)
+        .lean_cells(levers.lean_cells)
+        .tool_repair(levers.tool_repair)
+        .low_effort_rounds(levers.low_effort_rounds)
+        .persist_finish(levers.persist_finish)
+        .persistence_nudge(levers.persistence_nudge)
+        .omit_media_on_empty_cut(levers.omit_media_on_empty_cut)
+        .skip_finish_check(levers.skip_finish_check)
+        .stop_at_target(levers.stop_at_target);
         if let Some(min_left) = levers.late_finish_check {
             claude = claude.late_finish_check(min_left);
         }
@@ -1475,9 +1474,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             endpoint,
             Arc::clone(&hedging),
             config.stream_tool_input,
-            config
-                .auto_compact_window_tokens
-                .unwrap_or(CLAUDE_AUTO_COMPACT_WINDOW_TOKENS),
+            config.auto_compact_window_tokens,
             environment.as_ref().map(Environment::claude),
             config.claude_orchestration,
             config.refusal_fallback,
@@ -1620,10 +1617,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .iter()
         .any(|tool| tool.name() == "image_gen__imagegen");
     shared.extend(tools::tools(config.tools));
+    let codex_hosted_search = model
+        .as_codex()
+        .is_some_and(|model| !model.uses_responses_lite());
     let search = |family: Provider| -> Option<Arc<dyn Tool>> {
         let replaced = match family {
             Provider::Claude => host_search[0],
-            Provider::Codex => host_search[1],
+            Provider::Codex => host_search[1] || codex_hosted_search,
             Provider::Antigravity => true,
         };
         if !config.web_search.enabled(family) || replaced {
@@ -1764,12 +1764,18 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     if let Some(harness) = codex {
         let jobs = matches!(config.codex_orchestration, CodexOrchestration::Jobs);
+        let hosted_search =
+            codex_hosted_search && config.web_search.enabled(Provider::Codex) && !host_search[1];
         builder = builder.openai(
             harness.tools(
                 gated(
                     selected(Provider::Codex)?,
                     config.codex_options.tool_settings(),
                 )?
+                .into_builder()
+                .web_search(hosted_search)
+                .build()
+                .map_err(configuration)?
                 .with_background_jobs(jobs),
             ),
         );
@@ -2261,11 +2267,7 @@ fn models() -> Value {
                 model.clone(),
                 vec!["direct", "vercel"],
                 window,
-                Some(
-                    window
-                        .min(CLAUDE_AUTO_COMPACT_WINDOW_TOKENS)
-                        .saturating_sub(CLAUDE_COMPACT_RESERVE_TOKENS),
-                ),
+                Some(window.saturating_sub(nanocode::claude::DEFAULT_COMPACTION_RESERVED_TOKENS)),
             )
         })
         .collect::<Vec<_>>();
