@@ -639,6 +639,8 @@ enum Command {
         retain_finished: Option<usize>,
         #[serde(default)]
         value_limit: Option<usize>,
+        #[serde(default)]
+        websocket_message_bytes_max: Option<u64>,
     },
     Init {
         config: Value,
@@ -875,6 +877,7 @@ thread_local! {
     static MEMORY_BUDGET: RefCell<Option<nanocode_sync::Budget>> = const { RefCell::new(None) };
     static CHILD: Cell<bool> = const { Cell::new(false) };
     static HEDGING: RefCell<Option<(HedgePolicy, Arc<Hedging>)>> = const { RefCell::new(None) };
+    static WEBSOCKET_MESSAGE_BYTES_MAX: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 #[derive(Deserialize)]
@@ -1378,6 +1381,10 @@ fn codex_harness(
         .host_transport(transport::WorkerTransport::CODEX);
     let openai = match MEMORY_BUDGET.with_borrow(Clone::clone) {
         Some(budget) => openai.memory_budget(budget),
+        None => openai,
+    };
+    let openai = match WEBSOCKET_MESSAGE_BYTES_MAX.get() {
+        Some(bytes) => openai.websocket_message_bytes_max(bytes),
         None => openai,
     };
     let openai = match auto_compact_window_tokens {
@@ -2374,12 +2381,14 @@ fn execute(command: Command) -> Executed {
             restarts,
             retain_finished,
             value_limit,
+            websocket_message_bytes_max,
         } => executed(async move {
             BLOB_THRESHOLD.set(blob_threshold);
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);
             store::configure_value_limit(value_limit);
+            WEBSOCKET_MESSAGE_BYTES_MAX.set(websocket_message_bytes_max);
             Ok(Value::Null)
         }),
         Command::Init { config } => executed(init(config)),

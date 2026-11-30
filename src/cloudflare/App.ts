@@ -42,6 +42,7 @@ export type Env = {
   EVENT_COALESCE_MS: string
   MODEL_SOCKET_LINGER_MS: string
   MODEL_PRIME_IDLE_MS?: string
+  MODEL_WEBSOCKET_MESSAGE_BYTES_MAX?: string
   OBJECT_MEMORY_BUDGET_BYTES?: string
   PROMPT_CACHE_PRIME_MS?: string
   RUNTIME_MEMORY_BUDGET_BYTES: string
@@ -4843,6 +4844,14 @@ ${input.request_id}`
           published: (events, bytes) => this.published(scope, events, bytes),
           live: (events) => this.lived(scope, events),
           wake: () => this.eventHub.notify(),
+          ...(this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
+            ? {}
+            : {
+                websocket_message_bytes_max: policy(
+                  this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX,
+                  'MODEL_WEBSOCKET_MESSAGE_BYTES_MAX',
+                ),
+              }),
         })
         const created = current
         found.instance = created

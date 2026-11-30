@@ -502,6 +502,7 @@ export type HostOptions = {
   published(events: LoggedEvent[], bytes: number[]): void
   live?(events: LoggedEvent[]): void
   wake?(): void
+  websocket_message_bytes_max?: number
 }
 
 export type ChildOpen = {

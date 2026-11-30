@@ -1860,6 +1860,7 @@ async function create(
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
+    options.websocket_message_bytes_max !== undefined ||
     options.blobs
   ) {
     await internal.command('configure', {
@@ -1870,6 +1871,7 @@ async function create(
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
       value_limit: sql.value_limit,
+      websocket_message_bytes_max: options.websocket_message_bytes_max,
     })
   }
 
