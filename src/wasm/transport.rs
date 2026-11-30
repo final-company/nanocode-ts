@@ -99,6 +99,7 @@ impl Sender for WorkerTransport {
             let subagent = subagent().await;
             let start = json!({"op": "http_start", "provider": self.0, "endpoint": url, "method": method.as_str(), "headers": header_pairs(&headers).map_err(layer_error)?, "origin": origin.as_deref(), "subagent": subagent});
             drop((headers, url));
+            let body = body.collect().await.map_err(layer_error)?;
             let started = call_with_body(start, body).await.map_err(layer_error)?;
             let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
             let body = nanocode_sync::stream::try_unfold(Body(id), |body| async move {

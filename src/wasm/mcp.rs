@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use nanocode::{
-    http::{BoxFuture, Error, Request, Response, Sender, origin},
+    http::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin},
     tools::mcp::{Mcp, McpServer, PreparedMcpTool},
 };
 use serde::Deserialize;
@@ -33,8 +33,8 @@ impl Sender for McpTransport {
     }
 }
 
-fn caller(body: &[u8]) -> Option<Arc<str>> {
-    serde_json::from_slice::<serde_json::Value>(body)
+fn caller(body: &RequestBody) -> Option<Arc<str>> {
+    serde_json::from_slice::<serde_json::Value>(body.as_bytes()?)
         .ok()?
         .pointer("/params/_meta/x-codex-turn-metadata/session_id")?
         .as_str()
