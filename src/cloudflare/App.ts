@@ -247,11 +247,6 @@ function sciOption(
 // Where the default python.data loader finds the image in the Worker's static assets (env.ASSETS).
 const pythonDataPath = '/nanocode-ts/python.data'
 
-const loadPython = (): Promise<WebAssembly.Module> =>
-  import('nanocode-ts/python.wasm').then(
-    (loaded: { default: WebAssembly.Module }) => loaded.default,
-  )
-
 async function assetData(env: unknown): Promise<ArrayBuffer | undefined> {
   const assets = (env as { ASSETS?: { fetch(input: string): Promise<Response> } } | undefined)
     ?.ASSETS
@@ -2481,12 +2476,10 @@ ${input.request_id}`
           )
         }
         const cellFetch = guarded()
-        // python3 runs on the bundled python.wasm unless the app passes its own module or false.
         const workspaceOptions = options.workspace || undefined
-        const pythonModule =
-          workspaceOptions?.pythonModule === false
-            ? undefined
-            : ((await workspaceOptions?.pythonModule) ?? loadPython)
+        const pythonModule = workspaceOptions?.pythonModule
+          ? await workspaceOptions.pythonModule
+          : undefined
         const mcpServers =
           typeof options.mcp?.servers === 'function'
             ? options.mcp.servers(authority, this.env)
@@ -5512,7 +5505,7 @@ export declare namespace create {
           psh?: WebAssembly.Module | Promise<WebAssembly.Module>
           pythonCpuMs?: number
           pythonUnavailable?: string
-          // python.wasm for the workspace's python3: nanocode-ts/python.wasm by default, false for none.
+          // python.wasm for the workspace's python3, none by default: pass nanocode-ts/python.wasm's module to opt in.
           pythonModule?:
             | WebAssembly.Module
             | Promise<WebAssembly.Module>

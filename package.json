@@ -175,6 +175,7 @@
     "@vercel/oidc": "3.2.0",
     "@vercel/sandbox": "3.9.0",
     "durable-harness": "0.0.1-beta.6",
+    "esbuild": "0.28.2",
     "postgres": "4.1.1",
     "rolldown": "1.2.15",
     "typescript": "6.0.2",
