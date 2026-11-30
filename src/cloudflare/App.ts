@@ -42,6 +42,7 @@ export type Env = {
   EVENT_COALESCE_MS: string
   MODEL_SOCKET_LINGER_MS: string
   MODEL_PRIME_IDLE_MS?: string
+  OBJECT_MEMORY_BUDGET_BYTES?: string
   PROMPT_CACHE_PRIME_MS?: string
   RUNTIME_MEMORY_BUDGET_BYTES: string
   PYTHON_CPU_MS?: string
@@ -4830,6 +4831,14 @@ ${input.request_id}`
         current = AgentRuntime.instantiate(wasm, this.store, {
           log_restarts: pumpResets,
           log_retained_turns: options.retainedTurns,
+          ...(this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
+            ? {}
+            : {
+                memory_budget: policy(
+                  this.env.OBJECT_MEMORY_BUDGET_BYTES,
+                  'OBJECT_MEMORY_BUDGET_BYTES',
+                ),
+              }),
           blobs: this.blobs,
           published: (events, bytes) => this.published(scope, events, bytes),
           live: (events) => this.lived(scope, events),

@@ -1859,12 +1859,14 @@ async function create(
     sql.value_limit !== undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
+    options.memory_budget !== undefined ||
     options.blobs
   ) {
     await internal.command('configure', {
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,
+      memory_budget: options.memory_budget,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
       value_limit: sql.value_limit,

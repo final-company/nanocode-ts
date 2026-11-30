@@ -632,6 +632,8 @@ enum Command {
         #[serde(default)]
         blob_threshold: Option<usize>,
         #[serde(default)]
+        memory_budget: Option<u64>,
+        #[serde(default)]
         restarts: Option<u64>,
         #[serde(default)]
         retain_finished: Option<usize>,
@@ -870,6 +872,7 @@ thread_local! {
     static BLOB_THRESHOLD: Cell<Option<usize>> = const { Cell::new(None) };
     static RESTARTS: Cell<Option<u64>> = const { Cell::new(None) };
     static RETAIN_FINISHED: Cell<Option<usize>> = const { Cell::new(None) };
+    static MEMORY_BUDGET: RefCell<Option<nanocode_sync::Budget>> = const { RefCell::new(None) };
     static CHILD: Cell<bool> = const { Cell::new(false) };
     static HEDGING: RefCell<Option<(HedgePolicy, Arc<Hedging>)>> = const { RefCell::new(None) };
 }
@@ -1793,6 +1796,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     builder = builder
         .workspace(config.workspace.as_deref().unwrap_or("/"))
         .durability(store.clone());
+    if let Some(budget) = MEMORY_BUDGET.with_borrow(Clone::clone) {
+        builder = builder.memory_budget(budget);
+    }
     if config.remote || local {
         let name: Arc<str> = config
             .executor
@@ -2360,11 +2366,13 @@ fn execute(command: Command) -> Executed {
         Command::HandClosed {} => executed(hand::closed()),
         Command::Configure {
             blob_threshold,
+            memory_budget,
             restarts,
             retain_finished,
             value_limit,
         } => executed(async move {
             BLOB_THRESHOLD.set(blob_threshold);
+            MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);
             store::configure_value_limit(value_limit);

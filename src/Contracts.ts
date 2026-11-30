@@ -498,6 +498,7 @@ export type HostOptions = {
   engine?: EngineFactory
   log_restarts?: number
   log_retained_turns?: number
+  memory_budget?: number
   published(events: LoggedEvent[], bytes: number[]): void
   live?(events: LoggedEvent[]): void
   wake?(): void
