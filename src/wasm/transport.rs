@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,8 +12,9 @@ use nanocode::{
         ConnectedHost, HostConnectRequest, HostConnection, HostConnectionMetadata, HostError,
         HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http,
     },
-    http::{BoxFuture, Error, Request, Response, Sender, origin},
+    http::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin},
 };
+use nanocode_sync::StreamExt;
 use nanocode_http::{
     StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -72,6 +74,40 @@ async fn subagent() -> Option<Value> {
     super::subagent(&origin::session()?).await
 }
 
+thread_local! {
+    static UPLOADS: Cell<u32> = const { Cell::new(0) };
+}
+
+fn upload_id() -> u32 {
+    UPLOADS.with(|next| {
+        let id = next
+            .get()
+            .checked_add(1)
+            .expect("request body identifier overflow");
+        next.set(id);
+        id
+    })
+}
+
+async fn upload_body(upload: u32, body: RequestBody) {
+    let mut chunks = body.open();
+    drop(body);
+    while let Some(chunk) = chunks.next().await {
+        let written = match chunk {
+            Ok(bytes) => call_with_body(json!({"op": "http_write", "upload": upload}), bytes).await,
+            Err(error) => {
+                let _ = call(json!({"op": "http_abort", "upload": upload, "message": error.to_string()}))
+                    .await;
+                return;
+            }
+        };
+        if written.is_err() {
+            return;
+        }
+    }
+    let _ = call(json!({"op": "http_finish", "upload": upload})).await;
+}
+
 struct Body(u32);
 
 impl Drop for Body {
@@ -97,10 +133,23 @@ impl Sender for WorkerTransport {
             } = request;
             let origin = origin::current();
             let subagent = subagent().await;
-            let start = json!({"op": "http_start", "provider": self.0, "endpoint": url, "method": method.as_str(), "headers": header_pairs(&headers).map_err(layer_error)?, "origin": origin.as_deref(), "subagent": subagent});
+            let mut start = json!({"op": "http_start", "provider": self.0, "endpoint": url, "method": method.as_str(), "headers": header_pairs(&headers).map_err(layer_error)?, "origin": origin.as_deref(), "subagent": subagent});
             drop((headers, url));
-            let body = body.collect().await.map_err(layer_error)?;
-            let started = call_with_body(start, body).await.map_err(layer_error)?;
+            let started = match body.as_bytes().cloned() {
+                Some(bytes) => {
+                    drop(body);
+                    call_with_body(start, bytes).await
+                }
+                None => {
+                    let upload = upload_id();
+                    start["upload"] = upload.into();
+                    start["length"] = body.length().into();
+                    let starting = call(start);
+                    super::bridge::spawn(upload_body(upload, body));
+                    starting.await
+                }
+            }
+            .map_err(layer_error)?;
             let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
             let body = nanocode_sync::stream::try_unfold(Body(id), |body| async move {
                 let chunk = super::bridge::bytes(json!({"op": "http_read", "id": body.0}))
