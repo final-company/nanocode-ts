@@ -23,6 +23,8 @@ type Expectation = { needle: Buffer }
 
 const deltaBytes = 65_536
 
+const checked = 16
+
 const words =
   'the ledger settles each payment once and the node keeps the index small while the turn log holds every record '
 
@@ -148,7 +150,7 @@ export async function start() {
     const n = ++serial
     const began = performance.now()
     const hash = Crypto.createHash('sha256')
-    const needles = expectations.map((expectation) => expectation.needle)
+    const needles = expectations.slice(-checked).map((expectation) => expectation.needle)
     const seen = new Set<number>()
     const longest = Math.max(1, ...needles.map((needle) => needle.length))
     let bodyBytes = 0

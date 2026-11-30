@@ -10,6 +10,51 @@ const options = bound as Env
 const tracked: Tracked[] = []
 const instantiate = WebAssembly.instantiate.bind(WebAssembly)
 
+const writes = { bytes: 0, largest: 0, query: '', statements: 0 }
+
+function utf8(text: string) {
+  let bytes = text.length
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    if (code >= 0xd800 && code < 0xdc00) {
+      bytes += 2
+      index++
+    } else if (code >= 0x800) bytes += 2
+    else if (code >= 0x80) bytes += 1
+  }
+  return bytes
+}
+
+function boundBytes(values: readonly unknown[]) {
+  let total = 0
+  for (const value of values)
+    if (typeof value === 'string') total += utf8(value)
+    else if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) total += value.byteLength
+    else if (typeof value === 'number' || typeof value === 'bigint') total += 8
+  return total
+}
+
+function instrument(sql: SqlStorage) {
+  const prototype = Object.getPrototypeOf(sql) as SqlStorage
+  if (instrumented.has(prototype)) return
+  instrumented.add(prototype)
+  const exec = prototype.exec
+  prototype.exec = function (this: SqlStorage, query: string, ...values: SqlStorageValue[]) {
+    if (/^\s*(insert|update|replace)/i.test(query)) {
+      const bytes = boundBytes(values)
+      writes.statements++
+      writes.bytes += bytes
+      if (bytes > writes.largest) {
+        writes.largest = bytes
+        writes.query = query.slice(0, 80)
+      }
+    }
+    return exec.call(this, query, ...values)
+  } as SqlStorage['exec']
+}
+
+const instrumented = new Set<object>()
+
 WebAssembly.instantiate = (async (...args: Parameters<typeof WebAssembly.instantiate>) => {
   const made = await instantiate(...args)
   const instance = made instanceof WebAssembly.Instance ? made : made.instance
@@ -31,6 +76,11 @@ Object.assign(globalThis, {
       } else retired++
     }
     return JSON.stringify({ live, retired })
+  },
+  nanocodeWrites: () => {
+    const taken = JSON.stringify(writes)
+    Object.assign(writes, { bytes: 0, largest: 0, query: '', statements: 0 })
+    return taken
   },
 })
 
@@ -73,7 +123,14 @@ export const nanocode = App.create<Env>({
   workspace: false,
 })
 
-export const AgentSession = nanocode.AgentSession
+const hosted = nanocode.AgentSession
+
+export class AgentSession extends hosted {
+  constructor(ctx: DurableObjectState, env: Env) {
+    instrument(ctx.storage.sql)
+    super(ctx, env)
+  }
+}
 
 export default {
   fetch: (request, env) => {

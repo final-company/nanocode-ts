@@ -22,6 +22,8 @@ type Config = {
   sizes: number[]
   thinking: { megabytes: number; rounds: number }[]
   tool: number[]
+  turnBytes: number
+  turns: number[]
 }
 
 type Heap = { backing: number; embedder: number; total: number; used: number }
@@ -103,6 +105,8 @@ function parse(argv: readonly string[]): Config {
     sizes: numbers('sizes', '5,20,50,100'),
     thinking,
     tool: numbers('tool', '20'),
+    turnBytes: numbers('turn-bytes', '2048')[0]!,
+    turns: numbers('turns', '200,800,1600,3200'),
   }
 }
 
@@ -354,6 +358,25 @@ async function wasm(inspector: Inspector): Promise<number[]> {
   )
 }
 
+type Writes = { bytes: number; largest: number; query: string; statements: number }
+
+async function writes(inspector: Inspector): Promise<Writes> {
+  const values = await evaluate(inspector, 'globalThis.nanocodeWrites?.()')
+  return values.reduce<Writes>(
+    (total, value) => {
+      if (typeof value !== 'string') return total
+      const one = JSON.parse(value) as Writes
+      return {
+        bytes: total.bytes + one.bytes,
+        largest: Math.max(total.largest, one.largest),
+        query: one.largest > total.largest ? one.query : total.query,
+        statements: total.statements + one.statements,
+      }
+    },
+    { bytes: 0, largest: 0, query: '', statements: 0 },
+  )
+}
+
 async function settled(inspector: Inspector) {
   await evaluate(inspector, 'gc()')
   const [measured, memories] = await Promise.all([heap(inspector), wasm(inspector)])
@@ -406,6 +429,7 @@ async function turn(
     if ((runtime?.wasm_memory_bytes ?? 0) <= runtimeBudget) break
   }
   const before = await settled(worker.inspector)
+  await writes(worker.inspector)
   Fs.writeFileSync('/proc/' + pid + '/clear_refs', '5')
   const rssBefore = status(pid, 'VmRSS')
   worker.gc.count = 0
@@ -450,6 +474,7 @@ async function turn(
   const turnMs = performance.now() - started
   const samples = await stopSampling()
   const after = await settled(worker.inspector)
+  const written = await writes(worker.inspector)
   const requests = endpoint.requests.slice(first)
   const left = endpoint.queue.length
   endpoint.queue.length = 0
@@ -463,6 +488,7 @@ async function turn(
     before: { used: before.used, wasm: sum(before.wasm) },
     conversationBytes: Math.max(0, ...requests.map((request) => request.bodyBytes)),
     gc: { ...worker.gc },
+    writes: written,
     error:
       report.status === 'completed'
         ? undefined
@@ -500,6 +526,41 @@ async function turn(
   }
 }
 
+async function advance(
+  worker: Worker,
+  endpoint: Awaited<ReturnType<typeof Model.start>>,
+  options: { replies: Model.Reply[]; session: string },
+) {
+  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
+  const id = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+  endpoint.queue.push(...options.replies)
+  const submitted = await fetch(worker.base + '/sessions/' + options.session + '/turns', {
+    body: JSON.stringify({
+      claude_orchestration: 'direct',
+      model,
+      prompt: 'Run the next scripted step.',
+      provider: 'claude',
+      request_id: id,
+      thinking: 'high',
+    }),
+    headers,
+    method: 'POST',
+  })
+  if (submitted.status !== 200 && submitted.status !== 202)
+    throw new Error('submitting answered ' + submitted.status + ' ' + (await submitted.text()))
+  for (;;) {
+    const response = await fetch(worker.base + '/sessions/' + options.session + '/turns/' + id, {
+      headers,
+    })
+    const report = response.ok ? ((await response.json()) as { status?: string }) : {}
+    if (report.status === 'completed') break
+    if (report.status === 'failed' || report.status === 'cancelled')
+      throw new Error('a turn ended ' + JSON.stringify(report).slice(0, 2000))
+    await sleep(20)
+  }
+  endpoint.queue.length = 0
+}
+
 type Result = Awaited<ReturnType<typeof turn>> & {
   build: string
   scenario: string
@@ -522,6 +583,10 @@ function line(result: Result) {
     'sum ' + String(mib(result.peak.combined)).padStart(6),
     'backing ' + String(mib(result.peak.backing)).padStart(6),
     'hwm ' + String(mib(result.rss.hwm)).padStart(6),
+    'write ' +
+      String(mib(result.writes.largest)).padStart(5) +
+      '/' +
+      String(mib(result.writes.bytes)).padStart(6),
     'retained js ' + String(mib(result.after.used)).padStart(6),
     'wasm [' + result.peak.wasmList.map(mib).join(' ') + ']',
     String(result.turnMs).padStart(7) + ' ms',
@@ -541,7 +606,7 @@ const small: Model.Reply = { kind: 'text', textBytes: 1024, thinkingBytes: 4096 
 function units(config: Config): Unit[] {
   const found: Unit[] = []
   for (const name of config.scenarios) {
-    if (name === 'grow') found.push({ name, steps: [] })
+    if (name === 'grow' || name === 'turns') found.push({ name, steps: [] })
     else if (name === 'thinking')
       for (const spec of config.thinking) {
         const each = Math.round((spec.megabytes * mebibyte) / spec.rounds)
@@ -662,6 +727,26 @@ async function scenario(
           await record('retry ' + size + 'MB', [{ kind: 'error', status: 529 }, small])
         await reopen()
         await record('reopen ' + size + 'MB', [small])
+      }
+    }
+    if (unit.name === 'turns') {
+      const each: Model.Reply[] = [
+        {
+          inputBytes: Math.round(config.turnBytes / 4),
+          kind: 'tool',
+          textBytes: 0,
+          thinkingBytes: Math.round(config.turnBytes / 2),
+        },
+        { kind: 'text', textBytes: Math.round(config.turnBytes / 4), thinkingBytes: 0 },
+      ]
+      let done = 1
+      for (const count of config.turns) {
+        for (; done < count - 1; done++)
+          await advance(worker, endpoint, { replies: each, session: 'memory' })
+        await record('steady ' + count + ' turns', each)
+        await reopen()
+        await record('reopen ' + count + ' turns', [small])
+        done += 2
       }
     }
   } catch (error) {
