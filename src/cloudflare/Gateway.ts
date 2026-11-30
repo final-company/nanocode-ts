@@ -162,6 +162,7 @@ async function model(
   ai: Ai,
   gateway: string,
   serviceTier: string,
+  token: string | undefined,
   firstByteMs: number,
   request: Request,
 ): Promise<Response> {
@@ -185,6 +186,21 @@ async function model(
   const headers: Record<string, string> = {}
   for (const [name, value] of dispatch.headers)
     if (allowed.test(name.toLowerCase())) headers[name.toLowerCase()] = value
+  const route = token === undefined ? undefined : streamedRoute(provider, dispatch.endpoint)
+  if (token !== undefined && route)
+    return relay(
+      provider,
+      firstByteMs,
+      request.signal,
+      dispatch.length ?? Number(request.headers.get('content-length') ?? NaN),
+      async (signal) =>
+        fetch((await ai.gateway(gateway).getUrl(route.provider)) + route.path, {
+          method: 'POST',
+          headers: { ...headers, 'cf-aig-authorization': 'Bearer ' + token },
+          body: request.body,
+          signal,
+        }),
+    )
   const body = await request.arrayBuffer()
   let query: Record<string, unknown>
   try {
@@ -260,6 +276,60 @@ async function model(
       ...shape(query),
     }),
   )
+  return new Response(first.reader ? replay(first.first, first.reader) : upstream.body, {
+    status: upstream.status,
+    headers: forwarded,
+  })
+}
+
+function streamedRoute(
+  provider: Contracts.ModelProvider,
+  endpoint: string,
+): { path: string; provider: string } | undefined {
+  if (provider === 'claude') return { path: '/v1/messages', provider: 'anthropic' }
+  if (provider === 'codex' && new URL(endpoint).pathname.endsWith('/responses'))
+    return { path: '/responses', provider: 'openai' }
+  return undefined
+}
+
+async function relay(
+  provider: Contracts.ModelProvider,
+  firstByteMs: number,
+  signal: AbortSignal,
+  bodyBytes: number,
+  start: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  const started = Date.now()
+  const first = await firstByte(start, signal, firstByteMs)
+  const diagnostic = (status: number) => ({
+    provider,
+    transport: 'gateway-fetch',
+    status,
+    ...(Number.isFinite(bodyBytes) ? { body_bytes: bodyBytes } : {}),
+  })
+  if (!first) {
+    const response = modelError(
+      provider,
+      504,
+      'timeout_error',
+      'the model sent no response within ' + Math.round(firstByteMs / 1000) + ' s; retrying',
+    )
+    response.headers.set('x-should-retry', 'true')
+    response.headers.set(
+      'x-nanocode-model-diagnostic',
+      JSON.stringify({
+        ...diagnostic(504),
+        first_byte_timeout_ms: firstByteMs,
+        waited_ms: Date.now() - started,
+      }),
+    )
+    return response
+  }
+  const upstream = first.response
+  const forwarded = new Headers({ 'cache-control': 'no-store' })
+  for (const [name, value] of upstream.headers)
+    if (responseHeader.test(name)) forwarded.set(name, value)
+  forwarded.set('x-nanocode-model-diagnostic', JSON.stringify(diagnostic(upstream.status)))
   return new Response(first.reader ? replay(first.first, first.reader) : upstream.body, {
     status: upstream.status,
     headers: forwarded,
@@ -359,12 +429,14 @@ export function create(ai: Ai, options: create.Options): App.PrivateBinding {
   const firstByteMs = options.firstByteMs ?? 45_000
   const gateway = options.id
   const serviceTier = options.serviceTier ?? ''
+  const token = options.token
+  if (token !== undefined && serviceTier) throw new StreamedServiceTierError()
 
   return {
     async fetch(request: Request): Promise<Response> {
       const { pathname } = new URL(request.url)
       if (pathname === '/model' && request.method === 'POST')
-        return model(ai, gateway, serviceTier, firstByteMs, request)
+        return model(ai, gateway, serviceTier, token, firstByteMs, request)
       if (pathname === '/warm' && request.method === 'POST')
         return warm(ai, gateway, serviceTier, request)
       if (pathname === '/prime' && request.method === 'POST') return prime(ai, gateway, request)
@@ -394,5 +466,16 @@ export declare namespace create {
     firstByteMs?: number | undefined
     id: string
     serviceTier?: string | undefined
+    token?: string | undefined
+  }
+}
+
+export class StreamedServiceTierError extends Error {
+  override name = 'Gateway.StreamedServiceTierError'
+
+  constructor() {
+    super(
+      'Gateway.create streams model bodies when token is set and cannot add serviceTier to them: set the session service_tier instead',
+    )
   }
 }

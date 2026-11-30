@@ -40,11 +40,10 @@ async function model(env: Env.Env, request: Request): Promise<Response> {
   const headers: [string, string][] = dispatch.headers.filter(([name]) =>
     forwardedHeaders.test(name.toLowerCase()),
   )
-  const body = await request.arrayBuffer()
   return Env.wallet(env, { account: dispatch.authority.account_id }).fetch(
     new Request('https://wallet.internal/model', {
       method: 'POST',
-      body,
+      body: request.body,
       signal: request.signal,
       headers: {
         'x-target': proxy + upstream.pathname + upstream.search,
