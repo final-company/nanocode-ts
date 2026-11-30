@@ -12,6 +12,7 @@ import * as Model from './model.ts'
 type Build = { name: string; root: string; wasm: string }
 
 type Config = {
+  budgets: (number | null)[]
   builds: Build[]
   growInput: number
   growThinking: number
@@ -78,6 +79,16 @@ function parse(argv: readonly string[]): Config {
           throw new Error('--' + name + ' takes positive numbers')
         return parsed
       })
+  const budgets = (flags.get('budgets') ?? '64')
+    .split(',')
+    .filter(Boolean)
+    .map((value) => {
+      if (value === 'none') return null
+      const parsed = Number(value)
+      if (!Number.isSafeInteger(parsed) || parsed <= 0)
+        throw new Error('--budgets takes none or positive MiB counts, got ' + value)
+      return parsed * mebibyte
+    })
   const builds = (flags.get('builds') ?? 'current=.@dist/nanocode_wasm.wasm')
     .split(',')
     .map((spec) => {
@@ -95,6 +106,7 @@ function parse(argv: readonly string[]): Config {
       return { megabytes: Number(match[1]), rounds: Number(match[2]) }
     })
   return {
+    budgets,
     builds,
     growInput: numbers('grow-input', '2')[0]!,
     growThinking: numbers('grow-thinking', '2')[0]!,
@@ -358,7 +370,13 @@ async function wasm(inspector: Inspector): Promise<number[]> {
   )
 }
 
-type Writes = { bytes: number; largest: number; query: string; statements: number }
+type Writes = {
+  bytes: number
+  largest: number
+  query: string
+  statements: number
+  transaction: number
+}
 
 async function writes(inspector: Inspector): Promise<Writes> {
   const values = await evaluate(inspector, 'globalThis.nanocodeWrites?.()')
@@ -371,9 +389,10 @@ async function writes(inspector: Inspector): Promise<Writes> {
         largest: Math.max(total.largest, one.largest),
         query: one.largest > total.largest ? one.query : total.query,
         statements: total.statements + one.statements,
+        transaction: Math.max(total.transaction, one.transaction),
       }
     },
-    { bytes: 0, largest: 0, query: '', statements: 0 },
+    { bytes: 0, largest: 0, query: '', statements: 0, transaction: 0 },
   )
 }
 
@@ -562,6 +581,7 @@ async function advance(
 }
 
 type Result = Awaited<ReturnType<typeof turn>> & {
+  budget: string
   build: string
   scenario: string
   elapsedMs: number
@@ -570,6 +590,7 @@ type Result = Awaited<ReturnType<typeof turn>> & {
 function line(result: Result) {
   return [
     result.build.padEnd(8),
+    result.budget.padEnd(6),
     result.scenario.padEnd(10),
     result.label.padEnd(24),
     result.status.padEnd(9),
@@ -587,6 +608,7 @@ function line(result: Result) {
       String(mib(result.writes.largest)).padStart(5) +
       '/' +
       String(mib(result.writes.bytes)).padStart(6),
+    'txn ' + String(mib(result.writes.transaction)).padStart(5),
     'retained js ' + String(mib(result.after.used)).padStart(6),
     'wasm [' + result.peak.wasmList.map(mib).join(' ') + ']',
     String(result.turnMs).padStart(7) + ' ms',
@@ -662,16 +684,22 @@ function units(config: Config): Unit[] {
 async function scenario(
   unit: Unit,
   build: Build,
-  options: { config: Config; endpoint: Awaited<ReturnType<typeof Model.start>>; out: string },
+  options: {
+    budget: number | null
+    config: Config
+    endpoint: Awaited<ReturnType<typeof Model.start>>
+    out: string
+  },
 ) {
   const { config, endpoint } = options
+  const budget = budgetName(options.budget)
   const dir = Path.join(
     options.out,
-    build.name + '-' + unit.name.replace(/\W+/g, '-') + '-' + Date.now(),
+    build.name + '-' + budget + '-' + unit.name.replace(/\W+/g, '-') + '-' + Date.now(),
   )
   Fs.mkdirSync(dir, { recursive: true })
   const modules = await bundle(build, dir)
-  const file = configFile(dir, modules, endpoint.url)
+  const file = configFile(dir, modules, { budget: options.budget, url: endpoint.url })
   endpoint.reset()
   const results: Result[] = []
   const began = performance.now()
@@ -684,6 +712,7 @@ async function scenario(
         sampleMs: config.sampleMs,
         session: 'memory',
       })),
+      budget,
       build: build.name,
       elapsedMs: Math.round(performance.now() - began),
       scenario: unit.name,
@@ -759,7 +788,15 @@ async function scenario(
   return results
 }
 
-function configFile(dir: string, modules: readonly string[], url: string) {
+function budgetName(budget: number | null) {
+  return budget === null ? 'none' : mib(budget) + 'MiB'
+}
+
+function configFile(
+  dir: string,
+  modules: readonly string[],
+  options: { budget: number | null; url: string },
+) {
   return config(dir, modules, {
     ACCESS_TOKEN: token,
     EVENT_COALESCE_MS: '100',
@@ -768,7 +805,8 @@ function configFile(dir: string, modules: readonly string[], url: string) {
     EVENT_TAIL_BYTES: '4194304',
     MODEL_AUTH: 'api_key',
     MODEL_SOCKET_LINGER_MS: '30000',
-    MODEL_URL: url,
+    MODEL_URL: options.url,
+    ...(options.budget === null ? {} : { OBJECT_MEMORY_BUDGET_BYTES: String(options.budget) }),
     RECOVERY_BACKOFF_MS: '3600000',
     RECOVERY_DELAY_MS: '5000',
     REMOTE_MAX_FRAME_BYTES: '1048576',
@@ -797,29 +835,23 @@ console.log(
     out,
 )
 for (let round = 0; round < options.repeat; round++)
-  for (const unit of units(options)) {
-    const order = round % 2 === 0 ? options.builds : [...options.builds].reverse()
-    for (const build of order)
-      all.push(...(await scenario(unit, build, { config: options, endpoint, out })))
-  }
+  for (const unit of units(options))
+    for (const budget of options.budgets) {
+      const order = round % 2 === 0 ? options.builds : [...options.builds].reverse()
+      for (const build of order)
+        all.push(...(await scenario(unit, build, { budget, config: options, endpoint, out })))
+    }
 endpoint.close()
 
 const median = (values: readonly number[]) => {
   const sorted = [...values].sort((a, b) => a - b)
   return sorted[Math.floor((sorted.length - 1) / 2)] ?? 0
 }
-const keys = [
-  ...new Set(
-    all
-      .filter((result) => !/^grow \d/.test(result.label))
-      .map((result) => result.scenario + ' / ' + result.label),
-  ),
-]
+const name = (result: Result) => result.scenario + ' / ' + result.label + ' / ' + result.budget
+const keys = [...new Set(all.filter((result) => !/^grow \d/.test(result.label)).map(name))]
 const summary = keys.map((key) => ({
   builds: options.builds.map((build) => {
-    const runs = all.filter(
-      (result) => result.build === build.name && result.scenario + ' / ' + result.label === key,
-    )
+    const runs = all.filter((result) => result.build === build.name && name(result) === key)
     return {
       backing: mib(median(runs.map((result) => result.peak.backing))),
       build: build.name,
@@ -827,8 +859,10 @@ const summary = keys.map((key) => ({
       conversation: mib(median(runs.map((result) => result.conversationBytes))),
       heap: mib(median(runs.map((result) => Math.max(result.gc.peak, result.peak.used)))),
       runs: runs.length,
+      transaction: mib(Math.max(0, ...runs.map((result) => result.writes.transaction))),
       turnMs: median(runs.map((result) => result.turnMs)),
       wasm: mib(median(runs.map((result) => result.peak.wasm))),
+      write: mib(Math.max(0, ...runs.map((result) => result.writes.largest))),
     }
   }),
   key,
@@ -850,6 +884,10 @@ for (const entry of summary)
             build.backing +
             ' sum ' +
             build.combined +
+            ' write ' +
+            build.write +
+            ' txn ' +
+            build.transaction +
             ' ' +
             build.turnMs +
             'ms',

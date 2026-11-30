@@ -10,7 +10,9 @@ const options = bound as Env
 const tracked: Tracked[] = []
 const instantiate = WebAssembly.instantiate.bind(WebAssembly)
 
-const writes = { bytes: 0, largest: 0, query: '', statements: 0 }
+const writes = { bytes: 0, largest: 0, query: '', statements: 0, transaction: 0 }
+
+let open: number | null = null
 
 function utf8(text: string) {
   let bytes = text.length
@@ -44,6 +46,8 @@ function instrument(sql: SqlStorage) {
       const bytes = boundBytes(values)
       writes.statements++
       writes.bytes += bytes
+      if (open === null) writes.transaction = Math.max(writes.transaction, bytes)
+      else open += bytes
       if (bytes > writes.largest) {
         writes.largest = bytes
         writes.query = query.slice(0, 80)
@@ -51,6 +55,24 @@ function instrument(sql: SqlStorage) {
     }
     return exec.call(this, query, ...values)
   } as SqlStorage['exec']
+}
+
+function transactions(storage: DurableObjectStorage) {
+  const prototype = Object.getPrototypeOf(storage) as DurableObjectStorage
+  if (instrumented.has(prototype)) return
+  instrumented.add(prototype)
+  const transactionSync = prototype.transactionSync
+  prototype.transactionSync = function <T>(this: DurableObjectStorage, closure: () => T): T {
+    const outer = open
+    open = 0
+    try {
+      return transactionSync.call(this, closure) as T
+    } finally {
+      const inner = open
+      writes.transaction = Math.max(writes.transaction, inner)
+      open = outer === null ? null : outer + inner
+    }
+  } as DurableObjectStorage['transactionSync']
 }
 
 const instrumented = new Set<object>()
@@ -79,7 +101,7 @@ Object.assign(globalThis, {
   },
   nanocodeWrites: () => {
     const taken = JSON.stringify(writes)
-    Object.assign(writes, { bytes: 0, largest: 0, query: '', statements: 0 })
+    Object.assign(writes, { bytes: 0, largest: 0, query: '', statements: 0, transaction: 0 })
     return taken
   },
 })
@@ -128,6 +150,7 @@ const hosted = nanocode.AgentSession
 export class AgentSession extends hosted {
   constructor(ctx: DurableObjectState, env: Env) {
     instrument(ctx.storage.sql)
+    transactions(ctx.storage)
     super(ctx, env)
   }
 }
