@@ -17,24 +17,36 @@ type Opened = { sql: Sql.Host | Postgres.Host; board: Board.Board; close(): Prom
 
 const scope = 'conformance'
 const postgres = process.env.NC_BOARD_POSTGRES
+const opens = new Set<Opened>()
 
 async function open(path: string, actor: string): Promise<Opened> {
   const sql = postgres ? Postgres.open(postgres, { schema: path }) : Sql.open(path)
-  const board = await Board.open({ sql, scope, actor: 'agent:' + actor })
+  const board = await Board.open({ sql, scope, actor: 'agent:' + actor }).catch(
+    async (cause: unknown) => {
+      await sql.close()
+      throw cause
+    },
+  )
+  const opened: Opened = {
+    sql,
+    board,
+    async close() {
+      opens.delete(opened)
+      try {
+        await board.close()
+      } finally {
+        await sql.close()
+      }
+    },
+  }
+  opens.add(opened)
   // open() charters a new board for its actor; that first opener lets every agent manage it.
   const granted = await board.grant(
     { who: [{ kind: 'kind', id: 'agent' }], can: { '*': ['manage'] } },
     { key: 'grant-agents' },
   )
   if (!granted.ok) rejected(granted, 'Access')
-  return {
-    sql,
-    board,
-    async close() {
-      await board.close()
-      await sql.close()
-    },
-  }
+  return opened
 }
 
 function ok<T extends { ok: boolean }>(verdict: T): Extract<T, { ok: true }> {
@@ -154,6 +166,7 @@ if (process.env.NC_BOARD_CHILD) {
   const file = () =>
     postgres ? schemas + '_' + files++ : join(root, 'board-' + files++ + '.sqlite')
   after(async () => {
+    await Promise.allSettled([...opens].map((opened) => opened.close()))
     rmSync(root, { recursive: true, force: true })
     if (!postgres) return
     const admin = Postgres.open(postgres)
