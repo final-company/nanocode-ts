@@ -1,8 +1,18 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fingerprint, repository, root, tag } from './wasm.mjs'
+import { fingerprint, outputs, repository, root, tag } from './wasm.mjs'
+
+const growthLimit = 1.1
 
 const run = (command) => {
   const result = spawnSync(command[0], command.slice(1), { cwd: root, stdio: 'inherit' })
@@ -30,14 +40,65 @@ const scratch = mkdtempSync(join(tmpdir(), 'nanocode-ts-'))
 try {
   rmSync(join(root, 'dist'), { recursive: true, force: true })
   run(['npm', 'ci', '--ignore-scripts'])
-  if (
+  const published =
     spawnSync('gh', ['release', 'view', tag(print), '--repo', repository], { stdio: 'ignore' })
-      .status !== 0
-  ) {
-    run(['node', 'scripts/build.mjs'])
-    run(['node', 'scripts/publish-wasm.mjs', '--upload'])
-  }
+      .status === 0
+  if (!published) run(['node', 'scripts/build.mjs'])
   run(['npm', 'run', 'prepare'])
+
+  const previous = read([
+    'gh',
+    'release',
+    'view',
+    '--repo',
+    repository,
+    '--json',
+    'tagName',
+    '--jq',
+    '.tagName',
+  ])
+  if (!previous) {
+    console.error('no latest release of ' + repository + ' to compare WASM sizes with')
+    process.exit(1)
+  }
+  const before = join(scratch, previous)
+  mkdirSync(before)
+  run([
+    'gh',
+    'release',
+    'download',
+    previous,
+    '--repo',
+    repository,
+    '--pattern',
+    '*.tgz',
+    '--dir',
+    before,
+  ])
+  run(['tar', '-xzf', join(before, readdirSync(before)[0]), '-C', before])
+  const grown = outputs
+    .filter((name) => name.endsWith('.wasm'))
+    .filter((name) => {
+      const was = statSync(join(before, 'package', 'dist', name), { throwIfNoEntry: false })?.size
+      const now = statSync(join(root, 'dist', name)).size
+      console.log(
+        name + ': ' + (was ?? 'absent') + ' bytes in ' + previous + ', ' + now + ' bytes now',
+      )
+      return was !== undefined && now > was * growthLimit
+    })
+  if (grown.length > 0) {
+    console.error(
+      grown.join(', ') +
+        ' grew more than ' +
+        Math.round((growthLimit - 1) * 100) +
+        '% over ' +
+        previous +
+        ': find what grew before releasing',
+    )
+    process.exit(1)
+  }
+
+  if (!published) run(['node', 'scripts/publish-wasm.mjs', '--upload'])
   run(['npm', 'run', 'check:types'])
   const tarball = join(scratch, 'nanocode-ts-' + short + '.tgz')
   renameSync(
