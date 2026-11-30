@@ -86,6 +86,7 @@ try {
       [
         '--test',
         ...process.argv.slice(2),
+        'test/antigravity-session.test.ts',
         'test/bash-jq.test.ts',
         'test/board*.test.ts',
         'test/cloudflare-bundle.test.ts',

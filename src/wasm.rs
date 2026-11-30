@@ -1712,6 +1712,16 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     Arc::new(workspace::HostShell),
                 )
             }
+            (Some(root), WorkspaceTools::All, Provider::Antigravity) => {
+                nanocode::antigravity::host_tools(
+                    root.into(),
+                    std::path::Path::new(root)
+                        .join(".nanocode")
+                        .join("antigravity"),
+                    Arc::new(workspace::HostFiles),
+                    Arc::new(workspace::HostShell),
+                )
+            }
             (Some(root), WorkspaceTools::Files, Provider::Claude) => {
                 nanocode::claude::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
             }
@@ -1775,7 +1785,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         );
     }
     if let Some(harness) = antigravity {
-        builder = builder.google(harness);
+        builder = builder.google(harness).tools(gated(
+            selected(Provider::Antigravity)?,
+            nanocode::tool_contract::ToolSettings::DEFAULT,
+        )?);
     }
     if let Some((harness, _)) = claude {
         builder = builder.claude(harness.tools(gated(
