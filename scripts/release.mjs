@@ -98,6 +98,8 @@ try {
     process.exit(1)
   }
 
+  run(['node', 'scripts/measure-reopen.ts'])
+
   if (!published) run(['node', 'scripts/publish-wasm.mjs', '--upload'])
   run(['npm', 'run', 'check:types'])
   const tarball = join(scratch, 'nanocode-ts-' + short + '.tgz')
