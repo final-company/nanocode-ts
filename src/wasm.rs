@@ -1376,6 +1376,10 @@ fn codex_harness(
         .model(model)
         .tool_input_deltas(stream_tool_input)
         .host_transport(transport::WorkerTransport::CODEX);
+    let openai = match MEMORY_BUDGET.with_borrow(Clone::clone) {
+        Some(budget) => openai.memory_budget(budget),
+        None => openai,
+    };
     let openai = match auto_compact_window_tokens {
         Some(window) => openai
             .context_window_tokens(window)
