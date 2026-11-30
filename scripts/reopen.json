@@ -1,0 +1,26 @@
+{
+  "budget": {
+    "growth": 2,
+    "isolateBytes": 67108864,
+    "reopenShare": 0.5
+  },
+  "workload": {
+    "bytesPerToken": 4,
+    "compactWindowTokens": 200000,
+    "endpoint": "https://api.anthropic.com/v1/messages",
+    "epoch": "2026-11-26T12:00:00.000Z",
+    "idleMs": 3600000,
+    "keys": 20,
+    "literalChars": 8000,
+    "logRestarts": 4,
+    "lookups": 3,
+    "model": "claude-sonnet-4-6",
+    "outputTokens": 16,
+    "provider": "claude",
+    "scope": "s",
+    "sessionId": "5e55104e-0800-4320-8000-00000000c0de",
+    "storeChars": 30000,
+    "textChars": 4000,
+    "turns": [200, 800, 3200]
+  }
+}
