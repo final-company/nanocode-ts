@@ -1,5 +1,6 @@
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
+import * as Utf8 from './internal/Utf8.ts'
 import * as Timing from './Timing.ts'
 
 type Pending = { resolve(value: unknown): void; reject(reason: unknown): void }
@@ -935,41 +936,50 @@ async function create(
       return statements as Contracts.Statement[]
     },
 
-    rows(statements: Contracts.SqlValue[][][]): Uint8Array {
-      let capacity = 4
+    rows(statements: Contracts.SqlValue[][][]): Encoded {
+      let length = 4
+      const cells: (string | Uint8Array | null)[] = []
       for (const rows of statements) {
-        capacity += 4
+        length += 4
         for (const row of rows) {
-          capacity += 4 + 4 * row.length
-          for (const cell of row) if (typeof cell === 'string') capacity += 3 * cell.length
-        }
-      }
-      const bytes = new Uint8Array(capacity)
-      const view = new DataView(bytes.buffer)
-      let offset = 0
-      const count = (value: number) => {
-        view.setUint32(offset, value, true)
-        offset += 4
-      }
-      count(statements.length)
-      for (const rows of statements) {
-        count(rows.length)
-        for (const row of rows) {
-          count(row.length)
+          length += 4 + 4 * row.length
           for (const cell of row) {
-            if (cell === null) {
-              count(NULL_CELL)
-              continue
-            }
-            if (typeof cell !== 'string')
+            if (cell !== null && typeof cell !== 'string')
               throw new Error('SQL host returned a value that is neither text nor null')
-            const { written } = state.encoder.encodeInto(cell, bytes.subarray(offset + 4))
-            count(written)
-            offset += written
+            const prepared = cell === null || Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            cells.push(prepared)
+            if (prepared !== null) length += prepared.length
           }
         }
       }
-      return bytes.subarray(0, offset)
+      return encodedReply(length, (bytes) => {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        let offset = 0
+        let next = 0
+        const count = (value: number) => {
+          view.setUint32(offset, value, true)
+          offset += 4
+        }
+        count(statements.length)
+        for (const rows of statements) {
+          count(rows.length)
+          for (const row of rows) {
+            count(row.length)
+            for (let column = 0; column < row.length; column++) {
+              const cell = cells[next++] as string | Uint8Array | null
+              if (cell === null) {
+                count(NULL_CELL)
+                continue
+              }
+              count(cell.length)
+              if (typeof cell === 'string') state.encoder.encodeInto(cell, bytes.subarray(offset))
+              else bytes.set(cell, offset)
+              offset += cell.length
+            }
+          }
+        }
+        if (offset !== length) throw new Error('SQL rows encoded to an unexpected length')
+      })
     },
 
     receive(entry: Socket, data: unknown) {
@@ -1044,6 +1054,8 @@ async function create(
       state.inflight.delete(id)
       if ('ok' in reply && isFramed(reply.ok))
         internal.enter('complete_bytes', id, ...internal.writeFramed(reply.ok))
+      else if ('ok' in reply && isEncoded(reply.ok))
+        internal.enter('complete_bytes', id, ...internal.writeEncoded(reply.ok))
       else if ('ok' in reply && reply.ok instanceof Uint8Array)
         internal.enter('complete_bytes', id, ...internal.writeBytes(reply.ok))
       else internal.enter('complete', id, ...internal.write(reply))
@@ -1125,6 +1137,18 @@ async function create(
         (target: Uint8Array) => {
           const started = performance.now()
           target.set(bytes)
+          state.timings.record('bridge.copy', performance.now() - started)
+        },
+      ] as const
+    },
+
+    writeEncoded(reply: Encoded) {
+      state.counters.bridge_reply_bytes += reply.length
+      return [
+        reply.length,
+        (target: Uint8Array) => {
+          const started = performance.now()
+          reply.fill(target)
           state.timings.record('bridge.copy', performance.now() - started)
         },
       ] as const
@@ -1800,10 +1824,22 @@ export function encodeError(error: unknown) {
 
 export type AgentRuntime = Awaited<ReturnType<typeof create>>
 
+const ENCODED = Symbol('encoded')
+
 const FRAMED = Symbol('framed')
 
 const rootRegionSchema =
   'CREATE TABLE IF NOT EXISTS nanocode_root_region (session_id TEXT PRIMARY KEY, region BLOB NOT NULL)'
+
+type Encoded = { [ENCODED]: true; fill(target: Uint8Array): void; length: number }
+
+function encodedReply(length: number, fill: (target: Uint8Array) => void): Encoded {
+  return { [ENCODED]: true, fill, length }
+}
+
+function isEncoded(value: unknown): value is Encoded {
+  return typeof value === 'object' && value !== null && ENCODED in value
+}
 
 type Framed = { [FRAMED]: true; head: unknown; body: Uint8Array }
 

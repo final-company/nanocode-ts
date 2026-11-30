@@ -1,4 +1,5 @@
 import type * as Contracts from '../Contracts.ts'
+import * as Utf8 from '../internal/Utf8.ts'
 
 export type Cursor = {
   raw(): IterableIterator<Contracts.SqlValue[]>
@@ -39,7 +40,7 @@ const integerBytes = BigInt64Array.BYTES_PER_ELEMENT
 export function bytes(values: readonly Contracts.SqlValue[]): number {
   let total = 0
   for (const value of values) {
-    if (typeof value === 'string') total += new TextEncoder().encode(value).length
+    if (typeof value === 'string') total += Utf8.length(value)
     else if (value instanceof ArrayBuffer) total += value.byteLength
     else if (typeof value === 'number') total += integerBytes
   }
