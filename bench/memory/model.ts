@@ -157,14 +157,27 @@ export async function start() {
     let firstByteMs: number | null = null
     let tail = Buffer.alloc(0)
 
-    for await (const chunk of request as AsyncIterable<Buffer>) {
-      firstByteMs ??= performance.now() - began
-      bodyBytes += chunk.length
-      hash.update(chunk)
-      const window = tail.length === 0 ? chunk : Buffer.concat([tail, chunk])
-      for (const [index, needle] of needles.entries())
-        if (!seen.has(index) && window.includes(needle)) seen.add(index)
-      tail = Buffer.from(window.subarray(Math.max(0, window.length - longest + 1)))
+    try {
+      for await (const chunk of request as AsyncIterable<Buffer>) {
+        firstByteMs ??= performance.now() - began
+        bodyBytes += chunk.length
+        hash.update(chunk)
+        const window = tail.length === 0 ? chunk : Buffer.concat([tail, chunk])
+        for (const [index, needle] of needles.entries())
+          if (!seen.has(index) && window.includes(needle)) seen.add(index)
+        tail = Buffer.from(window.subarray(Math.max(0, window.length - longest + 1)))
+      }
+    } catch (error) {
+      anomalies.push(
+        n +
+          ': the body ended after ' +
+          bodyBytes +
+          ' of ' +
+          request.headers['content-length'] +
+          ' bytes: ' +
+          String(error),
+      )
+      return
     }
 
     const path = new URL(request.url ?? '/', 'http://model').pathname
