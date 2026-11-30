@@ -10,7 +10,7 @@ use std::{
 use nanocode::{
     codex::transport::host::{
         ConnectedHost, HostConnectRequest, HostConnection, HostConnectionMetadata, HostError,
-        HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http,
+        HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http, send_http_body,
     },
     http::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin},
 };
@@ -279,6 +279,14 @@ impl HostTransport for WorkerTransport {
         body: &'a str,
     ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
         Box::pin(send_http(self, request, body))
+    }
+
+    fn http_body<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+        body: RequestBody,
+    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        Box::pin(send_http_body(self, request, body))
     }
 
     fn sleep<'a>(&'a self, _session_id: &'a str, duration: Duration) -> HostFuture<'a, ()> {
