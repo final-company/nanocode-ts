@@ -431,6 +431,37 @@ function sampler(worker: Worker, sampleMs: number) {
 
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
 
+type Uploads = { requests: number; writeMs: number; writes: number }
+
+type Metrics = {
+  runtime?: {
+    model_requests?: number
+    timing?: { spans?: Record<string, { count?: number; total_ms?: number }> }
+  }
+}
+
+async function uploads(worker: Worker, session: string): Promise<Uploads> {
+  const response = await fetch(worker.base + '/sessions/' + session + '/metrics', {
+    headers: { authorization: 'Bearer ' + token },
+  }).catch(() => undefined)
+  const runtime = response?.ok ? ((await response.json()) as Metrics).runtime : undefined
+  const span = runtime?.timing?.spans?.['host.http_write']
+  return {
+    requests: runtime?.model_requests ?? 0,
+    writeMs: span?.total_ms ?? 0,
+    writes: span?.count ?? 0,
+  }
+}
+
+function uploaded(start: Uploads, end: Uploads): Uploads {
+  if (end.requests < start.requests) return end
+  return {
+    requests: end.requests - start.requests,
+    writeMs: Math.round(end.writeMs - start.writeMs),
+    writes: end.writes - start.writes,
+  }
+}
+
 async function turn(
   worker: Worker,
   endpoint: Awaited<ReturnType<typeof Model.start>>,
@@ -453,6 +484,7 @@ async function turn(
   const rssBefore = status(pid, 'VmRSS')
   worker.gc.count = 0
   worker.gc.peak = 0
+  const uploadsBefore = await uploads(worker, options.session)
   endpoint.queue.push(...options.replies)
   const first = endpoint.requests.length
   const stopSampling = sampler(worker, options.sampleMs)
@@ -473,11 +505,14 @@ async function turn(
   if (submitted.status !== 200 && submitted.status !== 202)
     throw new Error('submitting answered ' + submitted.status + ' ' + (await submitted.text()))
   let report: { error?: unknown; status?: string } = {}
+  let uploadsSeen = uploadsBefore
   for (;;) {
     const response = await fetch(worker.base + '/sessions/' + options.session + '/turns/' + id, {
       headers,
     }).catch(() => undefined)
     if (response?.ok) report = (await response.json()) as typeof report
+    const uploadsNow = await uploads(worker, options.session)
+    if (uploadsNow.requests >= uploadsSeen.requests) uploadsSeen = uploadsNow
     if (
       report.status === 'completed' ||
       report.status === 'failed' ||
@@ -492,6 +527,8 @@ async function turn(
   }
   const turnMs = performance.now() - started
   const samples = await stopSampling()
+  const uploadsEnd = await uploads(worker, options.session)
+  const uploadsAfter = uploadsEnd.requests >= uploadsSeen.requests ? uploadsEnd : uploadsSeen
   const after = await settled(worker.inspector)
   const written = await writes(worker.inspector)
   const requests = endpoint.requests.slice(first)
@@ -542,6 +579,7 @@ async function turn(
     samples: samples.length,
     status: report.status ?? 'unknown',
     turnMs: Math.round(turnMs),
+    uploads: uploaded(uploadsBefore, uploadsAfter),
   }
 }
 
@@ -612,6 +650,13 @@ function line(result: Result) {
     'retained js ' + String(mib(result.after.used)).padStart(6),
     'wasm [' + result.peak.wasmList.map(mib).join(' ') + ']',
     String(result.turnMs).padStart(7) + ' ms',
+    'http_write ' +
+      result.uploads.writes +
+      '/' +
+      result.uploads.requests +
+      ' req ' +
+      result.uploads.writeMs +
+      ' ms',
     String(result.samples).padStart(5) + ' samples',
     result.requests
       .map((request) => request.status + ':' + mib(request.bodyBytes) + '>' + request.echoed)
