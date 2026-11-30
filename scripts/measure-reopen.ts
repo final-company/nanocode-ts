@@ -235,12 +235,13 @@ function session() {
 
   const options = {
     dispatch: async (request) => {
+      if (!(request.body instanceof Uint8Array)) await new Response(request.body).arrayBuffer()
       const code = pending
       pending = null
       return answer(
         turn + '_' + step++,
         code,
-        Math.ceil(request.body.byteLength / workload.bytesPerToken),
+        Math.ceil(request.length / workload.bytesPerToken),
       )
     },
     tools: { call: async (_, input) => ({ key: input.key, value: workload.lookupValue }) },
