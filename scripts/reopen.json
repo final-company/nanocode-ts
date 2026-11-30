@@ -23,12 +23,23 @@
     "storeChars": 30000,
     "textChars": 4000,
     "turns": [200, 800, 3200],
-    "waitMs": 1
+    "waitMs": 1,
+    "gates": ["reopen", "reopen growth"]
   },
   "world": {
     "mathSeed": 24301,
     "seed": 1,
     "settleRounds": 64,
     "skipped": 1
+  },
+  "variants": {
+    "uncompacted": {
+      "compactWindowTokens": 100000000,
+      "literalChars": 1000,
+      "storeChars": 600,
+      "textChars": 400,
+      "turns": [200, 800, 1600],
+      "gates": []
+    }
   }
 }

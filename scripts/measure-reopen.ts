@@ -7,12 +7,19 @@ import { parseArgs } from 'node:util'
 const root = join(import.meta.dirname, '..')
 const { values } = parseArgs({
   options: {
+    budget: { type: 'string' },
     dist: { type: 'string', default: join(root, 'dist') },
-    output: { type: 'string', default: join(root, 'output', 'reopen') },
+    output: { type: 'string' },
+    workload: { type: 'string' },
   },
 })
 const config = JSON.parse(readFileSync(join(root, 'scripts', 'reopen.json'), 'utf8'))
-const { budget, workload } = config
+const { budget } = config
+const variant = values.workload === undefined ? {} : config.variants[values.workload]
+if (variant === undefined)
+  throw new Error('scripts/reopen.json names no workload ' + values.workload)
+const workload = { ...config.workload, ...variant }
+const output = values.output ?? join(root, 'output', 'reopen', values.workload ?? 'compacted')
 
 const { settleRounds, seed } = config.world
 
@@ -115,6 +122,9 @@ const compiled = await WebAssembly.compile(readFileSync(join(values.dist, 'nanoc
 const encoder = new TextEncoder()
 const literal = 'L'.repeat(workload.literalChars)
 const mebibytes = (bytes) => (bytes / 2 ** 20).toFixed(1) + ' MiB'
+const memoryBudget = values.budget === undefined ? undefined : Number(values.budget)
+if (memoryBudget !== undefined && (!Number.isSafeInteger(memoryBudget) || memoryBudget <= 0))
+  throw new Error('--budget must be a positive integer of bytes')
 
 const program = (turn) =>
   "const big = '" +
@@ -238,11 +248,7 @@ function session() {
       if (!(request.body instanceof Uint8Array)) await new Response(request.body).arrayBuffer()
       const code = pending
       pending = null
-      return answer(
-        turn + '_' + step++,
-        code,
-        Math.ceil(request.length / workload.bytesPerToken),
-      )
+      return answer(turn + '_' + step++, code, Math.ceil(request.length / workload.bytesPerToken))
     },
     tools: { call: async (_, input) => ({ key: input.key, value: workload.lookupValue }) },
   }
@@ -256,6 +262,7 @@ function session() {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
           live() {},
           log_restarts: workload.logRestarts,
+          ...(memoryBudget === undefined ? {} : { memory_budget: memoryBudget }),
           published() {},
           wake() {},
         },
@@ -306,14 +313,14 @@ function session() {
   }
 }
 
-rmSync(values.output, { force: true, recursive: true })
-mkdirSync(values.output, { recursive: true })
+rmSync(output, { force: true, recursive: true })
+mkdirSync(output, { recursive: true })
 
 const agent = session()
-const snapshot = (turns) => join(values.output, turns + '.sqlite')
+const snapshot = (turns) => join(output, turns + '.sqlite')
 await run(
   (async () => {
-    const built = storage(join(values.output, 'built.sqlite'))
+    const built = storage(join(output, 'built.sqlite'))
     const builder = await agent.open(built)
     let done = 0
     for (const turns of workload.turns) {
@@ -327,7 +334,7 @@ await run(
 
 const measured = []
 for (const turns of workload.turns) {
-  const file = join(values.output, turns + '-reopened.sqlite')
+  const file = join(output, turns + '-reopened.sqlite')
   copyFileSync(snapshot(turns), file)
   const store = storage(file)
   await run(
@@ -344,9 +351,20 @@ for (const turns of workload.turns) {
 }
 
 const limit = budget.isolateBytes * budget.reopenShare
+const reported = ['reopen', 'reopen growth', 'turn', 'turn growth'].filter(
+  (gate) => !workload.gates.includes(gate),
+)
 const first = measured[0]
 const last = measured.at(-1)
 const failures = []
+console.log(
+  (values.workload ?? 'compacted') +
+    ' workload, memory budget: ' +
+    (memoryBudget === undefined
+      ? 'none'
+      : memoryBudget + ' bytes (' + mebibytes(memoryBudget) + ')') +
+    (reported.length === 0 ? '' : ', reported but not gated: ' + reported.join(', ')),
+)
 for (const entry of measured) {
   console.log(
     'reopen after ' +
@@ -359,12 +377,25 @@ for (const entry of measured) {
       mebibytes(entry.after) +
       ' after the next turn',
   )
-  if (entry.bytes > limit)
+  if (entry.bytes > limit && workload.gates.includes('reopen'))
     failures.push(
       'reopen after ' +
         entry.turns +
         ' turns holds ' +
         mebibytes(entry.bytes) +
+        ' of ' +
+        mebibytes(limit),
+    )
+  if (
+    entry.after > limit &&
+    workload.gates.includes('turn') &&
+    !workload.turnReported.includes(entry.turns)
+  )
+    failures.push(
+      'the first turn after a reopen after ' +
+        entry.turns +
+        ' turns holds ' +
+        mebibytes(entry.after) +
         ' of ' +
         mebibytes(limit),
     )
@@ -382,10 +413,35 @@ console.log(
     budget.growth +
     'x',
 )
-if (growth > budget.growth)
+if (growth > budget.growth && workload.gates.includes('reopen growth'))
   failures.push(
     'reopen memory grows ' +
       growth.toFixed(2) +
+      'x from ' +
+      first.turns +
+      ' to ' +
+      last.turns +
+      ' turns, more than ' +
+      budget.growth +
+      'x',
+  )
+
+const turnGrowth = last.after / first.after
+console.log(
+  'first turn growth from ' +
+    first.turns +
+    ' to ' +
+    last.turns +
+    ' turns: ' +
+    turnGrowth.toFixed(2) +
+    'x of ' +
+    budget.growth +
+    'x',
+)
+if (turnGrowth > budget.growth && workload.gates.includes('turn growth'))
+  failures.push(
+    'the first turn after a reopen grows ' +
+      turnGrowth.toFixed(2) +
       'x from ' +
       first.turns +
       ' to ' +
