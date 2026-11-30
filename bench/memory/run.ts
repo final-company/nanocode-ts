@@ -51,6 +51,7 @@ const here = Path.dirname(fileURLToPath(import.meta.url))
 const repository = Path.resolve(here, '../..')
 const mebibyte = 1_048_576
 const isolateLimit = 128 * mebibyte
+const runtimeBudget = 64 * mebibyte
 const token = 'memory-token'
 const model = 'claude-opus-5-5'
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -394,6 +395,16 @@ async function turn(
   options: { label: string; replies: Model.Reply[]; sampleMs: number; session: string },
 ) {
   const pid = worker.proc.pid!
+  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
+  for (const deadline = Date.now() + 10_000; Date.now() < deadline; await sleep(50)) {
+    const metrics = await fetch(worker.base + '/sessions/' + options.session + '/metrics', {
+      headers,
+    })
+    const runtime = metrics.ok
+      ? ((await metrics.json()) as { runtime?: { wasm_memory_bytes?: number } }).runtime
+      : undefined
+    if ((runtime?.wasm_memory_bytes ?? 0) <= runtimeBudget) break
+  }
   const before = await settled(worker.inspector)
   Fs.writeFileSync('/proc/' + pid + '/clear_refs', '5')
   const rssBefore = status(pid, 'VmRSS')
@@ -404,7 +415,6 @@ async function turn(
   const stopSampling = sampler(worker, options.sampleMs)
   const started = performance.now()
   const id = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
-  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
   const submitted = await fetch(worker.base + '/sessions/' + options.session + '/turns', {
     body: JSON.stringify({
       claude_orchestration: 'direct',
@@ -505,7 +515,10 @@ function line(result: Result) {
     'conv ' + String(mib(result.conversationBytes)).padStart(6),
     'js ' + String(mib(result.peak.used)).padStart(6),
     'gc ' + String(mib(result.gc.peak)).padStart(6),
-    'wasm ' + String(mib(result.peak.wasm)).padStart(6),
+    'wasm ' +
+      String(mib(result.before.wasm)).padStart(6) +
+      ' -> ' +
+      String(mib(result.peak.wasm)).padStart(6),
     'sum ' + String(mib(result.peak.combined)).padStart(6),
     'backing ' + String(mib(result.peak.backing)).padStart(6),
     'hwm ' + String(mib(result.rss.hwm)).padStart(6),
@@ -675,7 +688,7 @@ function configFile(dir: string, modules: readonly string[], url: string) {
     RECOVERY_DELAY_MS: '5000',
     REMOTE_MAX_FRAME_BYTES: '1048576',
     REMOTE_TIMEOUT_MS: '30000',
-    RUNTIME_MEMORY_BUDGET_BYTES: '67108864',
+    RUNTIME_MEMORY_BUDGET_BYTES: String(runtimeBudget),
   })
 }
 
