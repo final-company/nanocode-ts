@@ -79,8 +79,12 @@ const twins: ReadonlyMap<string, string> = new Map([
     'DELETE FROM nanocode_checkpoint WHERE scope = $1::text',
   ],
   [
-    'INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) VALUES (?1, CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5, ?6)',
-    'INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) VALUES ($1::text, CAST($2::text AS INTEGER), CAST($3::text AS INTEGER), CAST($4::text AS BIGINT), $5::text, $6::text)',
+    'INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) SELECT ?1, CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5, ?6 WHERE NOT EXISTS (SELECT 1 FROM nanocode_checkpoint WHERE scope = ?1 AND seq > CAST(?4 AS INTEGER)) ON CONFLICT (scope, part) DO UPDATE SET parts = excluded.parts, seq = excluded.seq, version = excluded.version, body = excluded.body WHERE nanocode_checkpoint.seq <= excluded.seq',
+    'INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) SELECT $1::text, CAST($2::text AS INTEGER), CAST($3::text AS INTEGER), CAST($4::text AS BIGINT), $5::text, $6::text WHERE NOT EXISTS (SELECT 1 FROM nanocode_checkpoint WHERE scope = $1::text AND seq > CAST($4::text AS BIGINT)) ON CONFLICT (scope, part) DO UPDATE SET parts = excluded.parts, seq = excluded.seq, version = excluded.version, body = excluded.body WHERE nanocode_checkpoint.seq <= excluded.seq',
+  ],
+  [
+    'DELETE FROM nanocode_checkpoint WHERE scope = ?1 AND (seq < (SELECT max(seq) FROM nanocode_checkpoint WHERE scope = ?1) OR (seq = CAST(?2 AS INTEGER) AND part >= CAST(?3 AS INTEGER)))',
+    'DELETE FROM nanocode_checkpoint WHERE scope = $1::text AND (seq < (SELECT max(seq) FROM nanocode_checkpoint WHERE scope = $1::text) OR (seq = CAST($2::text AS BIGINT) AND part >= CAST($3::text AS INTEGER)))',
   ],
 ])
 
