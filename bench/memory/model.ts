@@ -207,6 +207,7 @@ export async function start() {
     expectations = [...expectations, ...sent.needles.map((needle) => ({ needle }))]
   })
 
+  server.keepAliveTimeout = 0
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   if (address === null || typeof address === 'string') throw new Error('the model has no port')
