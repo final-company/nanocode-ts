@@ -1,0 +1,771 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import * as Fs from 'node:fs'
+import * as Net from 'node:net'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
+import type { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { rolldown } from 'rolldown'
+import workerdModule from 'workerd'
+import * as Model from './model.ts'
+
+type Build = { name: string; root: string; wasm: string }
+
+type Config = {
+  builds: Build[]
+  growInput: number
+  growThinking: number
+  repeat: number
+  retry: boolean
+  sampleMs: number
+  scenarios: string[]
+  sizes: number[]
+  thinking: { megabytes: number; rounds: number }[]
+  tool: number[]
+}
+
+type Heap = { backing: number; embedder: number; total: number; used: number }
+
+type Sample = Heap & { at: number; wasm: number[] }
+
+type Worker = {
+  base: string
+  bundle: string
+  gc: { count: number; peak: number }
+  inspector: Inspector
+  log: () => string
+  proc: ChildProcess
+}
+
+type Inspector = {
+  close: () => void
+  contexts: Set<number>
+  send: (method: string, params?: object) => Promise<Record<string, unknown>>
+}
+
+const workerd: string =
+  typeof workerdModule === 'string'
+    ? workerdModule
+    : (workerdModule as unknown as { default: string }).default
+const here = Path.dirname(fileURLToPath(import.meta.url))
+const repository = Path.resolve(here, '../..')
+const mebibyte = 1_048_576
+const isolateLimit = 128 * mebibyte
+const token = 'memory-token'
+const model = 'claude-opus-5-5'
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const mib = (bytes: number) => Number((bytes / mebibyte).toFixed(1))
+
+function parse(argv: readonly string[]): Config {
+  const flags = new Map<string, string>()
+  for (let index = 0; index < argv.length; index += 2) {
+    const name = argv[index] ?? ''
+    const value = argv[index + 1]
+    if (!name.startsWith('--') || value === undefined)
+      throw new Error('expected --name value pairs, got ' + name)
+    flags.set(name.slice(2), value)
+  }
+  const numbers = (name: string, fallback: string) =>
+    (flags.get(name) ?? fallback)
+      .split(',')
+      .filter(Boolean)
+      .map((value) => {
+        const parsed = Number(value)
+        if (!Number.isFinite(parsed) || parsed <= 0)
+          throw new Error('--' + name + ' takes positive numbers')
+        return parsed
+      })
+  const builds = (flags.get('builds') ?? 'current=.@dist/nanocode_wasm.wasm')
+    .split(',')
+    .map((spec) => {
+      const match = /^([^=]+)=([^@]+)@(.+)$/.exec(spec)
+      if (!match) throw new Error('--builds takes name=root@wasm entries, got ' + spec)
+      const root = Path.resolve(repository, match[2]!)
+      return { name: match[1]!, root, wasm: Path.resolve(root, match[3]!) }
+    })
+  const thinking = (flags.get('thinking') ?? '20x1,50x10')
+    .split(',')
+    .filter(Boolean)
+    .map((spec) => {
+      const match = /^(\d+(?:\.\d+)?)x(\d+)$/.exec(spec)
+      if (!match) throw new Error('--thinking takes <megabytes>x<rounds> entries, got ' + spec)
+      return { megabytes: Number(match[1]), rounds: Number(match[2]) }
+    })
+  return {
+    builds,
+    growInput: numbers('grow-input', '2')[0]!,
+    growThinking: numbers('grow-thinking', '2')[0]!,
+    repeat: numbers('repeat', '1')[0]!,
+    retry: (flags.get('retry') ?? 'true') === 'true',
+    sampleMs: numbers('sample-ms', '10')[0]!,
+    scenarios: (flags.get('scenarios') ?? 'grow,thinking,tool').split(','),
+    sizes: numbers('sizes', '5,20,50,100'),
+    thinking,
+    tool: numbers('tool', '20'),
+  }
+}
+
+async function bundle(build: Build, dir: string) {
+  const app = Path.join(build.root, 'src', 'cloudflare', 'index.ts')
+  const made = await rolldown({
+    external: [/^cloudflare:/, /^node:/, /\.wasm$/],
+    input: Path.join(here, 'worker.ts'),
+    logLevel: 'silent',
+    platform: 'neutral',
+    resolve: {
+      alias: { 'nanocode-ts-bench-app': app },
+      conditionNames: ['workerd', 'worker', 'import', 'default'],
+    },
+  })
+  const { output: chunks } = await made.generate({ format: 'esm' })
+  await made.close()
+  const modules: string[] = []
+  const wasm = new Set<string>()
+  for (const chunk of chunks) {
+    if (chunk.type !== 'chunk') continue
+    Fs.writeFileSync(Path.join(dir, chunk.fileName), chunk.code)
+    const name = JSON.stringify(chunk.fileName)
+    const entry = '(name = ' + name + ', esModule = embed ' + name + ')'
+    if (chunk.isEntry) modules.unshift(entry)
+    else modules.push(entry)
+    for (const one of [...chunk.imports, ...chunk.dynamicImports])
+      if (one.endsWith('.wasm')) wasm.add(one)
+  }
+  if (!wasm.has('nanocode-ts/nanocode_wasm.wasm'))
+    throw new Error('the bundle does not import nanocode_wasm.wasm')
+  for (const specifier of wasm) {
+    const file =
+      specifier === 'nanocode-ts/nanocode_wasm.wasm'
+        ? build.wasm
+        : Path.join(repository, 'dist', Path.basename(specifier))
+    if (specifier.endsWith('/python.wasm') || specifier.endsWith('/psh.wasm')) continue
+    Fs.copyFileSync(file, Path.join(dir, Path.basename(specifier)))
+    modules.push(
+      '(name = ' +
+        JSON.stringify(specifier) +
+        ', wasm = embed ' +
+        JSON.stringify(Path.basename(specifier)) +
+        ')',
+    )
+  }
+  return modules
+}
+
+function config(dir: string, modules: readonly string[], vars: Record<string, string>) {
+  const storage = Path.join(dir, 'storage')
+  Fs.mkdirSync(storage, { recursive: true })
+  const file = Path.join(dir, 'config.capnp')
+  Fs.writeFileSync(
+    file,
+    [
+      'using Workerd = import "/workerd/workerd.capnp";',
+      'const config :Workerd.Config = (',
+      '  v8Flags = ["--expose-gc", "--trace-gc"],',
+      '  services = [',
+      '    (name = "main", worker = .worker),',
+      '    (name = "storage", disk = (path = ' + JSON.stringify(storage) + ', writable = true)),',
+      '    (name = "internet", network = (allow = ["public", "private", "local"])),',
+      '  ],',
+      '  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],',
+      ');',
+      'const worker :Workerd.Worker = (',
+      '  modules = [' + modules.join(', ') + '],',
+      '  compatibilityDate = "2026-10-16",',
+      '  bindings = [',
+      '    (name = "SESSIONS", durableObjectNamespace = "AgentSession"),',
+      ...Object.entries(vars).map(
+        ([name, value]) =>
+          '    (name = ' + JSON.stringify(name) + ', text = ' + JSON.stringify(value) + '),',
+      ),
+      '  ],',
+      '  durableObjectNamespaces = [',
+      '    (className = "AgentSession", uniqueKey = "nanocode-memory-bench", enableSql = true),',
+      '  ],',
+      '  durableObjectStorage = (localDisk = "storage"),',
+      '  globalOutbound = "internet",',
+      ');',
+      '',
+    ].join('\n'),
+  )
+  return file
+}
+
+function freePort() {
+  return new Promise<number>((resolve, reject) => {
+    const server = Net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      server.close(() =>
+        typeof address === 'object' && address
+          ? resolve(address.port)
+          : reject(new Error('no port')),
+      )
+    })
+  })
+}
+
+async function inspect(port: number): Promise<Inspector> {
+  const deadline = Date.now() + 30_000
+  let url = ''
+  while (!url) {
+    const targets = await fetch('http://127.0.0.1:' + port + '/json/list').then(
+      (response) => response.json() as Promise<{ webSocketDebuggerUrl?: string }[]>,
+      () => [],
+    )
+    url = targets.find((target) => target.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ''
+    if (!url && Date.now() > deadline) throw new Error('workerd lists no inspector target')
+    if (!url) await sleep(100)
+  }
+  const socket = new WebSocket(url)
+  const pending = new Map<
+    number,
+    (reply: { error?: unknown; result?: Record<string, unknown> }) => void
+  >()
+  const contexts = new Set<number>()
+  let serial = 0
+  socket.addEventListener('message', (message) => {
+    const reply = JSON.parse(String(message.data)) as {
+      id?: number
+      method?: string
+      params?: { context?: { id: number }; executionContextId?: number }
+    }
+    if (reply.method === 'Runtime.executionContextCreated' && reply.params?.context)
+      contexts.add(reply.params.context.id)
+    if (reply.method === 'Runtime.executionContextDestroyed' && reply.params?.executionContextId)
+      contexts.delete(reply.params.executionContextId)
+    if (reply.id === undefined) return
+    pending.get(reply.id)?.(reply)
+    pending.delete(reply.id)
+  })
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true })
+    socket.addEventListener('error', reject, { once: true })
+  })
+  const inspector: Inspector = {
+    close: () => socket.close(),
+    contexts,
+    send: (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = ++serial
+        pending.set(id, (reply) =>
+          reply.error
+            ? reject(new Error(method + ': ' + JSON.stringify(reply.error)))
+            : resolve(reply.result ?? {}),
+        )
+        socket.send(JSON.stringify({ id, method, params }))
+      }),
+  }
+  await inspector.send('Runtime.enable')
+  return inspector
+}
+
+async function launch(dir: string, file: string): Promise<Worker> {
+  const port = await freePort()
+  const proc = spawn(
+    'stdbuf',
+    [
+      '-oL',
+      workerd,
+      'serve',
+      file,
+      '--experimental',
+      '--control-fd=3',
+      '--inspector-addr=127.0.0.1:' + port,
+    ],
+    { cwd: dir, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] },
+  )
+  let log = ''
+  let partial = ''
+  const gc = { count: 0, peak: 0 }
+  proc.stdout!.on('data', (chunk) => {
+    partial += chunk
+    const lines = partial.split('\n')
+    partial = lines.pop() ?? ''
+    for (const text of lines) {
+      const traced =
+        /(?:Scavenge|Mark-Compact|Mark-Sweep)[^\d]*?([\d.]+) \(([\d.]+)\) -> ([\d.]+) \(([\d.]+)\) MB/.exec(
+          text,
+        )
+      if (traced) {
+        gc.count++
+        gc.peak = Math.max(gc.peak, Number(traced[1]) * mebibyte)
+      } else log = (log + text + '\n').slice(-20_000)
+    }
+  })
+  proc.stderr!.on('data', (chunk) => (log = (log + chunk).slice(-20_000)))
+  const base = await new Promise<string>((resolve, reject) => {
+    let control = ''
+    ;(proc.stdio[3] as Readable).on('data', (chunk) => {
+      control += chunk
+      for (const line of control.split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const event = JSON.parse(line) as { event?: string; port?: number; socket?: string }
+          if (event.event === 'listen' && event.socket === 'http')
+            resolve('http://127.0.0.1:' + event.port)
+        } catch {}
+      }
+    })
+    proc.on('error', reject)
+    proc.on('exit', (code) => reject(new Error('workerd exited ' + code + '\n' + log)))
+  })
+  const health = await fetch(base + '/health')
+  if (!health.ok) throw new Error('the worker answered /health with ' + health.status + '\n' + log)
+  const inspector = await inspect(port)
+  return { base, bundle: dir, gc, inspector, log: () => log, proc }
+}
+
+async function stop(worker: Worker) {
+  worker.inspector.close()
+  if (worker.proc.exitCode !== null || worker.proc.signalCode !== null) return
+  const exited = new Promise((resolve) => worker.proc.once('exit', resolve))
+  worker.proc.kill('SIGKILL')
+  await exited
+}
+
+async function heap(inspector: Inspector): Promise<Heap> {
+  const usage = await inspector.send('Runtime.getHeapUsage')
+  return {
+    backing: Number(usage['backingStorageSize'] ?? 0),
+    embedder: Number(usage['embedderHeapUsedSize'] ?? 0),
+    total: Number(usage['totalSize'] ?? 0),
+    used: Number(usage['usedSize'] ?? 0),
+  }
+}
+
+async function evaluate(inspector: Inspector, expression: string) {
+  const values = await Promise.all(
+    [...inspector.contexts].map((contextId) =>
+      inspector.send('Runtime.evaluate', { contextId, expression, returnByValue: true }).then(
+        (result) => (result['result'] as { value?: unknown } | undefined)?.value,
+        () => undefined,
+      ),
+    ),
+  )
+  return values.filter((value) => value !== undefined)
+}
+
+async function wasm(inspector: Inspector): Promise<number[]> {
+  const values = await evaluate(inspector, 'globalThis.nanocodeMemory?.()')
+  return values.flatMap((value) =>
+    typeof value === 'string' ? (JSON.parse(value) as { live: number[] }).live : [],
+  )
+}
+
+async function settled(inspector: Inspector) {
+  await evaluate(inspector, 'gc()')
+  const [measured, memories] = await Promise.all([heap(inspector), wasm(inspector)])
+  return { ...measured, wasm: memories }
+}
+
+function status(pid: number, field: string) {
+  const text = Fs.readFileSync('/proc/' + pid + '/status', 'utf8')
+  const match = new RegExp('^' + field + ':\\s+(\\d+) kB', 'm').exec(text)
+  return match ? Number(match[1]) * 1024 : 0
+}
+
+function sampler(worker: Worker, sampleMs: number) {
+  const samples: Sample[] = []
+  const began = performance.now()
+  let running = true
+  const loop = (async () => {
+    while (running) {
+      const [measured, memories] = await Promise.all([
+        heap(worker.inspector),
+        wasm(worker.inspector),
+      ])
+      samples.push({ ...measured, at: performance.now() - began, wasm: memories })
+      await sleep(sampleMs)
+    }
+  })()
+  return async () => {
+    running = false
+    await loop
+    return samples
+  }
+}
+
+const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
+
+async function turn(
+  worker: Worker,
+  endpoint: Awaited<ReturnType<typeof Model.start>>,
+  options: { label: string; replies: Model.Reply[]; sampleMs: number; session: string },
+) {
+  const pid = worker.proc.pid!
+  const before = await settled(worker.inspector)
+  Fs.writeFileSync('/proc/' + pid + '/clear_refs', '5')
+  const rssBefore = status(pid, 'VmRSS')
+  worker.gc.count = 0
+  worker.gc.peak = 0
+  endpoint.queue.push(...options.replies)
+  const first = endpoint.requests.length
+  const stopSampling = sampler(worker, options.sampleMs)
+  const started = performance.now()
+  const id = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' }
+  const submitted = await fetch(worker.base + '/sessions/' + options.session + '/turns', {
+    body: JSON.stringify({
+      claude_orchestration: 'direct',
+      model,
+      prompt: 'Run the scripted step ' + options.label + '.',
+      provider: 'claude',
+      request_id: id,
+      thinking: 'high',
+    }),
+    headers,
+    method: 'POST',
+  })
+  if (submitted.status !== 200 && submitted.status !== 202)
+    throw new Error('submitting answered ' + submitted.status + ' ' + (await submitted.text()))
+  let report: { error?: unknown; status?: string } = {}
+  for (;;) {
+    const response = await fetch(worker.base + '/sessions/' + options.session + '/turns/' + id, {
+      headers,
+    }).catch(() => undefined)
+    if (response?.ok) report = (await response.json()) as typeof report
+    if (
+      report.status === 'completed' ||
+      report.status === 'failed' ||
+      report.status === 'cancelled'
+    )
+      break
+    if (worker.proc.exitCode !== null || worker.proc.signalCode !== null) {
+      report = { error: 'workerd exited\n' + worker.log().slice(-4000), status: 'crashed' }
+      break
+    }
+    await sleep(50)
+  }
+  const turnMs = performance.now() - started
+  const samples = await stopSampling()
+  const after = await settled(worker.inspector)
+  const requests = endpoint.requests.slice(first)
+  const left = endpoint.queue.length
+  endpoint.queue.length = 0
+  const peak = (pick: (sample: Sample) => number) => Math.max(0, ...samples.map(pick))
+  const combined = Math.max(
+    peak((sample) => sample.used + sample.backing + sum(sample.wasm)),
+    after.used + after.backing + sum(after.wasm),
+  )
+  return {
+    after: { used: after.used, wasm: sum(after.wasm), wasmList: after.wasm },
+    before: { used: before.used, wasm: sum(before.wasm) },
+    conversationBytes: Math.max(0, ...requests.map((request) => request.bodyBytes)),
+    gc: { ...worker.gc },
+    error:
+      report.status === 'completed'
+        ? undefined
+        : JSON.stringify(report.error ?? report).slice(0, 2000),
+    label: options.label,
+    peak: {
+      backing: peak((sample) => sample.backing),
+      combined,
+      embedder: peak((sample) => sample.embedder),
+      headroom: isolateLimit - combined,
+      total: peak((sample) => sample.total),
+      used: peak((sample) => sample.used),
+      wasm: Math.max(
+        peak((sample) => sum(sample.wasm)),
+        sum(after.wasm),
+      ),
+      wasmList: samples.reduce<number[]>(
+        (best, sample) => (sum(sample.wasm) > sum(best) ? sample.wasm : best),
+        after.wasm,
+      ),
+    },
+    repliesLeft: left,
+    requests: requests.map((request) => ({
+      bodyBytes: request.bodyBytes,
+      echoed: request.echoed + '/' + request.expected,
+      readMs: Math.round(request.readMs),
+      replied: request.replied,
+      responseBytes: request.responseBytes,
+      status: request.status,
+    })),
+    rss: { before: rssBefore, hwm: status(pid, 'VmHWM') },
+    samples: samples.length,
+    status: report.status ?? 'unknown',
+    turnMs: Math.round(turnMs),
+  }
+}
+
+type Result = Awaited<ReturnType<typeof turn>> & {
+  build: string
+  scenario: string
+  elapsedMs: number
+}
+
+function line(result: Result) {
+  return [
+    result.build.padEnd(8),
+    result.scenario.padEnd(10),
+    result.label.padEnd(24),
+    result.status.padEnd(9),
+    'conv ' + String(mib(result.conversationBytes)).padStart(6),
+    'js ' + String(mib(result.peak.used)).padStart(6),
+    'gc ' + String(mib(result.gc.peak)).padStart(6),
+    'wasm ' + String(mib(result.peak.wasm)).padStart(6),
+    'sum ' + String(mib(result.peak.combined)).padStart(6),
+    'backing ' + String(mib(result.peak.backing)).padStart(6),
+    'hwm ' + String(mib(result.rss.hwm)).padStart(6),
+    'retained js ' + String(mib(result.after.used)).padStart(6),
+    'wasm [' + result.peak.wasmList.map(mib).join(' ') + ']',
+    String(result.turnMs).padStart(7) + ' ms',
+    String(result.samples).padStart(5) + ' samples',
+    result.requests
+      .map((request) => request.status + ':' + mib(request.bodyBytes) + '>' + request.echoed)
+      .join(' '),
+  ].join('  ')
+}
+
+type Unit = { name: string; steps: Step[] }
+
+type Step = { label: string; replies: Model.Reply[] } | { label: 'reopen' }
+
+const small: Model.Reply = { kind: 'text', textBytes: 1024, thinkingBytes: 4096 }
+
+function units(config: Config): Unit[] {
+  const found: Unit[] = []
+  for (const name of config.scenarios) {
+    if (name === 'grow') found.push({ name, steps: [] })
+    else if (name === 'thinking')
+      for (const spec of config.thinking) {
+        const each = Math.round((spec.megabytes * mebibyte) / spec.rounds)
+        found.push({
+          name: 'thinking ' + spec.megabytes + 'MBx' + spec.rounds,
+          steps: [
+            {
+              label: 'thinking ' + spec.megabytes + 'MBx' + spec.rounds,
+              replies: [
+                ...Array.from(
+                  { length: spec.rounds - 1 },
+                  (): Model.Reply => ({
+                    inputBytes: 256,
+                    kind: 'tool',
+                    textBytes: 0,
+                    thinkingBytes: each,
+                  }),
+                ),
+                { kind: 'text', textBytes: 1024, thinkingBytes: each },
+              ],
+            },
+            { label: 'next turn', replies: [small] },
+            { label: 'reopen' },
+            { label: 'reopened turn', replies: [small] },
+          ],
+        })
+      }
+    else if (name === 'tool')
+      for (const megabytes of config.tool)
+        found.push({
+          name: 'tool ' + megabytes + 'MB',
+          steps: [
+            {
+              label: 'tool ' + megabytes + 'MB',
+              replies: [
+                {
+                  inputBytes: megabytes * mebibyte,
+                  kind: 'tool',
+                  textBytes: 0,
+                  thinkingBytes: 4096,
+                },
+                small,
+              ],
+            },
+            { label: 'next turn', replies: [small] },
+          ],
+        })
+    else throw new Error('unknown scenario ' + name)
+  }
+  return found
+}
+
+async function scenario(
+  unit: Unit,
+  build: Build,
+  options: { config: Config; endpoint: Awaited<ReturnType<typeof Model.start>>; out: string },
+) {
+  const { config, endpoint } = options
+  const dir = Path.join(
+    options.out,
+    build.name + '-' + unit.name.replace(/\W+/g, '-') + '-' + Date.now(),
+  )
+  Fs.mkdirSync(dir, { recursive: true })
+  const modules = await bundle(build, dir)
+  const file = configFile(dir, modules, endpoint.url)
+  endpoint.reset()
+  const results: Result[] = []
+  const began = performance.now()
+  let worker = await launch(dir, file)
+  const record = async (label: string, replies: Model.Reply[]) => {
+    const result: Result = {
+      ...(await turn(worker, endpoint, {
+        label,
+        replies,
+        sampleMs: config.sampleMs,
+        session: 'memory',
+      })),
+      build: build.name,
+      elapsedMs: Math.round(performance.now() - began),
+      scenario: unit.name,
+    }
+    results.push(result)
+    console.log(line(result))
+    Fs.appendFileSync(Path.join(options.out, 'turns.jsonl'), JSON.stringify(result) + '\n')
+    if (result.status !== 'completed')
+      throw new Error(label + ' ended ' + result.status + ': ' + result.error)
+    return result
+  }
+  const reopen = async () => {
+    await stop(worker)
+    worker = await launch(dir, file)
+  }
+  try {
+    await record('open', [small])
+    for (const step of unit.steps) {
+      if (!('replies' in step)) await reopen()
+      else await record(step.label, step.replies)
+    }
+    if (unit.name === 'grow') {
+      let conversation = 0
+      let growth = 0
+      for (const size of config.sizes) {
+        while (conversation < size * mebibyte) {
+          growth++
+          const grown = await record('grow ' + growth, [
+            {
+              inputBytes: config.growInput * mebibyte,
+              kind: 'tool',
+              textBytes: 0,
+              thinkingBytes: config.growThinking * mebibyte,
+            },
+            small,
+          ])
+          conversation = grown.conversationBytes
+        }
+        await record('steady ' + size + 'MB', [small])
+        if (config.retry)
+          await record('retry ' + size + 'MB', [{ kind: 'error', status: 529 }, small])
+        await reopen()
+        await record('reopen ' + size + 'MB', [small])
+      }
+    }
+  } catch (error) {
+    console.log(build.name + ' ' + unit.name + ' stopped: ' + String(error).slice(0, 1500))
+  } finally {
+    Fs.writeFileSync(Path.join(dir, 'workerd.log'), worker.log())
+    await stop(worker)
+    Fs.rmSync(Path.join(dir, 'storage'), { force: true, recursive: true })
+  }
+  return results
+}
+
+function configFile(dir: string, modules: readonly string[], url: string) {
+  return config(dir, modules, {
+    ACCESS_TOKEN: token,
+    EVENT_COALESCE_MS: '100',
+    EVENT_PAGE_SIZE: '128',
+    EVENT_STREAM_KEEPALIVE_MS: '5000',
+    EVENT_TAIL_BYTES: '4194304',
+    MODEL_AUTH: 'api_key',
+    MODEL_SOCKET_LINGER_MS: '30000',
+    MODEL_URL: url,
+    RECOVERY_BACKOFF_MS: '3600000',
+    RECOVERY_DELAY_MS: '5000',
+    REMOTE_MAX_FRAME_BYTES: '1048576',
+    REMOTE_TIMEOUT_MS: '30000',
+    RUNTIME_MEMORY_BUDGET_BYTES: '67108864',
+  })
+}
+
+const options = parse(process.argv.slice(2))
+const out = Path.join(
+  repository,
+  'output',
+  'bench',
+  'memory',
+  new Date().toISOString().replace(/[:.]/g, '-'),
+)
+Fs.mkdirSync(out, { recursive: true })
+const endpoint = await Model.start()
+const all: Result[] = []
+console.log(
+  'workerd ' +
+    Path.basename(Path.dirname(Path.dirname(workerd))) +
+    ', ' +
+    Os.cpus().length +
+    ' CPUs, out ' +
+    out,
+)
+for (let round = 0; round < options.repeat; round++)
+  for (const unit of units(options)) {
+    const order = round % 2 === 0 ? options.builds : [...options.builds].reverse()
+    for (const build of order)
+      all.push(...(await scenario(unit, build, { config: options, endpoint, out })))
+  }
+endpoint.close()
+
+const median = (values: readonly number[]) => {
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[Math.floor((sorted.length - 1) / 2)] ?? 0
+}
+const keys = [
+  ...new Set(
+    all
+      .filter((result) => !/^grow \d/.test(result.label))
+      .map((result) => result.scenario + ' / ' + result.label),
+  ),
+]
+const summary = keys.map((key) => ({
+  builds: options.builds.map((build) => {
+    const runs = all.filter(
+      (result) => result.build === build.name && result.scenario + ' / ' + result.label === key,
+    )
+    return {
+      backing: mib(median(runs.map((result) => result.peak.backing))),
+      build: build.name,
+      combined: mib(median(runs.map((result) => result.peak.combined))),
+      conversation: mib(median(runs.map((result) => result.conversationBytes))),
+      heap: mib(median(runs.map((result) => Math.max(result.gc.peak, result.peak.used)))),
+      runs: runs.length,
+      turnMs: median(runs.map((result) => result.turnMs)),
+      wasm: mib(median(runs.map((result) => result.peak.wasm))),
+    }
+  }),
+  key,
+}))
+for (const entry of summary)
+  console.log(
+    entry.key.padEnd(40) +
+      entry.builds
+        .map(
+          (build) =>
+            build.build +
+            ' n=' +
+            build.runs +
+            ' heap ' +
+            build.heap +
+            ' wasm ' +
+            build.wasm +
+            ' backing ' +
+            build.backing +
+            ' sum ' +
+            build.combined +
+            ' ' +
+            build.turnMs +
+            'ms',
+        )
+        .join(' | '),
+  )
+
+Fs.writeFileSync(
+  Path.join(out, 'results.json'),
+  JSON.stringify(
+    { anomalies: endpoint.anomalies, builds: options.builds, config: options, results: all },
+    null,
+    1,
+  ),
+)
+if (endpoint.anomalies.length)
+  console.log('anomalies:\n' + endpoint.anomalies.slice(0, 40).join('\n'))
