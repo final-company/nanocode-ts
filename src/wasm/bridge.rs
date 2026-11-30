@@ -84,7 +84,7 @@ pub enum Reply {
 }
 
 pub async fn request(request: Value) -> Reply {
-    send(encode(&request), None).await
+    send(encode(&request), None::<&[u8]>).await
 }
 
 struct Measured(usize);
@@ -108,7 +108,7 @@ fn encode(request: &impl serde::Serialize) -> Vec<u8> {
     bytes
 }
 
-async fn send(bytes: Vec<u8>, body: Option<&[u8]>) -> Reply {
+async fn send(bytes: Vec<u8>, body: Option<impl AsRef<[u8]>>) -> Reply {
     let id = NEXT.with_borrow_mut(|next| {
         *next = next
             .checked_add(1)
@@ -118,12 +118,15 @@ async fn send(bytes: Vec<u8>, body: Option<&[u8]>) -> Reply {
     let (sender, receiver) = oneshot::channel();
     PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
     let guard = Pending(id);
-    match body {
+    match &body {
         Some(body) => unsafe {
-            dispatch_body(id, bytes.as_ptr(), bytes.len(), body.as_ptr(), body.len())
+            let body = body.as_ref();
+            dispatch_body(id, bytes.as_ptr(), bytes.len(), body.as_ptr(), body.len());
         },
         None => unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) },
     }
+    drop(body);
+    drop(bytes);
     let response = receiver.await.expect("host request sender dropped");
     drop(guard);
     response
@@ -134,7 +137,7 @@ pub async fn call(request: Value) -> Result<Value, Value> {
 }
 
 pub async fn call_with(request: &impl serde::Serialize) -> Result<Value, Value> {
-    settle(send(encode(request), None).await)
+    settle(send(encode(request), None::<&[u8]>).await)
 }
 
 pub async fn call_bytes_with(
@@ -154,7 +157,7 @@ pub async fn call_optional_bytes(request: Value) -> Result<Option<Vec<u8>>, Valu
     }
 }
 
-pub async fn call_with_body(request: Value, body: &[u8]) -> Result<Value, Value> {
+pub async fn call_with_body(request: Value, body: impl AsRef<[u8]>) -> Result<Value, Value> {
     settle(send(encode(&request), Some(body)).await)
 }
 

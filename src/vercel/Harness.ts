@@ -324,7 +324,11 @@ export function create(options: create.Options = {}): Harness {
                   },
                 }
               : {}),
-            dispatch: (request, signal) => {
+            dispatch: async (request, signal) => {
+              const body =
+                request.body instanceof Uint8Array
+                  ? request.body
+                  : new Uint8Array(await new Response(request.body).arrayBuffer())
               if (request.provider == null && mcpServers.length)
                 return mcpFetch(request.endpoint, {
                   method: request.method,
@@ -332,15 +336,16 @@ export function create(options: create.Options = {}): Harness {
                   body:
                     request.method === 'GET' || request.method === 'HEAD'
                       ? undefined
-                      : (request.body as Uint8Array<ArrayBuffer>),
+                      : (body as Uint8Array<ArrayBuffer>),
                   signal,
                 })
               counts.model_requests++
+              const whole = { ...request, body }
               return plan
-                ? plan.dispatch(request, signal)
+                ? plan.dispatch(whole, signal)
                 : wallet
-                  ? wallet(request, signal)
-                  : dispatch(request, signal)
+                  ? wallet(whole, signal)
+                  : dispatch(whole, signal)
             },
             ...(plan?.socket ? { socket: plan.socket } : {}),
             tools: {

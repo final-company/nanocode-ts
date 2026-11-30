@@ -400,10 +400,16 @@ export async function prepare(
   const dispatch: Contracts.RuntimeOptions['dispatch'] = (request, signal) =>
     send(request.endpoint, {
       method: request.method,
-      headers: request.headers,
+      headers:
+        request.body instanceof Uint8Array
+          ? request.headers
+          : [...request.headers, ['content-length', String(request.length)]],
       ...(request.method === 'GET' || request.method === 'HEAD'
         ? {}
-        : { body: request.body as Uint8Array<ArrayBuffer> }),
+        : {
+            body: request.body as Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>,
+            duplex: 'half',
+          }),
       signal,
     })
   let link:

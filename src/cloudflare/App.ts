@@ -190,6 +190,7 @@ export type ModelDispatch = {
   authority: SessionAuthority
   endpoint: string
   headers: [string, string][]
+  length?: number
   origin: string | null
   subagent: Contracts.Subagent | null
   subscription: boolean
@@ -198,10 +199,26 @@ export type ModelDispatch = {
 
 type ModelHead = {
   abort: AbortController
-  body: Uint8Array
+  digest: Promise<string>
   id: string
   key: string
+  length: number
   response: Promise<Response>
+}
+
+function modelBody(request: {
+  body: Uint8Array | ReadableStream<Uint8Array>
+  length: number
+}): Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> {
+  return request.body instanceof Uint8Array
+    ? (request.body as Uint8Array<ArrayBuffer>)
+    : request.body.pipeThrough(new FixedLengthStream(request.length))
+}
+
+async function bodyDigest(body: Uint8Array<ArrayBuffer>): Promise<string> {
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
 }
 
 const modelHeadKey = (dispatch: ModelDispatch): string =>
@@ -2925,6 +2942,8 @@ ${input.request_id}`
                 this.dispatched(scope)
                 this.counts.model_dispatches++
                 if (request.provider == null && mcpServers.length) {
+                  if (!(request.body instanceof Uint8Array))
+                    throw new Error('an MCP request body must arrive whole')
                   const listing = (request.subagent ? mcpFetch(request.subagent) : sessionMcpFetch)(
                     request.endpoint,
                     {
@@ -2944,6 +2963,7 @@ ${input.request_id}`
                   endpoint: request.endpoint,
                   headers: request.headers,
                   authority,
+                  length: request.length,
                   origin: request.origin,
                   provider: request.provider ?? descriptor.provider ?? 'claude',
                   subagent: request.subagent,
@@ -2951,10 +2971,12 @@ ${input.request_id}`
                   ...(descriptor.payer ? { payer: descriptor.payer } : {}),
                 }
                 this.modelAt = Date.now()
+                const body = modelBody(request)
                 const responding =
+                  body instanceof Uint8Array &&
                   (request.subagent ?? null) === null &&
                   !request.headers.some(([name]) => name.toLowerCase() === 'x-nanocode-hedge')
-                    ? this.headed(scope, dispatch, request.body as Uint8Array, signal)
+                    ? this.headed(scope, dispatch, body, signal)
                     : egress(this.env).fetch(
                         new Request('https://egress.internal/model', {
                           method: 'POST',
@@ -2963,7 +2985,7 @@ ${input.request_id}`
                             'content-type': 'application/octet-stream',
                             'x-nanocode-model': headerJson(dispatch),
                           },
-                          body: request.body,
+                          body,
                         }),
                       )
                 this.dispatching?.()
@@ -4167,7 +4189,7 @@ ${input.request_id}`
                       subscription: false,
                     } satisfies ModelDispatch),
                   },
-                  body: request.body,
+                  body: modelBody(request),
                 }),
               )
             },
@@ -4662,6 +4684,7 @@ ${input.request_id}`
       }>('SELECT scope, id, dispatch, body FROM model_heads')) {
         const abort = new AbortController()
         const body = new Uint8Array(row.body)
+        const digest = bodyDigest(body)
         const response = egress(this.env).fetch(
           new Request('https://egress.internal/model', {
             method: 'POST',
@@ -4683,9 +4706,10 @@ ${input.request_id}`
         if (!heads) this.modelHeads.set(row.scope, (heads = []))
         heads.push({
           abort,
-          body,
+          digest,
           id: row.id,
           key: modelHeadKey(JSON.parse(row.dispatch) as ModelDispatch),
+          length: body.byteLength,
           response,
         })
         this.counts.model_head_prefetches++
@@ -4708,18 +4732,18 @@ ${input.request_id}`
     private async headed(
       scope: string,
       dispatch: ModelDispatch,
-      body: Uint8Array,
+      body: Uint8Array<ArrayBuffer>,
       signal: AbortSignal,
     ): Promise<Response> {
       const header = headerJson(dispatch)
       const key = modelHeadKey(dispatch)
+      const matching = (head: ModelHead) => head.key === key && head.length === body.byteLength
+      const candidates = (this.modelHeads.get(scope) ?? []).filter(matching)
+      const digest = candidates.length ? await bodyDigest(body) : undefined
+      const digests = new Map<ModelHead, string>()
+      for (const head of candidates) digests.set(head, await head.digest)
       const heads = this.modelHeads.get(scope) ?? []
-      const index = heads.findIndex(
-        (head) =>
-          head.key === key &&
-          head.body.byteLength === body.byteLength &&
-          head.body.every((byte, at) => byte === body[at]),
-      )
+      const index = heads.findIndex((head) => matching(head) && digests.get(head) === digest)
       const claimed = index < 0 ? undefined : heads.splice(index, 1)[0]
       if (!claimed) this.dropModelHeads(scope)
       const id = claimed?.id ?? crypto.randomUUID()

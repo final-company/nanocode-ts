@@ -5,6 +5,8 @@ import * as Timing from './Timing.ts'
 
 type Pending = { resolve(value: unknown): void; reject(reason: unknown): void }
 
+type Upload = { length: number; writer: WritableStreamDefaultWriter<Uint8Array>; written: number }
+
 const NULL_CELL = 0xffffffff
 
 const maxTimerMs = 2 ** 31 - 1
@@ -150,10 +152,12 @@ async function create(
         reader: ReadableStreamDefaultReader<Uint8Array>
         timing: Contracts.ModelTiming
         controller: AbortController | null
+        upload: number | undefined
       }
     >
     sockets: Map<number, Socket>
     commands: Map<number, Pending>
+    uploads: Map<number, Upload>
     watchers: Set<() => void>
     counters: Omit<Metrics, 'timing' | 'wasm_memory_bytes'>
     nextBody: number
@@ -194,10 +198,12 @@ async function create(
         reader: ReadableStreamDefaultReader<Uint8Array>
         timing: Contracts.ModelTiming
         controller: AbortController | null
+        upload: number | undefined
       }
     >(),
     sockets: new Map<number, Socket>(),
     commands: new Map<number, Pending>(),
+    uploads: new Map<number, Upload>(),
     watchers: new Set<() => void>(),
     counters: {
       initializations: 0,
@@ -408,6 +414,15 @@ async function create(
           }
           state.models.push(timing)
           if (state.models.length > Contracts.recentModelLimit) state.models.shift()
+          const upload: number | undefined = request.upload
+          const body: Uint8Array | ReadableStream<Uint8Array> =
+            upload === undefined ? request.body : internal.openUpload(upload, request.length)
+          if (upload !== undefined)
+            controller.signal.addEventListener(
+              'abort',
+              () => internal.closeUpload(upload, new Error('request cancelled')),
+              { once: true },
+            )
           let response: Response
           try {
             response = await state.options.dispatch(
@@ -416,7 +431,8 @@ async function create(
                 endpoint: request.endpoint,
                 method: request.method ?? 'POST',
                 headers: request.headers,
-                body: request.body,
+                body,
+                length: body instanceof Uint8Array ? body.byteLength : request.length,
                 origin: request.origin ?? null,
                 subagent: request.subagent ?? null,
               },
@@ -424,6 +440,7 @@ async function create(
               timing,
             )
           } catch (error) {
+            if (upload !== undefined) internal.closeUpload(upload, error)
             internal.finishModel(timing, controller.signal.aborted ? 'cancelled' : 'failed')
             throw error
           }
@@ -441,20 +458,21 @@ async function create(
             internal.finishModel(timing, 'failed')
             throw new Error('provider redirect rejected')
           }
-          const body = ++state.nextBody
+          const responseBody = ++state.nextBody
           const reader = (
             response.body ??
             new ReadableStream<Uint8Array>({ start: (controller) => controller.close() })
           ).getReader()
           const held = request.provider == null ? controller : null
-          state.bodies.set(body, { reader, timing, controller: held })
+          state.bodies.set(responseBody, { reader, timing, controller: held, upload })
           internal.onCancel(id, () => {
-            if (!state.bodies.delete(body)) return
+            if (!state.bodies.delete(responseBody)) return
             internal.finishModel(timing, 'cancelled')
+            if (upload !== undefined) internal.closeUpload(upload, new Error('request cancelled'))
             void reader.cancel().catch(() => undefined)
             held?.abort()
           })
-          return { id: body, status: response.status, headers: [...response.headers] }
+          return { id: responseBody, status: response.status, headers: [...response.headers] }
         }
         case 'http_read': {
           const body = state.bodies.get(request.id)
@@ -492,10 +510,43 @@ async function create(
           timing.bytes += chunk.value.byteLength
           return chunk.value
         }
+        case 'http_write': {
+          const upload = state.uploads.get(request.upload)
+          if (!upload) throw new Error('request body is closed')
+          const chunk: Uint8Array = request.body
+          upload.written += chunk.byteLength
+          if (upload.written > upload.length) {
+            const error = new Error(`request body exceeds its ${upload.length}-byte length`)
+            internal.closeUpload(request.upload, error)
+            throw error
+          }
+          await upload.writer.write(chunk)
+          return null
+        }
+        case 'http_finish': {
+          const upload = state.uploads.get(request.upload)
+          if (!upload) throw new Error('request body is closed')
+          state.uploads.delete(request.upload)
+          if (upload.written !== upload.length) {
+            const error = new Error(
+              `request body ended at ${upload.written} of ${upload.length} bytes`,
+            )
+            void upload.writer.abort(error).catch(() => undefined)
+            throw error
+          }
+          await upload.writer.close()
+          return null
+        }
+        case 'http_abort': {
+          internal.closeUpload(request.upload, new Error(request.message))
+          return null
+        }
         case 'http_close': {
           const body = state.bodies.get(request.id)
           if (body) {
             state.bodies.delete(request.id)
+            if (body.upload !== undefined)
+              internal.closeUpload(body.upload, new Error('response body closed'))
             internal.finishModel(body.timing, 'closed')
             body.controller?.abort()
             await body.reader.cancel().catch(() => undefined)
@@ -1042,6 +1093,20 @@ async function create(
       }
     },
 
+    openUpload(id: number, length: number): ReadableStream<Uint8Array> {
+      if (state.uploads.has(id)) throw new Error('request body ' + id + ' is already open')
+      const stream = new TransformStream<Uint8Array, Uint8Array>()
+      state.uploads.set(id, { length, writer: stream.writable.getWriter(), written: 0 })
+      return stream.readable
+    },
+
+    closeUpload(id: number, reason: unknown) {
+      const upload = state.uploads.get(id)
+      if (!upload) return
+      state.uploads.delete(id)
+      void upload.writer.abort(reason).catch(() => undefined)
+    },
+
     closeSockets(detail: string, outcome: Contracts.ModelTiming['outcome']) {
       for (const handle of [...state.sockets.keys()]) internal.closeSocket(handle, detail, outcome)
     },
@@ -1113,6 +1178,7 @@ async function create(
         controller?.abort()
       }
       state.bodies.clear()
+      for (const upload of [...state.uploads.keys()]) internal.closeUpload(upload, reason)
       internal.closeSockets('agent runtime disposed', 'cancelled')
       state.sockets.clear()
       const commands = [...state.commands.values()]

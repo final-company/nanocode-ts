@@ -5,7 +5,8 @@ type Request = {
   endpoint: string
   method: string
   headers: [string, string][]
-  body: Uint8Array
+  body: Uint8Array | ReadableStream<Uint8Array>
+  length: number
 }
 
 type Send<R extends Request, A extends unknown[]> = (
@@ -128,13 +129,11 @@ async function fetchTools<R extends Request, A extends unknown[]>(
   request: R,
   rest: A,
 ): Promise<Tool[] | undefined> {
+  const body = encoder.encode(
+    JSON.stringify({ jsonrpc: '2.0', id: 'nanocode-tools', method: 'tools/list', params: {} }),
+  )
   const response = await send(
-    {
-      ...request,
-      body: encoder.encode(
-        JSON.stringify({ jsonrpc: '2.0', id: 'nanocode-tools', method: 'tools/list', params: {} }),
-      ),
-    },
+    { ...request, body, length: body.byteLength },
     new AbortController().signal,
     ...rest,
   )
@@ -178,7 +177,8 @@ export function defer<R extends Request, A extends unknown[]>(
       request.provider != null ||
       request.method !== 'POST' ||
       !URL.canParse(request.endpoint) ||
-      !urls.has(key(request.endpoint))
+      !urls.has(key(request.endpoint)) ||
+      !(request.body instanceof Uint8Array)
     )
       return send(request, signal, ...rest)
     const url = listingKey(request.endpoint, request.headers)

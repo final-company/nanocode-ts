@@ -557,7 +557,8 @@ export type RuntimeOptions = {
       endpoint: string
       method: string
       headers: [string, string][]
-      body: Uint8Array
+      body: Uint8Array | ReadableStream<Uint8Array>
+      length: number
       origin: string | null
       subagent: Subagent | null
     },
