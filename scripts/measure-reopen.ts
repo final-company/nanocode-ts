@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -15,8 +14,34 @@ const { values } = parseArgs({
 const config = JSON.parse(readFileSync(join(root, 'scripts', 'reopen.json'), 'utf8'))
 const { budget, workload } = config
 
-const clock = { now: Date.parse(workload.epoch) }
+const { settleRounds, seed } = config.world
+
+const draws = (from) => {
+  let state = BigInt.asUintN(64, BigInt(from) * 0x9e3779b97f4a7c15n + 0x632be59bd9b4e019n)
+  const next = () => {
+    state = BigInt.asUintN(64, state + 0x9e3779b97f4a7c15n)
+    let z = state
+    z = BigInt.asUintN(64, (z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n)
+    z = BigInt.asUintN(64, (z ^ (z >> 27n)) * 0x94d049bb133111ebn)
+    return z ^ (z >> 31n)
+  }
+  return { float: () => Number(next() >> 11n) / 2 ** 53, next }
+}
+
+const random = draws(seed)
+for (let skipped = 0; skipped < config.world.skipped; skipped++) random.next()
+const bytes = (target) => {
+  const view = new Uint8Array(target.buffer, target.byteOffset, target.byteLength)
+  for (let index = 0; index < view.length; index++) view[index] = Number(random.next() & 0xffn)
+  return target
+}
+
+const epoch = Date.parse(workload.epoch)
+const clock = { now: epoch }
+const timers = []
+let sequence = 0
 const RealDate = Date
+const settle = globalThis.setImmediate
 globalThis.Date = class extends RealDate {
   constructor(...args) {
     super(...(args.length ? args : [clock.now]))
@@ -26,26 +51,24 @@ globalThis.Date = class extends RealDate {
     return clock.now
   }
 }
-performance.now = () => clock.now - Date.parse(workload.epoch)
-
-let counter = 0
-const random = (target) => {
-  const view = new Uint8Array(target.buffer, target.byteOffset, target.byteLength)
-  for (let offset = 0; offset < view.length; ) {
-    const block = createHash('sha256')
-      .update(workload.sessionId + ':' + counter++)
-      .digest()
-    const length = Math.min(block.length, view.length - offset)
-    view.set(block.subarray(0, length), offset)
-    offset += length
-  }
-  return target
+performance.now = () => clock.now - epoch
+globalThis.setTimeout = (fn, delay, ...args) => {
+  const timer = { args, at: clock.now + Math.max(0, Number(delay) || 0), fn, id: ++sequence }
+  timers.push(timer)
+  return timer
 }
-Object.defineProperty(crypto, 'getRandomValues', { configurable: true, value: random })
+globalThis.clearTimeout = (timer) => {
+  const index = timers.indexOf(timer)
+  if (index >= 0) timers.splice(index, 1)
+}
+Object.defineProperty(crypto, 'getRandomValues', { configurable: true, value: bytes })
 Object.defineProperty(crypto, 'randomUUID', {
   configurable: true,
   value: () => {
-    const hex = Buffer.from(random(new Uint8Array(16))).toString('hex')
+    const id = bytes(new Uint8Array(16))
+    id[6] = (id[6] & 0x0f) | 0x40
+    id[8] = (id[8] & 0x3f) | 0x80
+    const hex = Buffer.from(id).toString('hex')
     return [
       hex.slice(0, 8),
       hex.slice(8, 12),
@@ -55,7 +78,29 @@ Object.defineProperty(crypto, 'randomUUID', {
     ].join('-')
   },
 })
-Math.random = () => random(new Uint32Array(1))[0] / 2 ** 32
+Math.random = draws(seed ^ config.world.mathSeed).float
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function run(promise) {
+  const outcome = { done: false }
+  promise.then(
+    (value) => Object.assign(outcome, { done: true, value }),
+    (error) => Object.assign(outcome, { done: true, error }),
+  )
+  for (;;) {
+    for (let round = 0; round < settleRounds && !outcome.done; round++)
+      await new Promise((resolve) => settle(resolve))
+    if (outcome.done) break
+    if (timers.length === 0) throw new Error('nothing pending and the reopen did not finish')
+    timers.sort((left, right) => left.at - right.at || left.id - right.id)
+    const next = timers.shift()
+    clock.now = Math.max(clock.now, next.at)
+    next.fn(...next.args)
+  }
+  if ('error' in outcome) throw outcome.error
+  return outcome.value
+}
 
 const load = (path) => import(pathToFileURL(join(values.dist, path)).href)
 const [AgentRuntime, Blobs, Checkpoints, Sql] = await Promise.all(
@@ -198,7 +243,7 @@ function session() {
         Math.ceil(request.body.byteLength / workload.bytesPerToken),
       )
     },
-    tools: { call: async (_, input) => ({ key: input.key, value: turn }) },
+    tools: { call: async (_, input) => ({ key: input.key, value: workload.lookupValue }) },
   }
 
   return {
@@ -250,7 +295,7 @@ function session() {
         const next = (await runtime.pending(workload.scope))[0]
         if (!next) break
         const driven = await runtime.drive(next.report.request_id)
-        if (driven.waiting) await new Promise((resolve) => setTimeout(resolve))
+        if (driven.waiting) await sleep(workload.waitMs)
       }
 
       const report = (await runtime.turn(workload.scope, id))?.report
@@ -264,29 +309,36 @@ rmSync(values.output, { force: true, recursive: true })
 mkdirSync(values.output, { recursive: true })
 
 const agent = session()
-const built = storage(join(values.output, 'built.sqlite'))
-const builder = await agent.open(built)
 const snapshot = (turns) => join(values.output, turns + '.sqlite')
-let done = 0
-for (const turns of workload.turns) {
-  for (; done < turns; done++) await agent.turn(builder, done)
-  built.sql.exec("VACUUM INTO '" + snapshot(turns) + "'")
-}
-await builder.dispose()
-built.close()
+await run(
+  (async () => {
+    const built = storage(join(values.output, 'built.sqlite'))
+    const builder = await agent.open(built)
+    let done = 0
+    for (const turns of workload.turns) {
+      for (; done < turns; done++) await agent.turn(builder, done)
+      built.sql.exec("VACUUM INTO '" + snapshot(turns) + "'")
+    }
+    await builder.dispose()
+    built.close()
+  })(),
+)
 
 const measured = []
 for (const turns of workload.turns) {
   const file = join(values.output, turns + '-reopened.sqlite')
   copyFileSync(snapshot(turns), file)
-  clock.now += workload.idleMs
-
   const store = storage(file)
-  const runtime = await agent.open(store)
-  const bytes = runtime.memoryBytes
-  await agent.turn(runtime, turns)
-  measured.push({ after: runtime.memoryBytes, bytes, turns })
-  await runtime.dispose()
+  await run(
+    (async () => {
+      await sleep(workload.idleMs)
+      const runtime = await agent.open(store)
+      const bytes = runtime.memoryBytes
+      await agent.turn(runtime, turns)
+      measured.push({ after: runtime.memoryBytes, bytes, turns })
+      await runtime.dispose()
+    })(),
+  )
   store.close()
 }
 

@@ -13,6 +13,7 @@
     "keys": 20,
     "literalChars": 8000,
     "logRestarts": 4,
+    "lookupValue": 1,
     "lookups": 3,
     "model": "claude-sonnet-4-6",
     "outputTokens": 16,
@@ -21,6 +22,13 @@
     "sessionId": "5e55104e-0800-4320-8000-00000000c0de",
     "storeChars": 30000,
     "textChars": 4000,
-    "turns": [200, 800, 3200]
+    "turns": [200, 800, 3200],
+    "waitMs": 1
+  },
+  "world": {
+    "mathSeed": 24301,
+    "seed": 1,
+    "settleRounds": 64,
+    "skipped": 1
   }
 }
