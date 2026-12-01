@@ -321,6 +321,8 @@ struct Configuration {
     omit_media_on_empty_cut: bool,
     #[serde(default)]
     clearing_cache_floors: bool,
+    #[serde(default = "enabled")]
+    codesign: bool,
     #[serde(default)]
     finish_ambiguity: bool,
     #[serde(default)]
@@ -1335,6 +1337,7 @@ fn codex_harness(
     model: Model,
     stream_tool_input: bool,
     headless: bool,
+    codesign: bool,
     auto_compact_window_tokens: Option<u64>,
     environment: Option<ExecutionEnvironment>,
     orchestration: CodexOrchestration,
@@ -1399,7 +1402,9 @@ fn codex_harness(
         None => openai,
     };
     let client = openai.build().map_err(configuration)?;
-    let harness = CodexHarness::new(client).headless(headless);
+    let harness = CodexHarness::new(client)
+        .headless(headless)
+        .codesign(codesign);
     let harness = match orchestration {
         CodexOrchestration::CodeMode | CodexOrchestration::Jobs => harness,
         CodexOrchestration::Direct => harness.direct_tools_for(|_| true),
@@ -1540,7 +1545,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             &instructions,
             config.root_region.then_some(config.session_id.as_str()),
         );
-        let harness = harness.headless(config.headless);
+        let harness = harness.headless(config.headless).codesign(config.codesign);
         match config.deadline {
             Some(deadline) => (
                 harness.deadline(nanocode::claude::Deadline::new(
@@ -1594,6 +1599,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 default,
                 config.stream_tool_input,
                 config.headless,
+                config.codesign,
                 config.auto_compact_window_tokens,
                 codex_environment.as_ref().map(Environment::codex),
                 config.codex_orchestration,

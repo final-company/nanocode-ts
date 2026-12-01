@@ -145,6 +145,7 @@ export type SessionDescriptor = SessionAuthority & {
   brief_final?: boolean
   brief_finish?: boolean
   clearing_cache_floors?: boolean
+  codesign?: boolean
   escalate?: Contracts.Escalate
   fold_finish?: boolean
   finish_ambiguity?: boolean
@@ -2451,6 +2452,7 @@ ${input.request_id}`
         ...(codexOptions(descriptor) === undefined
           ? []
           : [{ codex_options: codexOptions(descriptor) }]),
+        ...(descriptor.codesign === false ? [{ codesign: false }] : []),
       ])
     }
 
@@ -2709,6 +2711,7 @@ ${input.request_id}`
               ...(descriptor.codex_orchestration === undefined
                 ? {}
                 : { codex_orchestration: descriptor.codex_orchestration }),
+              ...(descriptor.codesign === false ? { codesign: false } : {}),
               ...(descriptor.deadline === undefined ? {} : { deadline: descriptor.deadline }),
               ...(descriptor.escalate === undefined ? {} : { escalate: descriptor.escalate }),
               ...(descriptor.tool_result_clearing === undefined
@@ -4311,6 +4314,8 @@ ${input.request_id}`
         )
       if (input.subagents !== undefined && typeof input.subagents !== 'boolean')
         return json({ error: 'subagents must be a boolean' }, 400)
+      if (input.codesign !== undefined && typeof input.codesign !== 'boolean')
+        return json({ error: 'codesign must be a boolean' }, 400)
       if (
         input.deadline !== undefined &&
         !(
@@ -4417,6 +4422,7 @@ ${input.request_id}`
     }
 
     private shapeTurn(descriptor: SessionDescriptor, input: any): void {
+      descriptor.codesign = input.codesign
       descriptor.deadline = input.deadline
       descriptor.escalate = input.escalate
       descriptor.tool_result_clearing = input.tool_result_clearing
