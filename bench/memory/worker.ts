@@ -77,14 +77,158 @@ function transactions(storage: DurableObjectStorage) {
 
 const instrumented = new Set<object>()
 
+type Step = {
+  budgetPeak: number
+  count: number
+  heapPeak: number
+  live: number
+  replies: number
+  replyBytes: number
+  requestBytes: number
+}
+
+type Counted = {
+  budget_peak(): number
+  budget_reset_peak(): void
+  budget_used(): number
+  heap_live(): number
+  heap_peak(): number
+  heap_large_at_peak?(index: number): number
+  heap_reset_peak(): void
+  memory: WebAssembly.Memory
+}
+
+const largeSlots = 512
+
+const heap = {
+  budgetPeak: 0,
+  heapPeak: 0,
+  largeAtPeak: [] as number[],
+  memoryAtPeak: 0,
+  stepAtPeak: '',
+  steps: new Map<string, Step>(),
+}
+
+const opPattern = /"op":"([a-z_]+)"/
+
+function step(name: string): Step {
+  const found = heap.steps.get(name)
+  if (found) return found
+  const made = {
+    budgetPeak: 0,
+    count: 0,
+    heapPeak: 0,
+    live: 0,
+    replies: 0,
+    replyBytes: 0,
+    requestBytes: 0,
+  }
+  heap.steps.set(name, made)
+  return made
+}
+
+function sampled(counted: Counted, name: string) {
+  const peak = counted.heap_peak()
+  const budgetPeak = counted.budget_peak()
+  const entry = step(name)
+  entry.count++
+  entry.heapPeak = Math.max(entry.heapPeak, peak)
+  entry.budgetPeak = Math.max(entry.budgetPeak, budgetPeak)
+  entry.live = Math.max(entry.live, counted.heap_live())
+  if (peak > heap.heapPeak) {
+    heap.heapPeak = peak
+    heap.memoryAtPeak = counted.memory.buffer.byteLength
+    heap.stepAtPeak = name
+    const large = counted.heap_large_at_peak
+    heap.largeAtPeak = large
+      ? Array.from({ length: largeSlots }, (_, index) => large(index))
+          .filter((bytes) => bytes > 0)
+          .sort((a, b) => b - a)
+      : []
+  }
+  heap.budgetPeak = Math.max(heap.budgetPeak, budgetPeak)
+  counted.heap_reset_peak()
+  counted.budget_reset_peak()
+  return entry
+}
+
+function counting(
+  imports: WebAssembly.Imports,
+  hold: { counted?: Counted; ops: Map<number, string> },
+) {
+  const host = imports['host'] as Record<string, (...values: number[]) => unknown> | undefined
+  if (!host?.['dispatch'] || !host['dispatch_body']) return imports
+  const named = (pointer: number, length: number) => {
+    const counted = hold.counted
+    if (!counted) return 'unknown'
+    const head = new TextDecoder().decode(
+      new Uint8Array(counted.memory.buffer, pointer, Math.min(length, 256)),
+    )
+    return opPattern.exec(head)?.[1] ?? 'unknown'
+  }
+  const dispatch = host['dispatch']
+  const dispatchBody = host['dispatch_body']
+  const wrapped = {
+    ...host,
+    dispatch: (id: number, pointer: number, length: number) => {
+      if (hold.counted) {
+        const op = named(pointer, length)
+        hold.ops.set(id, op)
+        sampled(hold.counted, op).requestBytes += length
+      }
+      return dispatch(id, pointer, length)
+    },
+    dispatch_body: (id: number, pointer: number, length: number, body: number, bytes: number) => {
+      if (hold.counted) {
+        const op = named(pointer, length)
+        hold.ops.set(id, op)
+        sampled(hold.counted, op).requestBytes += length + bytes
+      }
+      return dispatchBody(id, pointer, length, body, bytes)
+    },
+  }
+  return { ...imports, host: wrapped }
+}
+
+function replying(
+  exports: WebAssembly.Exports,
+  hold: { counted?: Counted; ops: Map<number, string> },
+) {
+  const wrapped: Record<string, unknown> = { ...exports }
+  for (const name of ['complete', 'complete_bytes']) {
+    const call = exports[name]
+    if (typeof call !== 'function') continue
+    wrapped[name] = (id: number, pointer: number, length: number) => {
+      const op = hold.ops.get(id) ?? 'unknown'
+      hold.ops.delete(id)
+      const entry = step(op)
+      entry.replies++
+      entry.replyBytes = Math.max(entry.replyBytes, length)
+      return (call as (...values: number[]) => unknown)(id, pointer, length)
+    }
+  }
+  return wrapped as WebAssembly.Exports
+}
+
 WebAssembly.instantiate = (async (...args: Parameters<typeof WebAssembly.instantiate>) => {
-  const made = await instantiate(...args)
+  const hold: { counted?: Counted; ops: Map<number, string> } = { ops: new Map() }
+  const [source, imports] = args
+  const made =
+    imports === undefined
+      ? await instantiate(...args)
+      : await instantiate(source as WebAssembly.Module, counting(imports, hold))
   const instance = made instanceof WebAssembly.Instance ? made : made.instance
   const memory = instance.exports['memory']
   if (memory instanceof WebAssembly.Memory)
     tracked.push({ bytes: memory.buffer.byteLength, memory: new WeakRef(memory) })
-  return made
+  if (typeof instance.exports['heap_live'] !== 'function') return made
+  hold.counted = instance.exports as unknown as Counted
+  counteds.push(new WeakRef(hold.counted))
+  const exports = replying(instance.exports, hold)
+  return made instanceof WebAssembly.Instance ? { exports } : { ...made, instance: { exports } }
 }) as typeof WebAssembly.instantiate
+
+const counteds: WeakRef<Counted>[] = []
 
 Object.assign(globalThis, {
   nanocodeMemory: () => {
@@ -98,6 +242,27 @@ Object.assign(globalThis, {
       } else retired++
     }
     return JSON.stringify({ live, retired })
+  },
+  nanocodeHeap: () => {
+    for (const reference of counteds) {
+      const counted = reference.deref()
+      if (counted) sampled(counted, 'turn end')
+    }
+    const taken = JSON.stringify({
+      budgetPeak: heap.budgetPeak,
+      heapPeak: heap.heapPeak,
+      largeAtPeak: heap.largeAtPeak,
+      memoryAtPeak: heap.memoryAtPeak,
+      stepAtPeak: heap.stepAtPeak,
+      steps: Object.fromEntries(heap.steps),
+    })
+    heap.budgetPeak = 0
+    heap.heapPeak = 0
+    heap.largeAtPeak = []
+    heap.memoryAtPeak = 0
+    heap.stepAtPeak = ''
+    heap.steps.clear()
+    return taken
   },
   nanocodeWrites: () => {
     const taken = JSON.stringify(writes)

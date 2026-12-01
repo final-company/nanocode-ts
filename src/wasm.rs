@@ -5,6 +5,8 @@ mod cells;
 mod children;
 mod events;
 mod hand;
+#[cfg(feature = "heap-count")]
+mod heap;
 mod mcp;
 mod remote;
 mod store;

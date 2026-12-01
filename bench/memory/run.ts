@@ -396,6 +396,29 @@ async function writes(inspector: Inspector): Promise<Writes> {
   )
 }
 
+type HeapStep = {
+  budgetPeak: number
+  count: number
+  heapPeak: number
+  live: number
+  replies: number
+  replyBytes: number
+  requestBytes: number
+}
+
+type Heaps = {
+  budgetPeak: number
+  heapPeak: number
+  memoryAtPeak: number
+  steps: Record<string, HeapStep>
+}
+
+async function heaps(inspector: Inspector): Promise<Heaps | null> {
+  const values = await evaluate(inspector, 'globalThis.nanocodeHeap?.()')
+  const taken = values.find((value) => typeof value === 'string')
+  return typeof taken === 'string' ? (JSON.parse(taken) as Heaps) : null
+}
+
 async function settled(inspector: Inspector) {
   await evaluate(inspector, 'gc()')
   const [measured, memories] = await Promise.all([heap(inspector), wasm(inspector)])
@@ -480,6 +503,7 @@ async function turn(
   }
   const before = await settled(worker.inspector)
   await writes(worker.inspector)
+  await heaps(worker.inspector)
   Fs.writeFileSync('/proc/' + pid + '/clear_refs', '5')
   const rssBefore = status(pid, 'VmRSS')
   worker.gc.count = 0
@@ -531,6 +555,7 @@ async function turn(
   const uploadsAfter = uploadsEnd.requests >= uploadsSeen.requests ? uploadsEnd : uploadsSeen
   const after = await settled(worker.inspector)
   const written = await writes(worker.inspector)
+  const heap = await heaps(worker.inspector)
   const requests = endpoint.requests.slice(first)
   const left = endpoint.queue.length
   endpoint.queue.length = 0
@@ -545,6 +570,7 @@ async function turn(
     conversationBytes: Math.max(0, ...requests.map((request) => request.bodyBytes)),
     gc: { ...worker.gc },
     writes: written,
+    heap,
     error:
       report.status === 'completed'
         ? undefined
@@ -642,6 +668,14 @@ function line(result: Result) {
     'sum ' + String(mib(result.peak.combined)).padStart(6),
     'backing ' + String(mib(result.peak.backing)).padStart(6),
     'hwm ' + String(mib(result.rss.hwm)).padStart(6),
+    'heap ' +
+      (result.heap
+        ? mib(result.heap.heapPeak) +
+          '/' +
+          mib(result.heap.memoryAtPeak) +
+          ' budget ' +
+          mib(result.heap.budgetPeak)
+        : '-'),
     'write ' +
       String(mib(result.writes.largest)).padStart(5) +
       '/' +

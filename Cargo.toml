@@ -18,6 +18,7 @@ bench = false
 [features]
 default = ["agents"]
 agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-code-mode", "dep:nanocode-http", "dep:nanocode-sync"]
+heap-count = ["agents"]
 
 [dependencies]
 nanocode = { path = "../nanocodex/crates/nanocode", optional = true }
