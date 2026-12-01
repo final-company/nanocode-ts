@@ -122,8 +122,8 @@ const compiled = await WebAssembly.compile(readFileSync(join(values.dist, 'nanoc
 const encoder = new TextEncoder()
 const literal = 'L'.repeat(workload.literalChars)
 const mebibytes = (bytes) => (bytes / 2 ** 20).toFixed(1) + ' MiB'
-const memoryBudget = values.budget === undefined ? undefined : Number(values.budget)
-if (memoryBudget !== undefined && (!Number.isSafeInteger(memoryBudget) || memoryBudget <= 0))
+const memoryBudget = values.budget === undefined ? Sql.valueLimitBytes : Number(values.budget)
+if (!Number.isSafeInteger(memoryBudget) || memoryBudget <= 0)
   throw new Error('--budget must be a positive integer of bytes')
 
 const program = (turn) =>
@@ -262,7 +262,7 @@ function session() {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
           live() {},
           log_restarts: workload.logRestarts,
-          ...(memoryBudget === undefined ? {} : { memory_budget: memoryBudget }),
+          memory_budget: memoryBudget,
           published() {},
           wake() {},
         },
@@ -360,9 +360,10 @@ const failures = []
 console.log(
   (values.workload ?? 'compacted') +
     ' workload, memory budget: ' +
-    (memoryBudget === undefined
-      ? 'none'
-      : memoryBudget + ' bytes (' + mebibytes(memoryBudget) + ')') +
+    memoryBudget +
+    ' bytes (' +
+    mebibytes(memoryBudget) +
+    ')' +
     (reported.length === 0 ? '' : ', reported but not gated: ' + reported.join(', ')),
 )
 for (const entry of measured) {
@@ -386,11 +387,7 @@ for (const entry of measured) {
         ' of ' +
         mebibytes(limit),
     )
-  if (
-    entry.after > limit &&
-    workload.gates.includes('turn') &&
-    !workload.turnReported.includes(entry.turns)
-  )
+  if (entry.after > limit && workload.gates.includes('turn'))
     failures.push(
       'the first turn after a reopen after ' +
         entry.turns +

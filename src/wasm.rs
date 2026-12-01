@@ -1048,12 +1048,15 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
             })
         })
         .transpose()?;
+    let max_tail_bytes = store::value_limit()
+        .map_or(Policy::MAX_TAIL_BYTES, |limit| limit.min(Policy::MAX_TAIL_BYTES));
     let over = OneLog::over(
         threads::threads().await.map_err(text)?,
         scope,
         &Policy {
             effects: Effects::default(),
             max_row_bytes,
+            max_tail_bytes: Some(max_tail_bytes),
             restarts: RESTARTS.get().unwrap_or(u64::MAX),
             retain_finished: RETAIN_FINISHED.get(),
             snapshot_ratio: 1,

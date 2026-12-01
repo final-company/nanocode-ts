@@ -9,6 +9,7 @@
     "compactWindowTokens": 200000,
     "endpoint": "https://api.anthropic.com/v1/messages",
     "epoch": "2026-11-26T12:00:00.000Z",
+    "gates": ["reopen", "reopen growth", "turn", "turn growth"],
     "idleMs": 3600000,
     "keys": 20,
     "literalChars": 8000,
@@ -23,8 +24,7 @@
     "storeChars": 30000,
     "textChars": 4000,
     "turns": [200, 800, 3200],
-    "waitMs": 1,
-    "gates": ["reopen", "reopen growth"]
+    "waitMs": 1
   },
   "world": {
     "mathSeed": 24301,
@@ -35,11 +35,11 @@
   "variants": {
     "uncompacted": {
       "compactWindowTokens": 100000000,
+      "gates": ["reopen", "reopen growth", "turn", "turn growth"],
       "literalChars": 1000,
       "storeChars": 600,
       "textChars": 400,
-      "turns": [200, 800, 1600],
-      "gates": []
+      "turns": [200, 800, 1600]
     }
   }
 }

@@ -5016,14 +5016,10 @@ ${input.request_id}`
         current = AgentRuntime.instantiate(wasm, this.store, {
           log_restarts: pumpResets,
           log_retained_turns: options.retainedTurns,
-          ...(this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
-            ? {}
-            : {
-                memory_budget: policy(
-                  this.env.OBJECT_MEMORY_BUDGET_BYTES,
-                  'OBJECT_MEMORY_BUDGET_BYTES',
-                ),
-              }),
+          memory_budget:
+            this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
+              ? valueLimit
+              : policy(this.env.OBJECT_MEMORY_BUDGET_BYTES, 'OBJECT_MEMORY_BUDGET_BYTES'),
           blobs: this.blobs,
           published: (events, bytes) => this.published(scope, events, bytes),
           live: (events) => this.lived(scope, events),
