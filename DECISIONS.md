@@ -1438,3 +1438,33 @@ build-646164e is the release of nanocode-ts 646164e (2026-11-30), with the SDK a
 
 The SDK pin moves to nanocode 6d0e07aa3d889bb4faea87dab3dcf0f7a6085956, the first pin that reads the turn-log layouts index_runs and written_ahead and durability state format 12 (2026-11-30, policy lane). Why: nanocode writes a layout or state format by default only after every downstream consumer has run a build that reads it for 24 h, and no release read index_runs (a9690e45e), written_ahead (f760ad0da), state format 12 (94d619a59) or RowStore row_tail 3 (964d68fe5). The pin moves from 8af37b3 and also takes the opt-in Policy fields snapshot_cost_ratio and max_tail_rows (bef112b9e), index run pages loaded only for owners the index has not resolved (4383f2e8e), OneLogOver's retried steps built on the heap (9e7de41b8), and the subagent delivery fixes b372b81da, f70ee2a47 and 76fb01ab3, and the simulator memory gate fix 6d0e07aa3. Every new layout and format stays unwritten by default, so this build writes what build-646164e writes. Cargo.lock is unchanged. Checks on a build box (48 cores, clang 22): `node scripts/build.mjs` (WASM build wasm-4f053169c9ba263c43bc), `npm run check:types`, `npm test` 121 of 121 on PostgreSQL 18, and `node scripts/measure-reopen.ts`: 17,432,576 / 18,546,688 / 20,447,232 bytes (16.6 / 17.7 / 19.5 MiB) right after a reopen at 200 / 800 / 3,200 turns, 1.17x of 2x, and 29.9 / 57.1 / 174.7 MiB after the next turn. Sizes from this build: nanocode_wasm.wasm 21,439,952 bytes, nanocode_board.wasm 3,087,731, interpreter.wasm 1,213,667, psh.wasm 7,672,123, python.wasm 30,100,323.
 A streamed request body's failure now fails its request (2026-12-01). When the SDK's body source ended with an error (http_abort), AgentRuntime aborted the upload stream, and the host's fetch rejected with its own transport error. A Cloudflare turn whose body source raised the SDK's budget error then failed only as "Messages transport: Network connection lost.". The runtime now keeps the abort reason for its upload, and a dispatch that rejects while that upload is open rejects with the SDK's error. Checked with bench/memory --scenarios grow --sizes 10 --budgets 8 on a local nanocode 85f42aad9 wasm with the Claude formats released. The turn that failed before with "Network connection lost." now fails with "Messages protocol: a reservation of 16779948 bytes exceeds the whole memory budget of 8388608 bytes". Validation: npm run check:types, npm test (121 of 121).
+## 2026-12-01: memory gates at nanocode 85f42aad9, formats as shipped and released
+
+Builds: nanocode-ts 9973969 at nanocode 85f42aad9 (steer receipts 51f04ba8d, budgeted read footprint 06804ec34, indexed fold, chunk joining). "Plain" is the module as built. "Released" is a local, uncommitted build that calls nanocode::claude::sim::release_formats(true) in configure, so a budgeted Claude session writes the indexed fold as it will after claude_state 3 becomes the default. Values are MiB of WebAssembly memory, one sample each, on one 5-CPU host with other runs in parallel.
+
+`scripts/measure-reopen.ts` (`--budget`, `--workload uncompacted`), reopened runtime and the first turn after it. The default budget is the SQL value limit (8 MiB):
+
+| Workload, budget | Plain reopen | Plain first turn | Released reopen | Released first turn |
+| --- | --- | --- | --- | --- |
+| compacted 8 / default | 16.6 / 17.9 / 18.4 | 25.6 / 26.9 / 31.1 | 10.5 / 15.6 / 13.6 | 17.4 / 21.9 / 24.2 |
+| compacted 16 | 16.6 / 17.9 / 18.4 | 28.3 / 30.0 / 35.9 | 10.5 / 15.1 / 13.6 | 17.4 / 21.4 / 24.4 |
+| compacted 64 | 16.6 / 17.9 / 18.4 | 28.4 / 32.6 / 37.4 | 10.5 / 15.1 / 13.6 | 17.4 / 21.4 / 24.4 |
+| uncompacted 8 / default | 5.5 / 6.6 / 8.7 | 18.8 / 20.8 / 24.5 | 5.6 / 7.7 / 9.1 | 17.2 / 19.2 / 25.0 |
+| uncompacted 16 | 5.5 / 6.6 / 8.7 | 18.3 / 23.8 / 27.4 | 5.6 / 6.6 / 9.1 | 17.8 / 22.4 / 28.4 |
+| uncompacted 64 | 5.5 / 6.6 / 8.7 | 18.3 / 25.2 / 27.4 | 5.6 / 6.6 / 9.1 | 17.8 / 24.8 / 29.3 |
+
+Compacted columns are at 200 / 800 / 3,200 turns, uncompacted at 200 / 800 / 1,600. Every growth ratio is within 2x (largest 1.64x, released uncompacted 64 MiB first turn). Only plain compacted at 16 and 64 MiB passes 32 MiB on the first turn (35.9 and 37.4 MiB at 3,200 turns, 32.6 at 800 with 64 MiB).
+
+`bench/memory` in workerd, peak per step:
+
+| Step | Plain 8 | Plain 16 | Plain 64 | Released 8 | Released 16 | Released 64 |
+| --- | --- | --- | --- | --- | --- | --- |
+| grow steady 100 MB | 522.2 | 384.1 | 353.4 | fails | fails | 189.4 |
+| grow steady 200 MB | 923.2 | 925.7 | 942.1 | fails | fails | 255.1 |
+| grow reopen 200 MB | 898.5 | 901.1 | 909.2 | fails | fails | 259.3 |
+| thinking 50 MB x1 | 1023.3 | 981.3 | 1108.3 | 843.7 | 812.9 | 805.4 |
+| thinking reopened turn | 634.3 | 584.1 | 634.3 | 434.0 | 434.0 | 434.0 |
+
+With the formats released, grow fails on its third turn at 8 and 16 MiB with "a reservation of 16779948 bytes exceeds the whole memory budget of 8388608 bytes". The Claude stored-record read reserves 4x the bytes it reads, so a stored message over about a quarter of the budget cannot be read. The largest write is a 1.00 MiB statement on plain grow and 0.06 MiB released.
+
+Against the gates: peak at most 24 MiB for 200 MB is not met (255 MiB at best). Reopen under 32 MiB and within 2x holds for the reopened runtime everywhere and for the first turn at the default budget. Everything inside 64 MiB is not met. No write over 8 MiB holds.
