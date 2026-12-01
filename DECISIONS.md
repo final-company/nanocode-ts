@@ -1482,3 +1482,17 @@ The SDK pin moves to nanocode b97c12936872f2cf5d1de57ed87325263d72ab50 (2026-12-
 
 The SDK pin moves from nanocode b97c12936 back to 70ec36a13588d625c7d91a94427ef17b6b35277e (2026-12-01, policy lane), so the first release that reads fact_rows passes the release gate. `node scripts/release.mjs` refused 170e45d: its uncompacted reopen grew 2.21x from 200 to 1,600 turns (5.9 / 6.8 / 13.0 MiB), over the 2x limit. On the same build box, build-8b523e9 (nanocode 85f42aad9) read 5.5 / 6.6 / 8.7 MiB (1.58x) and a nanocode_wasm.wasm built at 70ec36a13 read 6.1 / 6.8 / 9.9 MiB (1.64x), so b97c12936 (Policy::default bounds linked chains at eight codec windows) causes the growth. It is left out of this pin until it passes the gate. 70ec36a13 still carries fact_rows, 0b3d24398 and 8c2e60a90.
 The SDK pin moves to nanocode b29f161384d5bcaf85cdbc1e0482ec92d233eac3 (2026-12-01), which reverts b97c12936 (Policy::default bounded linked chains at eight codec windows). 6261fad had pinned 18a9e32cb, which carries b97c12936 again, so the uncompacted reopen gate that refused 170e45d applied to master. The pin also takes 5de1732e4 (a coalesced request-body chunk reserves from the memory budget) and Codex, CLI and computer fixes. `node scripts/measure-reopen.ts` with the 8 MiB default at this pin: uncompacted 6.1 / 6.8 / 9.9 MiB right after a reopen at 200 / 800 / 1,600 turns (1.64x of 2x) and 17.9 / 20.6 / 24.6 MiB after the next turn (1.37x). Compacted: 12.4 / 11.4 / 12.9 MiB at 200 / 800 / 3,200 turns (1.05x) and 22.8 / 24.7 / 30.5 MiB after the next turn (1.34x). Cargo.lock adds nanocode-computer to a dependency list that the SDK changed. Validation: node scripts/build.mjs, npm run check:types, npm test (121 of 121 on PostgreSQL 18).
+measure-reopen reports storage traffic, ungated (2026-12-01). Its SQLite storage counts the bytes bound by INSERT, UPDATE, REPLACE and DELETE statements and the bytes of the rows that other statements return. For each turn count it prints the average and largest bytes written per turn since the previous count, the bytes and rows that the reopen read, and the bytes read and written by the first turn after it. bench/memory counts the bytes and rows that a turn's SQL reads return in the Durable Object (`io KiB` in the line, `readBytes` and `readRows` in turns.jsonl). Those include the harness's turn polls.
+
+At nanocode b29f16138 with the 8 MiB default:
+
+| Workload, turns | Written per turn (largest) | Reopen read | First turn read | First turn written |
+| --- | --- | --- | --- | --- |
+| compacted 200 | 20.6 KB (128 KB) | 137 KB, 83 rows | 2.36 MB, 1,965 rows | 26.5 KB |
+| compacted 800 | 39.7 KB (320 KB) | 240 KB, 86 rows | 11.5 MB, 7,081 rows | 40.9 KB |
+| compacted 3,200 | 77.6 KB (736 KB) | 605 KB, 69 rows | 42.9 MB, 25,075 rows | 38.6 KB |
+| uncompacted 200 | 11.6 KB (116 KB) | 315 KB, 432 rows | 3.53 MB, 3,915 rows | 141 KB |
+| uncompacted 800 | 14.6 KB (421 KB) | 404 KB, 460 rows | 15.2 MB, 14,070 rows | 46.7 KB |
+| uncompacted 1,600 | 15.6 KB (811 KB) | 1.07 MB, 1,471 rows | 30.2 MB, 21,665 rows | 50.5 KB |
+
+The written column averages the turns since the previous count. The reopen itself reads little, but the first turn after it reads about the whole turn log (41 MB of nanocode_log bodies at 3,200 compacted turns, 15 MB at 1,600 uncompacted), and that read grows with the history. Bytes written per turn grow with the history in the compacted workload.

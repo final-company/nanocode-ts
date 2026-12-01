@@ -195,8 +195,18 @@ function answer(step, code, inputTokens) {
   ])
 }
 
+const valueBytes = (value) => {
+  if (typeof value === 'string') return Buffer.byteLength(value)
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) return value.byteLength
+  if (typeof value === 'number' || typeof value === 'bigint') return 8
+  return 0
+}
+
+const sum = (values) => values.reduce((total, value) => total + valueBytes(value), 0)
+
 function storage(file) {
   const database = new DatabaseSync(file)
+  const io = { readBytes: 0, readRows: 0, writeBytes: 0, writeStatements: 0 }
 
   const sql = {
     exec(query, ...bindings) {
@@ -209,6 +219,13 @@ function storage(file) {
         Object.fromEntries(columns.map((column, index) => [column, row[index]])),
       )
       const written = columns.length ? 0 : Number(statement.run(...bindings).changes)
+      if (/\b(insert|update|replace|delete)\b/i.test(query)) {
+        io.writeStatements++
+        io.writeBytes += sum(bindings)
+      } else {
+        io.readRows += arrays.length
+        for (const row of arrays) io.readBytes += sum(row)
+      }
       return {
         one: () => rows[0],
         raw: () => arrays.values(),
@@ -222,6 +239,7 @@ function storage(file) {
 
   return {
     close: () => database.close(),
+    io,
     sql,
     transactionSync(fn) {
       database.exec('SAVEPOINT reopen')
@@ -318,13 +336,22 @@ mkdirSync(output, { recursive: true })
 
 const agent = session()
 const snapshot = (turns) => join(output, turns + '.sqlite')
+const writes = new Map()
 await run(
   (async () => {
     const built = storage(join(output, 'built.sqlite'))
     const builder = await agent.open(built)
     let done = 0
     for (const turns of workload.turns) {
-      for (; done < turns; done++) await agent.turn(builder, done)
+      const from = done
+      const start = built.io.writeBytes
+      let most = 0
+      for (; done < turns; done++) {
+        const before = built.io.writeBytes
+        await agent.turn(builder, done)
+        most = Math.max(most, built.io.writeBytes - before)
+      }
+      writes.set(turns, { bytes: built.io.writeBytes - start, from, most, turns: done - from })
       built.sql.exec("VACUUM INTO '" + snapshot(turns) + "'")
     }
     await builder.dispose()
@@ -342,8 +369,10 @@ for (const turns of workload.turns) {
       await sleep(workload.idleMs)
       const runtime = await agent.open(store)
       const bytes = runtime.memoryBytes
+      const opened = { ...store.io }
       await agent.turn(runtime, turns)
-      measured.push({ after: runtime.memoryBytes, bytes, turns })
+      const turned = { ...store.io }
+      measured.push({ after: runtime.memoryBytes, bytes, opened, turned, turns })
       await runtime.dispose()
     })(),
   )
@@ -396,6 +425,35 @@ for (const entry of measured) {
         ' of ' +
         mebibytes(limit),
     )
+}
+
+for (const entry of measured) {
+  const written = writes.get(entry.turns)
+  console.log(
+    'storage at ' +
+      entry.turns +
+      ' turns: turns ' +
+      (written.from + 1) +
+      '-' +
+      entry.turns +
+      ' wrote ' +
+      Math.round(written.bytes / written.turns) +
+      ' bytes a turn (largest turn ' +
+      written.most +
+      '); the reopen read ' +
+      entry.opened.readBytes +
+      ' bytes in ' +
+      entry.opened.readRows +
+      ' rows; the next turn read ' +
+      (entry.turned.readBytes - entry.opened.readBytes) +
+      ' bytes in ' +
+      (entry.turned.readRows - entry.opened.readRows) +
+      ' rows and wrote ' +
+      (entry.turned.writeBytes - entry.opened.writeBytes) +
+      ' bytes in ' +
+      (entry.turned.writeStatements - entry.opened.writeStatements) +
+      ' statements',
+  )
 }
 
 const growth = last.bytes / first.bytes

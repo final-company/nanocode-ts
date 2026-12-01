@@ -374,6 +374,8 @@ type Writes = {
   bytes: number
   largest: number
   query: string
+  readBytes: number
+  readRows: number
   statements: number
   transaction: number
 }
@@ -388,11 +390,13 @@ async function writes(inspector: Inspector): Promise<Writes> {
         bytes: total.bytes + one.bytes,
         largest: Math.max(total.largest, one.largest),
         query: one.largest > total.largest ? one.query : total.query,
+        readBytes: total.readBytes + (one.readBytes ?? 0),
+        readRows: total.readRows + (one.readRows ?? 0),
         statements: total.statements + one.statements,
         transaction: Math.max(total.transaction, one.transaction),
       }
     },
-    { bytes: 0, largest: 0, query: '', statements: 0, transaction: 0 },
+    { bytes: 0, largest: 0, query: '', readBytes: 0, readRows: 0, statements: 0, transaction: 0 },
   )
 }
 
@@ -682,6 +686,13 @@ function line(result: Result) {
       '/' +
       String(mib(result.writes.bytes)).padStart(6),
     'txn ' + String(mib(result.writes.transaction)).padStart(5),
+    'io KiB w ' +
+      Math.round(result.writes.bytes / 1024) +
+      ' r ' +
+      Math.round(result.writes.readBytes / 1024) +
+      '/' +
+      result.writes.readRows +
+      ' rows',
     'retained js ' + String(mib(result.after.used)).padStart(6),
     'wasm [' + result.peak.wasmList.map(mib).join(' ') + ']',
     String(result.turnMs).padStart(7) + ' ms',

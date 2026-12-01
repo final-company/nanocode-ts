@@ -10,7 +10,15 @@ const options = bound as Env
 const tracked: Tracked[] = []
 const instantiate = WebAssembly.instantiate.bind(WebAssembly)
 
-const writes = { bytes: 0, largest: 0, query: '', statements: 0, transaction: 0 }
+const writes = {
+  bytes: 0,
+  largest: 0,
+  query: '',
+  readBytes: 0,
+  readRows: 0,
+  statements: 0,
+  transaction: 0,
+}
 
 let open: number | null = null
 
@@ -53,7 +61,24 @@ function instrument(sql: SqlStorage) {
         writes.query = query.slice(0, 80)
       }
     }
-    return exec.call(this, query, ...values)
+    const cursor = exec.call(this, query, ...values)
+    if (/\b(insert|update|replace|delete)\b/i.test(query)) return cursor
+    const raw = cursor.raw.bind(cursor)
+    const toArray = cursor.toArray.bind(cursor)
+    const counted = (row: Record<string, SqlStorageValue>) => {
+      writes.readRows++
+      writes.readBytes += boundBytes(Object.values(row))
+      return row
+    }
+    cursor.raw = function* () {
+      for (const row of raw()) {
+        writes.readRows++
+        writes.readBytes += boundBytes(row)
+        yield row
+      }
+    } as typeof cursor.raw
+    cursor.toArray = (() => toArray().map(counted)) as typeof cursor.toArray
+    return cursor
   } as SqlStorage['exec']
 }
 
@@ -322,7 +347,15 @@ Object.assign(globalThis, {
   },
   nanocodeWrites: () => {
     const taken = JSON.stringify(writes)
-    Object.assign(writes, { bytes: 0, largest: 0, query: '', statements: 0, transaction: 0 })
+    Object.assign(writes, {
+      bytes: 0,
+      largest: 0,
+      query: '',
+      readBytes: 0,
+      readRows: 0,
+      statements: 0,
+      transaction: 0,
+    })
     return taken
   },
 })
