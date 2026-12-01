@@ -158,6 +158,7 @@ async function create(
     sockets: Map<number, Socket>
     commands: Map<number, Pending>
     uploads: Map<number, Upload>
+    uploadFailures: Map<number, Error>
     watchers: Set<() => void>
     counters: Omit<Metrics, 'timing' | 'wasm_memory_bytes'>
     nextBody: number
@@ -204,6 +205,7 @@ async function create(
     sockets: new Map<number, Socket>(),
     commands: new Map<number, Pending>(),
     uploads: new Map<number, Upload>(),
+    uploadFailures: new Map<number, Error>(),
     watchers: new Set<() => void>(),
     counters: {
       initializations: 0,
@@ -440,10 +442,15 @@ async function create(
               timing,
             )
           } catch (error) {
-            if (upload !== undefined) internal.closeUpload(upload, error)
+            const failure = upload === undefined ? undefined : state.uploadFailures.get(upload)
+            if (upload !== undefined) {
+              state.uploadFailures.delete(upload)
+              internal.closeUpload(upload, error)
+            }
             internal.finishModel(timing, controller.signal.aborted ? 'cancelled' : 'failed')
-            throw error
+            throw failure ?? error
           }
+          if (upload !== undefined) state.uploadFailures.delete(upload)
           timing.headers_ms = internal.elapsed() - timing.started_ms
           timing.status = response.status
           const source = response.headers.get('x-nanocode-mcp-source')
@@ -538,7 +545,9 @@ async function create(
           return null
         }
         case 'http_abort': {
-          internal.closeUpload(request.upload, new Error(request.message))
+          const failure = new Error(request.message)
+          if (state.uploads.has(request.upload)) state.uploadFailures.set(request.upload, failure)
+          internal.closeUpload(request.upload, failure)
           return null
         }
         case 'http_close': {
