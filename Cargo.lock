@@ -391,6 +391,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-core",
+ "nanocode-computer",
  "nanocode-computer-repl",
  "nanocode-durability",
  "nanocode-executor",
