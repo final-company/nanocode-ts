@@ -201,11 +201,71 @@ export type ModelDispatch = {
 
 type ModelHead = {
   abort: AbortController
+  chained: boolean
   digest: Promise<string>
   id: string
   key: string
   length: number
   response: Promise<Response>
+}
+
+type ModelChain = { body: Uint8Array<ArrayBuffer>; delta: number; id: string; next: number | null }
+
+type ModelChainNode = {
+  base: string | null
+  bytes: Uint8Array
+  length: number
+  prefix: number
+  suffix: number
+}
+
+function chainPieces(
+  nodes: Map<string, ModelChainNode>,
+  id: string,
+  start: number,
+  end: number,
+  into: Uint8Array[],
+): boolean {
+  const node = nodes.get(id)
+  if (!node || end > node.length) return false
+  if (node.base === null) {
+    into.push(node.bytes.subarray(start, end))
+    return true
+  }
+  const base = nodes.get(node.base)
+  if (!base || node.prefix + node.suffix > base.length) return false
+  const literal = node.prefix + node.bytes.byteLength
+  if (
+    start < node.prefix &&
+    !chainPieces(nodes, node.base, start, Math.min(end, node.prefix), into)
+  )
+    return false
+  if (start < literal && end > node.prefix)
+    into.push(
+      node.bytes.subarray(
+        Math.max(start, node.prefix) - node.prefix,
+        Math.min(end, literal) - node.prefix,
+      ),
+    )
+  if (end > literal) {
+    const shift = base.length - node.length
+    if (!chainPieces(nodes, node.base, Math.max(start, literal) + shift, end + shift, into))
+      return false
+  }
+  return true
+}
+
+function sharedEnds(previous: Uint8Array, next: Uint8Array): [number, number] {
+  const most = Math.min(previous.byteLength, next.byteLength)
+  let prefix = 0
+  while (prefix < most && previous[prefix] === next[prefix]) prefix++
+  let suffix = 0
+  while (
+    suffix < most - prefix &&
+    previous[previous.byteLength - 1 - suffix] === next[next.byteLength - 1 - suffix]
+  )
+    suffix++
+  return [prefix, suffix]
 }
 
 function modelBody(request: {
@@ -760,7 +820,10 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
     )
     private readonly modelDiagnostics: { scope: string; value: unknown }[] = []
+    private readonly modelChains = new Map<string, ModelChain>()
+    private readonly modelChainsSlotted = new Set<string>()
     private readonly modelHeads = new Map<string, ModelHead[]>()
+    private readonly modelHeadsLive = new Map<string, number>()
     private readonly timings = new Map<string, Timing.Timings>()
     private readonly turnTimings = new Map<string, TurnTiming>()
     private crash?: number
@@ -808,6 +871,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         CREATE TABLE IF NOT EXISTS hand_updates (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, frame TEXT NOT NULL, PRIMARY KEY (hand, runtime, id, seq)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS model_heads (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS model_head_chain (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT, base TEXT, prefix INTEGER NOT NULL, suffix INTEGER NOT NULL, length INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID;
       `)
       const migrated = this.metadata.get(schemaKey) === schemaVersion
       if (!migrated) {
@@ -4678,14 +4742,87 @@ ${input.request_id}`
     }
 
     private prefetchModelHeads(): void {
+      const stored: {
+        body: Uint8Array<ArrayBuffer>
+        chained: boolean
+        dispatch: string
+        id: string
+        scope: string
+      }[] = []
       for (const row of this.ctx.storage.sql.exec<{
         scope: string
         id: string
         dispatch: string
         body: ArrayBuffer
-      }>('SELECT scope, id, dispatch, body FROM model_heads')) {
+      }>('SELECT scope, id, dispatch, body FROM model_heads'))
+        stored.push({
+          body: new Uint8Array(row.body),
+          chained: false,
+          dispatch: row.dispatch,
+          id: row.id,
+          scope: row.scope,
+        })
+      const chains = new Map<string, Map<string, ModelChainNode>>()
+      const live = this.ctx.storage.sql
+        .exec<{
+          scope: string
+          id: string
+          dispatch: string
+        }>('SELECT scope, id, dispatch FROM model_head_chain WHERE dispatch IS NOT NULL')
+        .toArray()
+      for (const head of live) {
+        if (chains.has(head.scope)) continue
+        const nodes = new Map<string, ModelChainNode>()
+        for (const row of this.ctx.storage.sql.exec<{
+          id: string
+          base: string | null
+          prefix: number
+          suffix: number
+          length: number
+          bytes: ArrayBuffer
+        }>(
+          'SELECT id, base, prefix, suffix, length, bytes FROM model_head_chain WHERE scope = ?',
+          head.scope,
+        ))
+          nodes.set(row.id, {
+            base: row.base,
+            bytes: new Uint8Array(row.bytes),
+            length: row.length,
+            prefix: row.prefix,
+            suffix: row.suffix,
+          })
+        chains.set(head.scope, nodes)
+      }
+      for (const head of live) {
+        const pieces: Uint8Array[] = []
+        const length = chains.get(head.scope)?.get(head.id)?.length ?? 0
+        if (!chainPieces(chains.get(head.scope)!, head.id, 0, length, pieces)) {
+          this.ctx.storage.sql.exec(
+            'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
+            head.scope,
+            head.id,
+          )
+          this.counts.model_head_skips++
+          continue
+        }
+        const body = new Uint8Array(length)
+        let at = 0
+        for (const piece of pieces) {
+          body.set(piece, at)
+          at += piece.byteLength
+        }
+        stored.push({
+          body,
+          chained: true,
+          dispatch: head.dispatch,
+          id: head.id,
+          scope: head.scope,
+        })
+        this.modelHeadsLive.set(head.scope, (this.modelHeadsLive.get(head.scope) ?? 0) + 1)
+      }
+      for (const row of stored) {
         const abort = new AbortController()
-        const body = new Uint8Array(row.body)
+        const body = row.body
         const digest = bodyDigest(body)
         const response = egress(this.env).fetch(
           new Request('https://egress.internal/model', {
@@ -4708,6 +4845,7 @@ ${input.request_id}`
         if (!heads) this.modelHeads.set(row.scope, (heads = []))
         heads.push({
           abort,
+          chained: row.chained,
           digest,
           id: row.id,
           key: modelHeadKey(JSON.parse(row.dispatch) as ModelDispatch),
@@ -4721,14 +4859,69 @@ ${input.request_id}`
     private dropModelHeads(scope: string): void {
       for (const head of this.modelHeads.get(scope) ?? []) {
         head.abort.abort()
-        this.ctx.storage.sql.exec(
-          'DELETE FROM model_heads WHERE scope = ? AND id = ?',
-          scope,
-          head.id,
-        )
+        this.releaseModelHead(scope, head.id, head.chained)
         this.counts.model_head_aborts++
       }
       this.modelHeads.delete(scope)
+    }
+
+    private releaseModelHead(scope: string, id: string, chained: boolean): void {
+      if (!chained) {
+        this.ctx.storage.sql.exec('DELETE FROM model_heads WHERE scope = ? AND id = ?', scope, id)
+        return
+      }
+      this.ctx.storage.sql.exec(
+        'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
+        scope,
+        id,
+      )
+      this.modelHeadsLive.set(scope, (this.modelHeadsLive.get(scope) ?? 1) - 1)
+    }
+
+    private writeModelHead(
+      scope: string,
+      header: string,
+      body: Uint8Array<ArrayBuffer>,
+    ): string | undefined {
+      const chain = this.modelChains.get(scope)
+      const [prefix, suffix] = chain ? sharedEnds(chain.body, body) : [0, 0]
+      const literal = body.byteLength - prefix - suffix
+      const delta = chain !== undefined && chain.delta + literal <= body.byteLength
+      const live = this.modelHeadsLive.get(scope) ?? 0
+      const slot = delta ? chain.next : live ? null : 0
+      const id = slot === null ? crypto.randomUUID() : String(slot)
+      const bytes = delta ? body.subarray(prefix, prefix + literal) : body
+      if (
+        Sql.bytes([scope, id, header, chain?.id ?? null, 0, 0, 0]) + bytes.byteLength >
+        valueLimit
+      ) {
+        this.modelChains.delete(scope)
+        return undefined
+      }
+      if (slot === null) this.modelChainsSlotted.delete(scope)
+      else if (!this.modelChainsSlotted.has(scope)) {
+        this.ctx.storage.sql.exec('DELETE FROM model_head_chain WHERE scope = ?', scope)
+        this.modelChainsSlotted.add(scope)
+      }
+      this.ctx.storage.sql.exec(
+        'INSERT INTO model_head_chain VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (scope, id) DO UPDATE SET dispatch = excluded.dispatch, base = excluded.base, prefix = excluded.prefix, suffix = excluded.suffix, length = excluded.length, bytes = excluded.bytes',
+        scope,
+        id,
+        header,
+        delta ? chain.id : null,
+        delta ? prefix : 0,
+        delta ? suffix : 0,
+        body.byteLength,
+        bytes,
+      )
+      this.modelChains.set(scope, {
+        body,
+        delta: delta ? chain.delta + literal : 0,
+        id,
+        next: slot === null ? null : slot + 1,
+      })
+      this.modelHeadsLive.set(scope, live + 1)
+      return id
     }
 
     private async headed(
@@ -4748,25 +4941,16 @@ ${input.request_id}`
       const index = heads.findIndex((head) => matching(head) && digests.get(head) === digest)
       const claimed = index < 0 ? undefined : heads.splice(index, 1)[0]
       if (!claimed) this.dropModelHeads(scope)
-      const id = claimed?.id ?? crypto.randomUUID()
-      const written =
-        claimed !== undefined || Sql.bytes([scope, id, header]) + body.byteLength <= valueLimit
+      const id = claimed?.id ?? this.writeModelHead(scope, header, body)
+      const written = id !== undefined
       if (claimed) this.counts.model_head_claims++
-      else if (written) {
-        this.ctx.storage.sql.exec(
-          'INSERT INTO model_heads VALUES (?, ?, ?, ?)',
-          scope,
-          id,
-          header,
-          body,
-        )
-        this.counts.model_head_writes++
-      } else this.counts.model_head_skips++
+      else if (written) this.counts.model_head_writes++
+      else this.counts.model_head_skips++
       let held = written
       const release = () => {
-        if (!held) return
+        if (!held || id === undefined) return
         held = false
-        this.ctx.storage.sql.exec('DELETE FROM model_heads WHERE scope = ? AND id = ?', scope, id)
+        this.releaseModelHead(scope, id, claimed?.chained ?? true)
       }
       const abort = claimed?.abort ?? new AbortController()
       if (signal.aborted) abort.abort()
