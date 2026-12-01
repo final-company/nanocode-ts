@@ -1,0 +1,78 @@
+{
+  "budget": {
+    "growth": 1.25,
+    "tailRows": 1024
+  },
+  "metrics": {
+    "bytes_written_per_turn": "bytes bound into writes per turn, over the second half of the history",
+    "rows_written_per_turn": "rows written per turn",
+    "write_statements_per_turn": "statements per turn",
+    "rows_read_per_turn": "rows read per turn",
+    "snapshot_bytes_per_turn": "snapshot row bytes per turn",
+    "head_bytes": "the latest snapshot row",
+    "open_statements": "statements of a cold open",
+    "open_rows_read": "rows a cold open reads",
+    "open_bytes_read": "bytes a cold open reads",
+    "open_heap_bytes": "wasm memory after a cold open",
+    "first_statements": "statements of the first turn after a cold open",
+    "first_rows_read": "rows the first turn after a cold open reads",
+    "first_bytes_read": "bytes the first turn after a cold open reads",
+    "first_heap_bytes": "wasm memory after the first turn after a cold open"
+  },
+  "workload": {
+    "bytesPerToken": 4,
+    "compactWindowTokens": 200000,
+    "endpoint": "https://api.anthropic.com/v1/messages",
+    "epoch": "2026-11-26T12:00:00.000Z",
+    "gates": [
+      "tail_rows"
+    ],
+    "idleMs": 3600000,
+    "keys": 20,
+    "literalChars": 8000,
+    "logRestarts": 4,
+    "lookupValue": 1,
+    "lookups": 3,
+    "model": "claude-sonnet-4-6",
+    "outputTokens": 16,
+    "provider": "claude",
+    "readsShown": 4,
+    "retainedTurns": 8,
+    "scope": "s",
+    "sessionId": "5e55104e-0800-4320-8000-00000000c0de",
+    "storeChars": 30000,
+    "textChars": 4000,
+    "turns": [
+      200,
+      800,
+      3200,
+      6400
+    ],
+    "waitMs": 1
+  },
+  "world": {
+    "mathSeed": 24301,
+    "seed": 1,
+    "settleRounds": 64,
+    "skipped": 1
+  },
+  "variants": {
+    "uncompacted": {
+      "compactWindowTokens": 100000000,
+      "literalChars": 1000,
+      "storeChars": 600,
+      "textChars": 400
+    },
+    "unretained": {
+      "gates": [
+        "tail_rows",
+        "open_rows_read"
+      ],
+      "retainedTurns": 1000000000,
+      "turns": [
+        100,
+        400
+      ]
+    }
+  }
+}
