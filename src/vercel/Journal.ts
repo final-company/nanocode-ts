@@ -477,7 +477,9 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
           entry.transaction ? [entry.transaction] : [],
         )
         const settles = taking.some((entry) => entry.settle)
-        const waiting = placements.findIndex((placement) => placement.after > committedTransactions)
+        const waiting = placements.findIndex(
+          (placement) => placement.after > committedTransactions + transactions.length,
+        )
         const ready = waiting === -1 ? placements.length : waiting
         const settled = settles && queue.length === 0 && ready === placements.length
         const placed =

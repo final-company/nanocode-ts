@@ -372,12 +372,12 @@ export function create(options: create.Options = {}): Harness {
       }
       let applied: Contracts.Thinking | undefined
       const placed = new Set<string>()
-      let read = ctx.pending().length > 0
+      let read = waiting(ctx.state()).length > 0
       held = hold(ctx)
       for (;;) {
         if (read) read = false
         else await ctx.refresh()
-        const pending = ctx.pending().filter((submission) => !placed.has(submission.id))
+        const pending = waiting(ctx.state()).filter((submission) => !placed.has(submission.id))
         let thinking =
           pending[0] && effort(ctx.state(), { before: pending[0].id, initial: session.thinking })
         for (const submission of pending) {
@@ -463,7 +463,6 @@ export function create(options: create.Options = {}): Harness {
       try {
         if (
           !arrived &&
-          ctx.pending().length === 0 &&
           isIdle(ctx.state(), { batches: journal.batches })
         )
           return
@@ -669,9 +668,10 @@ export declare namespace exceeds {
 export function isIdle(state: SessionState, options: isIdle.Options): boolean {
   const { batches } = options
   return (
-    batches === 0 ||
-    Journal.settled(state, { batches }) ||
-    state.effects.get(settledKey(batches))?.status === 'completed'
+    waiting(state).length === 0 &&
+    (batches === 0 ||
+      Journal.settled(state, { batches }) ||
+      state.effects.get(settledKey(batches))?.status === 'completed')
   )
 }
 
@@ -679,6 +679,20 @@ export declare namespace isIdle {
   type Options = {
     batches: number
   }
+}
+
+export function waiting(state: SessionState): Submission[] {
+  const resolved = new Set<string>()
+  for (const record of state.effectOrder)
+    if (record.status === 'completed' || record.status === 'failed')
+      for (const id of record.placed) resolved.add(id)
+  return state.submissions.filter(
+    (submission) =>
+      submission.kind !== 'chaos' &&
+      submission.kind !== 'withdraw' &&
+      !state.withdrawn.has(submission.id) &&
+      !resolved.has(submission.id),
+  )
 }
 
 async function place(
@@ -801,7 +815,7 @@ async function steer(
     await Promise.race([finished, submitted(ctx)])
     if (done || ctx.signal.aborted) return
     await ctx.refresh()
-    for (const submission of ctx.pending()) {
+    for (const submission of waiting(ctx.state())) {
       if (placed.has(submission.id)) continue
       if (cancels(submission)) {
         await cancelTurn(ctx, journal, runtime, submission, active)
@@ -996,7 +1010,7 @@ function arrival(ctx: DriveContext, signal: AbortSignal): Promise<void> {
     signal.addEventListener('abort', done, { once: true })
     ctx.signal.addEventListener('abort', done, { once: true })
     void ctx.refresh().then(() => {
-      if (signal.aborted || ctx.pending().length > 0) done()
+      if (signal.aborted || waiting(ctx.state()).length > 0) done()
     }, done)
   })
 }
