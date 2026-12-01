@@ -1577,14 +1577,14 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           void this.ctx.storage.sync().then(() => {
             committing.log_commit_ms = performance.now() - admitted
           })
-        if (unfinished && (direct || !this.pumping))
-          await this.ctx.storage
-            .setAlarm(Date.now() + policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'))
-            .catch((error: unknown) => {
-              if (direct)
-                this.ctx.abort(`admission of ${input.request_id} failed: ${String(error)}`)
-              throw error
-            })
+        const recoverBy = Date.now() + policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+        const armed =
+          unfinished && (direct || !this.pumping) ? await this.ctx.storage.getAlarm() : null
+        if (unfinished && (direct || !this.pumping) && (armed === null || armed > recoverBy))
+          await this.ctx.storage.setAlarm(recoverBy).catch((error: unknown) => {
+            if (direct) this.ctx.abort(`admission of ${input.request_id} failed: ${String(error)}`)
+            throw error
+          })
         if (committing)
           void this.ctx.storage.sync().then(() => {
             committing.alarm_commit_ms = performance.now() - admitted
