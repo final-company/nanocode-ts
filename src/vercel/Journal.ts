@@ -81,6 +81,7 @@ export type Journal = Contracts.SqlHost & {
   readonly batches: number
   close(options?: { retain?: Retained | undefined }): void
   durable(): Promise<void>
+  readonly idle: boolean
   place(ids: readonly string[]): void
   readonly retained: Retained | undefined
   settle(): Promise<void>
@@ -243,6 +244,10 @@ function inputs(state: SessionState): Batch[] {
   )
     batches.push(record.input as Batch)
   return batches
+}
+
+export function count(state: SessionState): number {
+  return inputs(state).length
 }
 
 export function settled(state: SessionState, options: settled.Options): boolean {
@@ -545,6 +550,9 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       sql.close()
     },
     durable: () => enqueue(undefined),
+    get idle() {
+      return !flushing && queue.length === 0 && placements.length === 0
+    },
     place(ids) {
       placements.push({ after: enqueuedTransactions, ids })
     },

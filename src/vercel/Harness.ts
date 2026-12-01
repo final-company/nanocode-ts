@@ -189,6 +189,7 @@ export function create(options: create.Options = {}): Harness {
     counts: Counts,
     arrived: Promise<void> | undefined,
     warm: Warm | undefined,
+    settled: () => Promise<void>,
   ): Promise<Warm | undefined> {
     const opening = performance.now()
     const channel = (ctx.config as { hand?: unknown } | undefined)?.hand
@@ -285,6 +286,7 @@ export function create(options: create.Options = {}): Harness {
       ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init))
     const stop = () => void runtime.dispose().catch(() => undefined)
     let held: hold.ReturnType | undefined
+    let unhint: (() => void) | undefined
     let kept: Warm | undefined
     ctx.signal.addEventListener('abort', stop, { once: true })
     try {
@@ -410,10 +412,18 @@ export function create(options: create.Options = {}): Harness {
       let applied: Contracts.Thinking | undefined
       const placed = new Set<string>()
       let read = waiting(ctx.state()).length > 0
+      let hinted = 0
+      let seen = 0
+      unhint = ctx.onHint?.((hint) => {
+        if (hint.eventType === 'hook_received') hinted++
+      })
       held = hold(ctx)
       for (;;) {
         if (read) read = false
-        else await ctx.refresh()
+        else if (!unhint || hinted !== seen) {
+          seen = hinted
+          await ctx.refresh()
+        }
         const pending = waiting(ctx.state()).filter((submission) => !placed.has(submission.id))
         let thinking =
           pending[0] && effort(ctx.state(), { before: pending[0].id, initial: session.thinking })
@@ -435,6 +445,15 @@ export function create(options: create.Options = {}): Harness {
         const next = (await runtime.pending(scope))[0]
         if (!next) {
           if (await runtime.settle()) {
+            if (options.lingerMs && ctx.onHint && !ctx.signal.aborted) {
+              await held.end()
+              await settled()
+              held = hold(ctx)
+              if (await lingered(ctx, options.lingerMs)) {
+                read = true
+                continue
+              }
+            }
             if (retains && !ctx.signal.aborted)
               kept = {
                 bound,
@@ -485,6 +504,7 @@ export function create(options: create.Options = {}): Harness {
       throw error
     } finally {
       ctx.signal.removeEventListener('abort', stop)
+      unhint?.()
       await held?.end()
       await executor?.dispose().catch(() => undefined)
       if (!kept) await runtime.dispose().catch(() => undefined)
@@ -496,6 +516,33 @@ export function create(options: create.Options = {}): Harness {
     modelCalls: 'self',
     async drive(ctx) {
       const started = performance.now()
+      const warm =
+        ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
+      const arrived = warm ? arrival(ctx, warm) : undefined
+      if (!arrived && isIdle(ctx.state(), { batches: Journal.count(ctx.state()) })) {
+        options.report?.({
+          run_id: ctx.runId,
+          attempt: ctx.attempt,
+          durability,
+          opened: false,
+          duration_ms: performance.now() - started,
+          replay_ms: 0,
+          journal: {
+            replayed_batches: 0,
+            replayed_transactions: 0,
+            batches: 0,
+            transactions: 0,
+            reads: 0,
+            batch_wait_ms: 0,
+          },
+          model_requests: 0,
+          tool_calls: 0,
+          models: [],
+          open_ms: 0,
+          outcome: 'idle',
+        })
+        return
+      }
       const journal = Journal.create(ctx, {
         batchMs: options.batchMs,
         durability,
@@ -511,17 +558,29 @@ export function create(options: create.Options = {}): Harness {
       })()
       let outcome: DriveReport['outcome'] = 'idle'
       let failure: unknown
+      let served = false
+      let turnStarted = started
+      const report = (ended: DriveReport['outcome'], error?: unknown) =>
+        options.report?.({
+          run_id: ctx.runId,
+          attempt: ctx.attempt,
+          durability,
+          opened: ended !== 'idle',
+          duration_ms: performance.now() - turnStarted,
+          replay_ms: served ? 0 : replay_ms,
+          journal: { ...journal.stats },
+          ...counts,
+          models: [...counts.models],
+          outcome: ended,
+          ...(error !== undefined
+            ? {
+                error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+              }
+            : {}),
+        })
       let kept: Warm | undefined
       let ran = false
-      const warm =
-        ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
-      const arrived = warm ? arrival(ctx, warm) : undefined
       try {
-        if (
-          !arrived &&
-          isIdle(ctx.state(), { batches: journal.batches })
-        )
-          return
         const chosen = (
           ctx.config as
             | {
@@ -576,12 +635,23 @@ export function create(options: create.Options = {}): Harness {
         if (derived) recorded.catch((error: unknown) => ctx.halt?.(error))
         const session = derived ? chosenSession : await recorded
         ran = true
-        kept = await run(ctx, journal, session, counts, arrived, reusable)
+        kept = await run(ctx, journal, session, counts, arrived, reusable, async () => {
+          await journal.settle()
+          ctx.live({ type: 'idle' })
+          report('settled')
+          served = true
+          counts.model_requests = 0
+          counts.models.length = 0
+          counts.open_ms = 0
+          counts.tool_calls = 0
+          turnStarted = performance.now()
+        })
         await recorded
         if (ctx.signal.aborted) {
           outcome = 'stopped'
           throw ctx.signal.reason
         }
+        if (served && waiting(ctx.state()).length === 0 && journal.idle) return
         await journal.settle()
         if (arrived && ctx.state().submissions.length === 0) return
         ctx.live({ type: 'idle' })
@@ -596,25 +666,7 @@ export function create(options: create.Options = {}): Harness {
         journal.close({ retain })
         for (const candidate of [owned, reusable])
           if (candidate && candidate.runtime !== retain?.runtime) candidate.dispose()
-        options.report?.({
-          run_id: ctx.runId,
-          attempt: ctx.attempt,
-          durability,
-          opened: outcome !== 'idle',
-          duration_ms: performance.now() - started,
-          replay_ms,
-          journal: journal.stats,
-          ...counts,
-          outcome,
-          ...(failure !== undefined
-            ? {
-                error:
-                  failure instanceof Error
-                    ? `${failure.name}: ${failure.message}`
-                    : String(failure),
-              }
-            : {}),
-        })
+        report(outcome, failure)
       }
     },
   }
@@ -638,6 +690,7 @@ export declare namespace create {
     handInstructions?: string
     hands?: false | Hands
     instructions?: string
+    lingerMs?: number
     maxPrompts?: number
     mcp?: {
       failureMs?: number
@@ -1030,7 +1083,7 @@ function hold(ctx: DriveContext): hold.ReturnType {
       begun ??= new Promise<void>((resolve, reject) => {
         effect = ctx.effect(
           `nanocode.hold:${crypto.randomUUID()}`,
-          { name: 'nanocode.hold', replay: 'never', input: {} },
+          { name: 'nanocode.hold', replay: 'safe', input: {} },
           (io) => {
             resolve()
             return new Promise<void>((done) => {
@@ -1074,6 +1127,15 @@ function arrival(ctx: DriveContext, signal: AbortSignal): Promise<void> {
       if (signal.aborted || waiting(ctx.state()).length > 0) done()
     }, done)
   })
+}
+
+async function lingered(ctx: DriveContext, ms: number): Promise<boolean> {
+  const idle = AbortSignal.timeout(ms)
+  for (;;) {
+    if (waiting(ctx.state()).length > 0) return true
+    if (idle.aborted || ctx.signal.aborted) return false
+    await arrival(ctx, idle)
+  }
 }
 
 function changed(runtime: AgentRuntime.AgentRuntime, signal: AbortSignal): Promise<void> {
