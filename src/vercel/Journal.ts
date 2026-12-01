@@ -53,8 +53,14 @@ export type Opened = {
 export type Replica = {
   batches: number
   digests: string[]
+  retained?: Retained | undefined
   runId: string
   sql: LocalSql.LocalSql
+}
+
+export type Retained = {
+  readonly bytes: number
+  dispose(): void
 }
 
 export type Replicas = {
@@ -73,9 +79,10 @@ export type Stats = {
 
 export type Journal = Contracts.SqlHost & {
   readonly batches: number
-  close(): void
+  close(options?: { retain?: Retained | undefined }): void
   durable(): Promise<void>
   place(ids: readonly string[]): void
+  readonly retained: Retained | undefined
   settle(): Promise<void>
   readonly stats: Stats
 }
@@ -221,6 +228,12 @@ function digest(packed: Uint8Array): string {
   return crypto.createHash('sha256').update(packed).digest('hex')
 }
 
+function release(replica: Replica): void {
+  replica.sql.close()
+  replica.retained?.dispose()
+  replica.retained = undefined
+}
+
 function inputs(state: SessionState): Batch[] {
   const batches: Batch[] = []
   for (
@@ -259,14 +272,16 @@ export function open(state: SessionState, replicas?: Replicas): Opened {
       replicas?.keep(kept)
       return undefined
     }
-    const same = kept.digests.every((known, n) => {
-      const packed = packedOf(batches[n]!)
-      return packed !== undefined && digest(packed) === known
-    })
-    if (same) return kept
-    kept.sql.close()
+    const last = kept.batches - 1
+    const packed = last < 0 ? undefined : packedOf(batches[last]!)
+    if (last < 0 || (packed !== undefined && digest(packed) === kept.digests[last])) return kept
+    release(kept)
     return undefined
   })()
+  if (reused?.retained && reused.batches < batches.length) {
+    reused.retained.dispose()
+    reused.retained = undefined
+  }
   const replica = reused ?? {
     batches: 0,
     digests: [],
@@ -285,11 +300,11 @@ export function open(state: SessionState, replicas?: Replicas): Opened {
         : (input as { transactions: Transaction[] }).transactions
       replica.sql.replay(replayed, n)
       transactions += replayed.length
-      if (packed && replica.digests.length === n) replica.digests.push(digest(packed))
+      if (replicas && packed && replica.digests.length === n) replica.digests.push(digest(packed))
       replica.batches = n + 1
     }
   } catch (error) {
-    replica.sql.close()
+    release(replica)
     throw error
   }
 
@@ -303,7 +318,7 @@ export function read(state: SessionState, replicas?: Replicas): read.ReturnType 
   return {
     close() {
       if (replicas && replica.sql.version() === version) replicas.keep(replica)
-      else replica.sql.close()
+      else release(replica)
     },
     sql: replica.sql,
   }
@@ -328,25 +343,30 @@ export function replicas(options: replicas.Options): Replicas {
     return found.replica
   }
 
+  const drop = (runId: string) => {
+    const found = take(runId)
+    if (found) release(found)
+  }
+
   return {
     keep(replica) {
-      const bytes = replica.sql.bytes()
+      const bytes = replica.sql.bytes() + (replica.retained?.bytes ?? 0)
       const longer = kept.get(replica.runId)
       if (
         replica.digests.length !== replica.batches ||
         bytes > options.bytes ||
         (longer && longer.replica.batches >= replica.batches)
       ) {
-        replica.sql.close()
+        release(replica)
         return
       }
 
-      take(replica.runId)?.sql.close()
+      drop(replica.runId)
       kept.set(replica.runId, { bytes, replica })
       total += bytes
       for (const runId of kept.keys()) {
         if (total <= options.bytes) break
-        take(runId)?.sql.close()
+        drop(runId)
       }
     },
     take,
@@ -364,6 +384,8 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
   const batchMs = durability === 'on' ? (options.batchMs ?? defaultBatchMs) : 0
   const { replayed, replica } = open(ctx.state(), options.replicas)
   const sql = replica.sql
+  const retained = replica.retained
+  replica.retained = undefined
   const writer = crypto.randomBytes(16).toString('base64url')
   const stats: Stats = {
     replayed_batches: replayed.batches,
@@ -447,7 +469,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
 
     if (output !== writer) throw new Restart(`SQL batch ${n} was committed by another drive`)
 
-    if (replica.digests.length === n) replica.digests.push(digest(packed))
+    if (options.replicas && replica.digests.length === n) replica.digests.push(digest(packed))
     replica.batches = n + 1
     lastBatch = performance.now()
     committedTransactions += transactions.length
@@ -510,18 +532,23 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
     get batches() {
       return replica.batches
     },
-    close() {
+    close(closing = {}) {
       if (closed) return
       closed = true
       hurry?.()
-      if (options.replicas && !failure && !flushing && queue.length === 0)
+      if (options.replicas && !failure && !flushing && queue.length === 0) {
+        replica.retained = closing.retain
         options.replicas.keep(replica)
-      else sql.close()
+        return
+      }
+      closing.retain?.dispose()
+      sql.close()
     },
     durable: () => enqueue(undefined),
     place(ids) {
       placements.push({ after: enqueuedTransactions, ids })
     },
+    retained,
     settle: () => enqueue(undefined, true),
     stats,
     transaction(kind, operation, statements, access = 'write') {

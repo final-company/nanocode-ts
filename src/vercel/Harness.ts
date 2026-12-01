@@ -62,6 +62,22 @@ export type DriveReport = {
   error?: string
 }
 
+type Bound = {
+  counts: Counts
+  ctx: DriveContext
+  journal: Journal.Journal
+  publish: (events: Contracts.LoggedEvent[]) => void
+}
+
+type Counts = { model_requests: number; tool_calls: number; models: ModelCall[]; open_ms: number }
+
+type Warm = Journal.Retained & {
+  bound: Bound
+  files: FileSystem.FileSystem | undefined
+  owner: symbol
+  runtime: AgentRuntime.AgentRuntime
+}
+
 export type Hands = {
   holdMs?: number
   maxFrameBytes?: number
@@ -164,29 +180,20 @@ export function create(options: create.Options = {}): Harness {
   const gateway = options.endpoint ? options.gateway : 'vercel'
   const module = options.module ?? Wasm.load
   const durability = options.durability ?? 'on'
+  const owner = Symbol(options.name ?? 'nanocode')
 
   async function run(
     ctx: DriveContext,
     journal: Journal.Journal,
     session: Session,
-    counts: { model_requests: number; tool_calls: number; models: ModelCall[]; open_ms: number },
+    counts: Counts,
     arrived: Promise<void> | undefined,
-  ): Promise<void> {
+    warm: Warm | undefined,
+  ): Promise<Warm | undefined> {
     const opening = performance.now()
-    const publish = publisher(ctx)
-    const runtime = await AgentRuntime.instantiate(await module(), journal, {
-      published: (events) => {
-        for (const logged of events) {
-          const call = modelCall(logged)
-          if (!call) continue
-          counts.models.push(call)
-          ctx.live({ type: 'usage', ...call } as never)
-        }
-        publish(events)
-      },
-    })
     const channel = (ctx.config as { hand?: unknown } | undefined)?.hand
     const hands = options.hands || undefined
+    const handed = hands !== undefined && typeof channel === 'string' && handChannel.test(channel)
     const executor =
       hands && typeof channel === 'string' && handChannel.test(channel)
         ? await Remote.connect(
@@ -222,15 +229,38 @@ export function create(options: create.Options = {}): Harness {
     const wallet = session.payer === 'wallet' ? options.wallet?.(ctx.runId) : undefined
     if (session.payer === 'wallet' && !wallet)
       throw new Error('this deployment has no Tempo account to pay for models')
+    const retains = !handed && !plan && !wallet
+    if (warm && !retains) warm.dispose()
+    const reused = retains ? warm : undefined
+    const bound: Bound = reused?.bound ?? { counts, ctx, journal, publish: () => undefined }
+    Object.assign(bound, { counts, ctx, journal, publish: publisher(ctx) })
+    const sql: Contracts.SqlHost = {
+      transaction: (kind, operation, statements, access) =>
+        bound.journal.transaction(kind, operation, statements, access),
+    }
+    const runtime =
+      reused?.runtime ??
+      (await AgentRuntime.instantiate(await module(), sql, {
+        published: (events) => {
+          for (const logged of events) {
+            const call = modelCall(logged)
+            if (!call) continue
+            bound.counts.models.push(call)
+            bound.ctx.live({ type: 'usage', ...call } as never)
+          }
+          bound.publish(events)
+        },
+      }))
     const configuredFetch = options.sessionFetch?.(ctx.runId) ?? options.fetch
     const githubToken = options.github?.token
     const cellFetch = GitHub.wrap(Egress.guard(configuredFetch), {
       token: githubToken ? () => githubToken(ctx.runId) : undefined,
     })
-    const files =
-      options.workspace === false
+    const files = reused
+      ? reused.files
+      : options.workspace === false
         ? undefined
-        : SqlFileSystem.create(journal, {
+        : SqlFileSystem.create(sql, {
             scope,
             sources: Sources.create({
               fetch: Egress.guard(),
@@ -238,7 +268,7 @@ export function create(options: create.Options = {}): Harness {
             }),
           })
     const shell =
-      !files || options.workspace === false
+      reused || !files || options.workspace === false
         ? undefined
         : await Bash.create({
             fs: files,
@@ -255,107 +285,114 @@ export function create(options: create.Options = {}): Harness {
       ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init))
     const stop = () => void runtime.dispose().catch(() => undefined)
     let held: hold.ReturnType | undefined
+    let kept: Warm | undefined
     ctx.signal.addEventListener('abort', stop, { once: true })
     try {
       try {
-        await runtime.open(
-          {
-            scope,
-            session_id: session.session_id,
-            provider: session.provider,
-            model: session.model,
-            thinking: session.thinking,
-            max_tokens: session.max_tokens,
-            service_tier: session.service_tier,
-            subagents: options.subagents,
-            ...(options.codeMode === false ? { code_mode: false } : {}),
-            ...(options.cellMemoryBytes === undefined
-              ? {}
-              : { cell_memory_bytes: options.cellMemoryBytes }),
-            ...(options.cellYieldMs === undefined ? {} : { cell_yield_ms: options.cellYieldMs }),
-            instructions:
-              executor && options.handInstructions
-                ? [options.instructions, options.handInstructions].filter(Boolean).join('\n\n')
-                : options.instructions,
-            subscription: plan !== undefined,
-            ...(plan && session.provider === 'antigravity'
-              ? { google: { auth: 'antigravity' as const } }
-              : {}),
-            endpoint: plan
-              ? Gateway.planEndpoint(session.provider)
-              : wallet
-                ? Gateway.walletEndpoint(session.provider)
-                : (options.endpoint ?? Gateway.endpoint(session.provider)),
-            gateway: plan || wallet ? undefined : gateway,
-            event_coalesce_ms: options.eventCoalesceMs ?? defaultEventCoalesceMs,
-            stream_tool_input: options.streamToolInput,
-            ...(options.rootRegion ? { root_region: true } : {}),
-            ...(executor ? { hands: true } : {}),
-            tools: definitions,
-            ...(options.webSearch === false ? { web_search: false } : {}),
-            ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
-            ...(shell ? { workspace: shell.cwd } : {}),
-            ...(shell && options.workspaceTools ? { workspace_tools: options.workspaceTools } : {}),
-          },
-          {
-            ...(shell ? { workspace: shell.workspace() } : {}),
-            fetch: cellFetch,
-            ...(options.mcp?.store || options.mcp?.failureMs !== undefined
-              ? {
-                  mcp: {
-                    ...(options.mcp.failureMs !== undefined
-                      ? { failureMs: options.mcp.failureMs }
-                      : {}),
-                    ...(options.mcp.store ? { store: options.mcp.store } : {}),
-                  },
-                }
-              : {}),
-            ...(executor
-              ? {
-                  remote: {
-                    failed: () => executor.failure !== undefined,
-                    execute: async (request: { op: string; durable?: boolean }, id: number) => {
-                      if (request.op === 'remote_send' && request.durable !== false)
-                        await journal.durable()
-                      return executor.execute(request as Parameters<typeof executor.execute>[0], id)
-                    },
-                    cancel: (id: number) => executor.cancel(id),
-                    dispose: () => executor.dispose(),
-                  },
-                }
-              : {}),
-            dispatch: async (request, signal) => {
-              const body =
-                request.body instanceof Uint8Array
-                  ? request.body
-                  : new Uint8Array(await new Response(request.body).arrayBuffer())
-              if (request.provider == null && mcpServers.length)
-                return mcpFetch(request.endpoint, {
-                  method: request.method,
-                  headers: request.headers,
-                  body:
-                    request.method === 'GET' || request.method === 'HEAD'
-                      ? undefined
-                      : (body as Uint8Array<ArrayBuffer>),
-                  signal,
-                })
-              counts.model_requests++
-              const whole = { ...request, body }
-              return plan
-                ? plan.dispatch(whole, signal)
+        if (!reused)
+          await runtime.open(
+            {
+              scope,
+              session_id: session.session_id,
+              provider: session.provider,
+              model: session.model,
+              thinking: session.thinking,
+              max_tokens: session.max_tokens,
+              service_tier: session.service_tier,
+              subagents: options.subagents,
+              ...(options.codeMode === false ? { code_mode: false } : {}),
+              ...(options.cellMemoryBytes === undefined
+                ? {}
+                : { cell_memory_bytes: options.cellMemoryBytes }),
+              ...(options.cellYieldMs === undefined ? {} : { cell_yield_ms: options.cellYieldMs }),
+              instructions:
+                executor && options.handInstructions
+                  ? [options.instructions, options.handInstructions].filter(Boolean).join('\n\n')
+                  : options.instructions,
+              subscription: plan !== undefined,
+              ...(plan && session.provider === 'antigravity'
+                ? { google: { auth: 'antigravity' as const } }
+                : {}),
+              endpoint: plan
+                ? Gateway.planEndpoint(session.provider)
                 : wallet
-                  ? wallet(whole, signal)
-                  : dispatch(whole, signal)
+                  ? Gateway.walletEndpoint(session.provider)
+                  : (options.endpoint ?? Gateway.endpoint(session.provider)),
+              gateway: plan || wallet ? undefined : gateway,
+              event_coalesce_ms: options.eventCoalesceMs ?? defaultEventCoalesceMs,
+              stream_tool_input: options.streamToolInput,
+              ...(options.rootRegion ? { root_region: true } : {}),
+              ...(executor ? { hands: true } : {}),
+              tools: definitions,
+              ...(options.webSearch === false ? { web_search: false } : {}),
+              ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
+              ...(shell ? { workspace: shell.cwd } : {}),
+              ...(shell && options.workspaceTools
+                ? { workspace_tools: options.workspaceTools }
+                : {}),
             },
-            ...(plan?.socket ? { socket: plan.socket } : {}),
-            tools: {
-              call: (name, input, signal, { call_id }) => {
-                counts.tool_calls++
-                return callTool(ctx, journal, tools, name, input, signal, call_id)
+            {
+              ...(shell ? { workspace: shell.workspace() } : {}),
+              fetch: cellFetch,
+              ...(options.mcp?.store || options.mcp?.failureMs !== undefined
+                ? {
+                    mcp: {
+                      ...(options.mcp.failureMs !== undefined
+                        ? { failureMs: options.mcp.failureMs }
+                        : {}),
+                      ...(options.mcp.store ? { store: options.mcp.store } : {}),
+                    },
+                  }
+                : {}),
+              ...(executor
+                ? {
+                    remote: {
+                      failed: () => executor.failure !== undefined,
+                      execute: async (request: { op: string; durable?: boolean }, id: number) => {
+                        if (request.op === 'remote_send' && request.durable !== false)
+                          await bound.journal.durable()
+                        return executor.execute(
+                          request as Parameters<typeof executor.execute>[0],
+                          id,
+                        )
+                      },
+                      cancel: (id: number) => executor.cancel(id),
+                      dispose: () => executor.dispose(),
+                    },
+                  }
+                : {}),
+              dispatch: async (request, signal) => {
+                const body =
+                  request.body instanceof Uint8Array
+                    ? request.body
+                    : new Uint8Array(await new Response(request.body).arrayBuffer())
+                if (request.provider == null && mcpServers.length)
+                  return mcpFetch(request.endpoint, {
+                    method: request.method,
+                    headers: request.headers,
+                    body:
+                      request.method === 'GET' || request.method === 'HEAD'
+                        ? undefined
+                        : (body as Uint8Array<ArrayBuffer>),
+                    signal,
+                  })
+                bound.counts.model_requests++
+                const whole = { ...request, body }
+                return plan
+                  ? plan.dispatch(whole, signal)
+                  : wallet
+                    ? wallet(whole, signal)
+                    : dispatch(whole, signal)
+              },
+              ...(plan?.socket ? { socket: plan.socket } : {}),
+              tools: {
+                call: (name, input, signal, { call_id }) => {
+                  bound.counts.tool_calls++
+                  return callTool(bound.ctx, bound.journal, tools, name, input, signal, call_id)
+                },
               },
             },
-          },
-        )
+          )
       } catch (error) {
         if (error instanceof Contracts.HostFailureError && error.permanent)
           throw new Fatal(`nanocode refused its configuration: ${error.message}`)
@@ -397,7 +434,18 @@ export function create(options: create.Options = {}): Harness {
         }
         const next = (await runtime.pending(scope))[0]
         if (!next) {
-          if (await runtime.settle()) return
+          if (await runtime.settle()) {
+            if (retains && !ctx.signal.aborted)
+              kept = {
+                bound,
+                bytes: runtime.metrics.wasm_memory_bytes,
+                dispose: stop,
+                files,
+                owner,
+                runtime,
+              }
+            return kept
+          }
           await held.begin()
           await changed(runtime, ctx.signal)
           continue
@@ -420,7 +468,7 @@ export function create(options: create.Options = {}): Harness {
         )
         const driven = await driving
         await steering
-        if (ctx.signal.aborted) return
+        if (ctx.signal.aborted) return undefined
         if (driven.retry) {
           if (ctx.attempt === 0)
             throw new Restart(
@@ -433,13 +481,13 @@ export function create(options: create.Options = {}): Harness {
         if (driven.waiting) await changed(runtime, ctx.signal)
       }
     } catch (error) {
-      if (ctx.signal.aborted) return
+      if (ctx.signal.aborted) return undefined
       throw error
     } finally {
       ctx.signal.removeEventListener('abort', stop)
       await held?.end()
       await executor?.dispose().catch(() => undefined)
-      await runtime.dispose().catch(() => undefined)
+      if (!kept) await runtime.dispose().catch(() => undefined)
     }
   }
 
@@ -454,9 +502,17 @@ export function create(options: create.Options = {}): Harness {
         replicas: options.replicas,
       })
       const replay_ms = performance.now() - started
-      const counts = { model_requests: 0, tool_calls: 0, models: [] as ModelCall[], open_ms: 0 }
+      const counts: Counts = { model_requests: 0, tool_calls: 0, models: [], open_ms: 0 }
+      const reusable = (() => {
+        const retained = journal.retained as Warm | undefined
+        if (retained?.owner === owner) return retained
+        retained?.dispose()
+        return undefined
+      })()
       let outcome: DriveReport['outcome'] = 'idle'
       let failure: unknown
+      let kept: Warm | undefined
+      let ran = false
       const warm =
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
       const arrived = warm ? arrival(ctx, warm) : undefined
@@ -519,7 +575,8 @@ export function create(options: create.Options = {}): Harness {
         })
         if (derived) recorded.catch((error: unknown) => ctx.halt?.(error))
         const session = derived ? chosenSession : await recorded
-        await run(ctx, journal, session, counts, arrived)
+        ran = true
+        kept = await run(ctx, journal, session, counts, arrived, reusable)
         await recorded
         if (ctx.signal.aborted) {
           outcome = 'stopped'
@@ -534,7 +591,11 @@ export function create(options: create.Options = {}): Harness {
         failure = error
         throw error
       } finally {
-        journal.close()
+        const owned = ran ? kept : reusable
+        const retain = outcome === 'settled' || outcome === 'idle' ? owned : undefined
+        journal.close({ retain })
+        for (const candidate of [owned, reusable])
+          if (candidate && candidate.runtime !== retain?.runtime) candidate.dispose()
         options.report?.({
           run_id: ctx.runId,
           attempt: ctx.attempt,
