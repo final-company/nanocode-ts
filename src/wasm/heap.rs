@@ -8,11 +8,15 @@ struct CountedAllocator;
 
 const LARGE_BYTES_MIN: usize = 262_144;
 const LARGE_SLOTS: usize = 512;
+const CLASSES: usize = 32;
 
 static HEAP_LIVE: AtomicUsize = AtomicUsize::new(0);
 static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
 
+static CLASS_LIVE: [AtomicUsize; CLASSES] = [const { AtomicUsize::new(0) }; CLASSES];
+
 thread_local! {
+    static CLASS_AT_PEAK: RefCell<[usize; CLASSES]> = const { RefCell::new([0; CLASSES]) };
     static LARGE: RefCell<[(usize, usize); LARGE_SLOTS]> = const { RefCell::new([(0, 0); LARGE_SLOTS]) };
     static LARGE_AT_PEAK: RefCell<[usize; LARGE_SLOTS]> = const { RefCell::new([0; LARGE_SLOTS]) };
 }
@@ -40,7 +44,26 @@ fn large_removed(pointer: usize) {
     });
 }
 
+fn class(bytes: usize) -> usize {
+    (usize::BITS - bytes.leading_zeros()).min(CLASSES as u32 - 1) as usize
+}
+
+fn class_grew(bytes: usize) {
+    CLASS_LIVE[class(bytes)].fetch_add(bytes, Ordering::Relaxed);
+}
+
+fn class_shrank(bytes: usize) {
+    CLASS_LIVE[class(bytes)].fetch_sub(bytes, Ordering::Relaxed);
+}
+
 fn peak_reached() {
+    CLASS_AT_PEAK.with(|at_peak| {
+        if let Ok(mut at_peak) = at_peak.try_borrow_mut() {
+            for (index, live) in CLASS_LIVE.iter().enumerate() {
+                at_peak[index] = live.load(Ordering::Relaxed);
+            }
+        }
+    });
     LARGE.with(|large| {
         LARGE_AT_PEAK.with(|at_peak| {
             if let (Ok(large), Ok(mut at_peak)) = (large.try_borrow(), at_peak.try_borrow_mut()) {
@@ -69,6 +92,7 @@ unsafe impl GlobalAlloc for CountedAllocator {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             large_added(pointer as usize, layout.size());
+            class_grew(layout.size());
             heap_grew(layout.size());
         }
         pointer
@@ -78,6 +102,7 @@ unsafe impl GlobalAlloc for CountedAllocator {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             large_added(pointer as usize, layout.size());
+            class_grew(layout.size());
             heap_grew(layout.size());
         }
         pointer
@@ -88,6 +113,7 @@ unsafe impl GlobalAlloc for CountedAllocator {
             large_removed(pointer as usize);
         }
         unsafe { System.dealloc(pointer, layout) };
+        class_shrank(layout.size());
         heap_shrank(layout.size());
     }
 
@@ -98,6 +124,8 @@ unsafe impl GlobalAlloc for CountedAllocator {
                 large_removed(pointer as usize);
             }
             large_added(moved as usize, bytes);
+            class_shrank(layout.size());
+            class_grew(bytes);
             if bytes >= layout.size() {
                 heap_grew(bytes - layout.size());
             } else {
@@ -135,6 +163,18 @@ pub extern "C" fn heap_large_at_peak(index: u32) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn heap_large_live(index: u32) -> f64 {
     LARGE.with(|large| large.borrow().get(index as usize).map_or(0, |slot| slot.1)) as f64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn heap_class_at_peak(index: u32) -> f64 {
+    CLASS_AT_PEAK.with(|at_peak| at_peak.borrow().get(index as usize).copied().unwrap_or(0)) as f64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn heap_class_live(index: u32) -> f64 {
+    CLASS_LIVE
+        .get(index as usize)
+        .map_or(0, |live| live.load(Ordering::Relaxed)) as f64
 }
 
 #[unsafe(no_mangle)]

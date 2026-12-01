@@ -398,6 +398,7 @@ async function writes(inspector: Inspector): Promise<Writes> {
 
 type HeapStep = {
   budgetPeak: number
+  classesAtPeak: number[]
   count: number
   heapPeak: number
   live: number

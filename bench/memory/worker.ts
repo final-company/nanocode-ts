@@ -79,6 +79,7 @@ const instrumented = new Set<object>()
 
 type Step = {
   budgetPeak: number
+  classesAtPeak: number[]
   count: number
   heapPeak: number
   live: number
@@ -93,10 +94,14 @@ type Counted = {
   budget_used(): number
   heap_live(): number
   heap_peak(): number
+  heap_class_at_peak?(index: number): number
+  heap_class_live?(index: number): number
   heap_large_at_peak?(index: number): number
   heap_reset_peak(): void
   memory: WebAssembly.Memory
 }
+
+const classes = 32
 
 const largeSlots = 512
 
@@ -107,6 +112,7 @@ const heap = {
   memoryAtPeak: 0,
   stepAtPeak: '',
   steps: new Map<string, Step>(),
+  trace: [] as Trace[],
 }
 
 const opPattern = /"op":"([a-z_]+)"/
@@ -116,6 +122,7 @@ function step(name: string): Step {
   if (found) return found
   const made = {
     budgetPeak: 0,
+    classesAtPeak: [] as number[],
     count: 0,
     heapPeak: 0,
     live: 0,
@@ -127,11 +134,44 @@ function step(name: string): Step {
   return made
 }
 
+type Trace = {
+  budget: number
+  classes: number[]
+  live: number
+  op: string
+  peak: number
+  reply: number
+  request: number
+}
+
+const traceLength = 4096
+
+const traces = new Map<number, Trace>()
+
+function traced(counted: Counted, op: string, peak: number) {
+  const live = counted.heap_class_live
+  const entry: Trace = {
+    budget: counted.budget_used(),
+    classes: live ? Array.from({ length: classes }, (_, index) => live(index)) : [],
+    live: counted.heap_live(),
+    op,
+    peak,
+    reply: 0,
+    request: 0,
+  }
+  heap.trace.push(entry)
+  if (heap.trace.length > traceLength) heap.trace.shift()
+  return entry
+}
+
 function sampled(counted: Counted, name: string) {
   const peak = counted.heap_peak()
   const budgetPeak = counted.budget_peak()
   const entry = step(name)
   entry.count++
+  const classAtPeak = counted.heap_class_at_peak
+  if (peak > entry.heapPeak && classAtPeak)
+    entry.classesAtPeak = Array.from({ length: classes }, (_, index) => classAtPeak(index))
   entry.heapPeak = Math.max(entry.heapPeak, peak)
   entry.budgetPeak = Math.max(entry.budgetPeak, budgetPeak)
   entry.live = Math.max(entry.live, counted.heap_live())
@@ -147,6 +187,7 @@ function sampled(counted: Counted, name: string) {
       : []
   }
   heap.budgetPeak = Math.max(heap.budgetPeak, budgetPeak)
+  traced(counted, name, peak)
   counted.heap_reset_peak()
   counted.budget_reset_peak()
   return entry
@@ -175,6 +216,11 @@ function counting(
         const op = named(pointer, length)
         hold.ops.set(id, op)
         sampled(hold.counted, op).requestBytes += length
+        const last = heap.trace.at(-1)
+        if (last) {
+          last.request = length
+          traces.set(id, last)
+        }
       }
       return dispatch(id, pointer, length)
     },
@@ -183,6 +229,11 @@ function counting(
         const op = named(pointer, length)
         hold.ops.set(id, op)
         sampled(hold.counted, op).requestBytes += length + bytes
+        const last = heap.trace.at(-1)
+        if (last) {
+          last.request = length + bytes
+          traces.set(id, last)
+        }
       }
       return dispatchBody(id, pointer, length, body, bytes)
     },
@@ -204,6 +255,9 @@ function replying(
       const entry = step(op)
       entry.replies++
       entry.replyBytes = Math.max(entry.replyBytes, length)
+      const trace = traces.get(id)
+      traces.delete(id)
+      if (trace) trace.reply = length
       return (call as (...values: number[]) => unknown)(id, pointer, length)
     }
   }
@@ -255,6 +309,7 @@ Object.assign(globalThis, {
       memoryAtPeak: heap.memoryAtPeak,
       stepAtPeak: heap.stepAtPeak,
       steps: Object.fromEntries(heap.steps),
+      trace: heap.trace,
     })
     heap.budgetPeak = 0
     heap.heapPeak = 0
@@ -262,6 +317,7 @@ Object.assign(globalThis, {
     heap.memoryAtPeak = 0
     heap.stepAtPeak = ''
     heap.steps.clear()
+    heap.trace = []
     return taken
   },
   nanocodeWrites: () => {
