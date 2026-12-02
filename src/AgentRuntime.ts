@@ -188,6 +188,8 @@ async function create(
       snapshot(): Timing.Snapshot
     }
     models: Contracts.RuntimeTiming[]
+    modelCursor: number
+    modelCount: number
     engine: Contracts.Engine
     encoder: TextEncoder
     decoder: TextDecoder
@@ -237,7 +239,17 @@ async function create(
     started: performance.now(),
     timings: Timing.create(),
     checkpointTimings: Timing.create(),
-    models: [],
+    models: Array.from({ length: Contracts.recentModelLimit }, (): Contracts.RuntimeTiming => ({
+      runtime_id: '',
+      dispatch_id: 0,
+      started_ms: 0,
+      body_read_wait_ms: 0,
+      body_reads: 0,
+      bytes: 0,
+      max_chunk_gap_ms: 0,
+    })),
+    modelCursor: 0,
+    modelCount: 0,
     engine: undefined as unknown as Contracts.Engine,
     encoder: new TextEncoder(),
     decoder: new TextDecoder(),
@@ -459,19 +471,13 @@ async function create(
           state.counters.model_requests++
           const controller = new AbortController()
           internal.onCancel(id, () => controller.abort())
-          const timing: Contracts.RuntimeTiming = {
+          const timing = internal.allocateModel({
             runtime_id: state.runtimeId,
             dispatch_id: id,
             origin: URL.parse(request.endpoint)?.origin,
             provider: request.provider ?? null,
             started_ms: internal.elapsed(),
-            body_read_wait_ms: 0,
-            body_reads: 0,
-            bytes: 0,
-            max_chunk_gap_ms: 0,
-          }
-          state.models.push(timing)
-          if (state.models.length > Contracts.recentModelLimit) state.models.shift()
+          })
           const upload: number | undefined = request.upload
           const body: Uint8Array | ReadableStream<Uint8Array> =
             upload === undefined ? request.body : internal.openUpload(upload, request.length)
@@ -783,19 +789,13 @@ async function create(
           state.counters.model_sockets++
           const controller = new AbortController()
           internal.onCancel(id, () => controller.abort())
-          const timing: Contracts.RuntimeTiming = {
+          const timing = internal.allocateModel({
             runtime_id: state.runtimeId,
             dispatch_id: id,
-            transport: 'websocket',
+            transport: 'websocket' as const,
             started_ms: internal.elapsed(),
-            body_read_wait_ms: 0,
-            body_reads: 0,
-            bytes: 0,
-            max_chunk_gap_ms: 0,
             sends: 0,
-          }
-          state.models.push(timing)
-          if (state.models.length > Contracts.recentModelLimit) state.models.shift()
+          })
           let handshake
           try {
             handshake = await state.options.socket.open(
@@ -1567,6 +1567,47 @@ async function create(
       return performance.now() - state.started
     },
 
+    allocateModel(
+      fields: Pick<
+        Contracts.RuntimeTiming,
+        'dispatch_id' | 'runtime_id' | 'started_ms'
+      > &
+        Partial<Contracts.RuntimeTiming>,
+    ): Contracts.RuntimeTiming {
+      const slot = state.models[state.modelCursor]!
+      slot.runtime_id = fields.runtime_id
+      slot.dispatch_id = fields.dispatch_id
+      slot.origin = fields.origin
+      slot.provider = fields.provider ?? null
+      slot.transport = fields.transport
+      slot.started_ms = fields.started_ms
+      slot.headers_ms = undefined
+      slot.first_byte_ms = undefined
+      slot.last_byte_ms = undefined
+      slot.body_read_wait_ms = 0
+      slot.body_reads = 0
+      slot.bytes = 0
+      slot.max_chunk_gap_ms = 0
+      slot.sends = fields.sends
+      slot.duration_ms = undefined
+      slot.status = undefined
+      slot.outcome = undefined
+      slot.diagnostic = undefined
+      state.modelCursor = (state.modelCursor + 1) % Contracts.recentModelLimit
+      if (state.modelCount < Contracts.recentModelLimit) state.modelCount++
+      return slot
+    },
+
+    modelSnapshot(): Contracts.ModelTiming[] {
+      const limit = Contracts.recentModelLimit
+      const count = state.modelCount
+      const start = (state.modelCursor - count + limit) % limit
+      const result: Contracts.ModelTiming[] = []
+      for (let index = 0; index < count; index++)
+        result.push({ ...state.models[(start + index) % limit]! })
+      return result
+    },
+
     finishModel(timing: Contracts.ModelTiming, outcome: Contracts.ModelTiming['outcome']): void {
       if (timing.outcome) return
       timing.outcome = outcome
@@ -1750,7 +1791,7 @@ async function create(
           elapsed_ms: internal.elapsed(),
           spans: state.timings.snapshot(),
           checkpoints: state.checkpointTimings.snapshot(),
-          models: state.models.map((value) => ({ ...value })),
+          models: internal.modelSnapshot(),
         },
       }
     },
