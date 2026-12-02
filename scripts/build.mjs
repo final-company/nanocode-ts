@@ -135,6 +135,15 @@ let previous;
 try { previous = readFileSync("dist/nanocode_wasm.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previous?.equals(bytes)) writeFileSync("dist/nanocode_wasm.wasm", bytes);
 
+const gates = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit" });
+if (gates.error) throw gates.error;
+if (gates.status !== 0) process.exit(gates.status ?? 1);
+optimize("target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm_gates.opt.wasm", ["-O3", "--one-caller-inline-max-function-size=" + oneCallerInlineMaxSize, "-Oz"]);
+const gatesBytes = readFileSync("target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm_gates.opt.wasm");
+let previousGates;
+try { previousGates = readFileSync("dist/nanocode_wasm_gates.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+if (!previousGates?.equals(gatesBytes)) writeFileSync("dist/nanocode_wasm_gates.wasm", gatesBytes);
+
 const board = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit" });
 if (board.error) throw board.error;
 if (board.status !== 0) process.exit(board.status ?? 1);
