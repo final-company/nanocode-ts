@@ -497,6 +497,7 @@ export type EngineFactory = (module: WebAssembly.Module, host: EngineHost) => Pr
 export type HostOptions = {
   blobs?: BlobHost
   engine?: EngineFactory
+  gate_log?: boolean
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number

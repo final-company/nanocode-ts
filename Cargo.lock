@@ -326,6 +326,8 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-computer",
  "nanocode-durability",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-scope",
@@ -346,6 +348,8 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
  "nanocode-durability",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-platform",
  "nanocode-scope",
  "nanocode-subagents",
@@ -492,6 +496,8 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
@@ -562,6 +568,8 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
@@ -782,6 +790,32 @@ version = "0.7.0"
 dependencies = [
  "nanocode-io",
  "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-gatelog"
+version = "0.7.0"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-machine",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-zstd",
+ "serde",
+]
+
+[[package]]
+name = "nanocode-gates"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-gatelog",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-workspace-fs",
+ "serde_json",
 ]
 
 [[package]]
@@ -1006,6 +1040,17 @@ dependencies = [
  "nanocode-sync",
  "nanocode-turnlog",
  "serde_json",
+]
+
+[[package]]
+name = "nanocode-shell"
+version = "0.7.0"
+dependencies = [
+ "nanocode-bytes",
+ "psh-classify",
+ "psh-engine",
+ "psh-syntax",
+ "psh-utils",
 ]
 
 [[package]]
@@ -1253,6 +1298,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-workspace-fs"
+version = "0.7.0"
+dependencies = [
+ "nanocode-bytes",
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-platform",
+ "nanocode-shell",
+ "nanocode-sync",
+ "nanocode-sys",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-zstd"
 version = "0.7.0"
 
@@ -1281,6 +1340,52 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "psh-classify"
+version = "0.0.0"
+dependencies = [
+ "psh-syntax",
+]
+
+[[package]]
+name = "psh-engine"
+version = "0.0.0"
+dependencies = [
+ "psh-regex",
+ "psh-syntax",
+]
+
+[[package]]
+name = "psh-pattern"
+version = "0.0.0"
+dependencies = [
+ "memchr",
+ "nanocode-sys",
+]
+
+[[package]]
+name = "psh-regex"
+version = "0.0.0"
+
+[[package]]
+name = "psh-syntax"
+version = "0.0.0"
+
+[[package]]
+name = "psh-utils"
+version = "0.0.0"
+dependencies = [
+ "djs-libm",
+ "memchr",
+ "nanocode-compression",
+ "nanocode-digest",
+ "nanocode-sys",
+ "psh-classify",
+ "psh-engine",
+ "psh-pattern",
+ "psh-regex",
 ]
 
 [[package]]

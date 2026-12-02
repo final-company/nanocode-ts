@@ -6,15 +6,16 @@ use std::{
 #[cfg(feature = "agents")]
 use nanocode::claude::RootRegion;
 use nanocode_durability_core::{
-    BlobKey, BlobStore, Migrated, Sql, SqlAccess, SqlRow, SqlStatement, StoreError, StoreFuture,
+    BlobKey, BlobStore, Migrated, Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink,
+    SqlStatement, StoreError, StoreFuture,
 };
 use nanocode_turnlog::SqlLog;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::bridge::{call_bytes_with, call_optional_bytes, call_with_body};
 #[cfg(feature = "agents")]
 use super::bridge::{call, spawn};
+use super::bridge::{call_bytes_with, call_optional_bytes, call_with_body};
 
 const NULL_CELL: u32 = u32::MAX;
 
@@ -281,6 +282,196 @@ impl Sql for WorkerStore {
             }
             .decode()
             .map_err(StoreError::Backend)
+        })
+    }
+}
+
+pub struct GateWorker(WorkerStore);
+
+impl GateWorker {
+    pub const fn log() -> Self {
+        Self(WorkerStore::log())
+    }
+}
+
+enum Param<'a> {
+    Blob([usize; 2]),
+    Number(String),
+    Text(&'a str),
+}
+
+impl Serialize for Param<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Blob(range) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("b", range)?;
+                map.end()
+            }
+            Self::Number(text) => serializer.serialize_str(text),
+            Self::Text(text) => serializer.serialize_str(text),
+        }
+    }
+}
+
+struct Bound<'a> {
+    known: Result<u32, u32>,
+    params: Vec<Param<'a>>,
+    sql: &'static str,
+}
+
+impl Serialize for Bound<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.params.len() + 1))?;
+        match self.known {
+            Ok(id) => sequence.serialize_element(&id)?,
+            Err(id) => sequence.serialize_element(&(id, self.sql))?,
+        }
+        for param in &self.params {
+            sequence.serialize_element(param)?;
+        }
+        sequence.end()
+    }
+}
+
+#[derive(Serialize)]
+struct BoundTransaction<'a> {
+    op: &'static str,
+    access: &'static str,
+    operation: &'static str,
+    statements: Vec<Bound<'a>>,
+}
+
+fn intern(sql: &'static str) -> Result<u32, u32> {
+    SENT.with_borrow_mut(|sent| {
+        let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
+        match sent.entry(sql.as_ptr() as usize) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => Err(*entry.insert(next)),
+        }
+    })
+}
+
+fn bind<'a>(
+    statements: &'a [SqlQuery<'a>],
+    body: &mut Vec<u8>,
+) -> Result<Vec<Bound<'a>>, StoreError> {
+    let mut bound = Vec::with_capacity(statements.len());
+    for statement in statements {
+        let mut params = Vec::with_capacity(statement.params.len());
+        for param in &statement.params {
+            params.push(match param {
+                SqlParam::Text(text) => Param::Text(text),
+                SqlParam::Int(value) => Param::Number(value.to_string()),
+                SqlParam::Bytes(bytes) => {
+                    let at = body.len();
+                    body.extend_from_slice(bytes);
+                    Param::Blob([at, bytes.len()])
+                }
+                SqlParam::BytesArray(_) => {
+                    return Err(StoreError::Backend(
+                        "the worker SQL host binds no byte arrays".to_owned(),
+                    ));
+                }
+            });
+        }
+        bound.push(Bound {
+            known: intern(statement.sql),
+            params,
+            sql: statement.sql,
+        });
+    }
+    Ok(bound)
+}
+
+fn streamed(bytes: &[u8], sink: &mut dyn SqlSink) -> Result<(), String> {
+    let mut reader = Rows { bytes, offset: 0 };
+    let (statements, _) = reader.count()?;
+    let mut columns: Vec<Option<&[u8]>> = Vec::new();
+    for statement in 0..statements {
+        let (rows, _) = reader.count()?;
+        for _ in 0..rows {
+            let (cells, _) = reader.count()?;
+            columns.clear();
+            for _ in 0..cells {
+                let length = reader.word()?;
+                columns.push(if length == NULL_CELL {
+                    None
+                } else {
+                    let at = reader.offset;
+                    reader.take(length as usize)?;
+                    bytes.get(at..reader.offset)
+                });
+            }
+            sink.row(statement, &columns)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    if reader.offset != bytes.len() {
+        return Err("SQL reply has trailing bytes".into());
+    }
+    Ok(())
+}
+
+impl Sql for GateWorker {
+    fn transaction<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        self.0.transaction(operation, statements)
+    }
+
+    fn call_bound(&self) -> Option<Duration> {
+        self.0.call_bound()
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.0.row_bytes_max()
+    }
+
+    fn run<'a>(
+        &'a self,
+        access: SqlAccess,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        self.0.run(access, operation, statements)
+    }
+
+    fn binary_rows(&self) -> bool {
+        true
+    }
+
+    fn stream<'a>(
+        &'a self,
+        access: SqlAccess,
+        _settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut body = Vec::new();
+            let bound = bind(statements, &mut body)?;
+            let reply = call_bytes_with(
+                &BoundTransaction {
+                    op: self.0.0,
+                    access: match access {
+                        SqlAccess::Read => "read",
+                        SqlAccess::Write => "write",
+                        SqlAccess::Schema | SqlAccess::Autocommit => "schema",
+                    },
+                    operation,
+                    statements: bound,
+                },
+                (!body.is_empty()).then_some(body.as_slice()),
+            )
+            .await
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+            streamed(&reply, sink).map_err(StoreError::Backend)
         })
     }
 }

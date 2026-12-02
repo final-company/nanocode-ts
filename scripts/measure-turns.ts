@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -8,6 +8,7 @@ const root = join(import.meta.dirname, '..')
 const { values } = parseArgs({
   options: {
     dist: { type: 'string', default: join(root, 'dist') },
+    layout: { type: 'string', default: 'log' },
     output: { type: 'string' },
     turns: { type: 'string' },
     workload: { type: 'string' },
@@ -19,7 +20,9 @@ if (variant === undefined) throw new Error('scripts/turns.json names no workload
 const workload = { ...config.workload, ...variant }
 const points = values.turns === undefined ? workload.turns : values.turns.split(',').map(Number)
 const name = values.workload ?? 'compacted'
-const output = values.output ?? join(root, 'output', 'turns', name)
+if (values.layout !== 'log' && values.layout !== 'gates')
+  throw new Error('--layout is log or gates, not ' + values.layout)
+const output = values.output ?? join(root, 'output', 'turns', values.layout, name)
 
 const { settleRounds, seed } = config.world
 
@@ -198,6 +201,7 @@ const counters = () => ({
   rows_written: 0,
   bytes_written: 0,
   snapshot_bytes: 0,
+  storage_ms: 0,
   tables: {},
   queries: {},
 })
@@ -224,18 +228,21 @@ function storage(file, meter) {
 
   const sql = {
     exec(query, ...bindings) {
+      const started = process.hrtime.bigint()
       const statement = database.prepare(query)
       statement.setReadBigInts(false)
       const columns = statement.columns().map((column) => column.name)
       statement.setReturnArrays(true)
       const before = total()
-      const arrays = columns.length ? statement.all(...bindings) : []
-      if (!columns.length) statement.run(...bindings)
+      const bound = bindings.map((value) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value))
+      const arrays = columns.length ? statement.all(...bound) : []
+      if (!columns.length) statement.run(...bound)
       const rowsWritten = total() - before
       const rows = arrays.map((row) =>
         Object.fromEntries(columns.map((column, index) => [column, row[index]])),
       )
       const now = meter.now
+      now.storage_ms += Number(process.hrtime.bigint() - started) / 1e6
       now.statements++
       const table = written(query)
       const shape = (now.queries[query.slice(0, 120)] ??= { statements: 0, rows: 0, bytes: 0 })
@@ -309,6 +316,7 @@ function session() {
         Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
         {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
+          gate_log: values.layout === 'gates' ? true : undefined,
           live() {},
           log_restarts: workload.logRestarts,
           log_retained_turns: workload.retainedTurns,
@@ -371,6 +379,7 @@ function stored(database) {
   const sizes = {}
   for (const name of tables) {
     const statement = database.prepare('SELECT * FROM "' + name + '"')
+    statement.setReadBigInts(true)
     statement.setReturnArrays(true)
     let rows = 0
     let bytes = 0
@@ -432,11 +441,15 @@ for (const turns of points) {
   await run(
     (async () => {
       await sleep(workload.idleMs)
+      const opening = process.hrtime.bigint()
       const runtime = await agent.open(store)
+      cold.open_ms = Number(process.hrtime.bigint() - opening) / 1e6
       cold.open = reopened.now
       cold.open_heap = runtime.memoryBytes
       reopened.now = counters()
+      const turning = process.hrtime.bigint()
       await agent.turn(runtime, turns)
+      cold.first_ms = Number(process.hrtime.bigint() - turning) / 1e6
       cold.first = reopened.now
       cold.first_heap = runtime.memoryBytes
       await runtime.dispose()
@@ -446,6 +459,7 @@ for (const turns of points) {
   const shape = shapes[turns]
   const line = {
     backend: 'durable_objects',
+    layout: values.layout,
     workload: name,
     turns,
     window: [turns / 2, turns],
@@ -453,16 +467,22 @@ for (const turns of points) {
     rows_written_per_turn: mean('rows_written'),
     bytes_written_per_turn: mean('bytes_written'),
     snapshot_bytes_per_turn: mean('snapshot_bytes'),
+    storage_ms_per_turn: mean('storage_ms'),
     rows_read_per_turn: mean('rows_read'),
     open_statements: cold.open.statements,
     open_rows_read: cold.open.rows_read,
     open_bytes_read: cold.open.bytes_read,
     open_heap_bytes: cold.open_heap,
+    open_ms: cold.open_ms,
+    open_storage_ms: cold.open.storage_ms,
     first_statements: cold.first.statements,
     first_rows_read: cold.first.rows_read,
     first_bytes_read: cold.first.bytes_read,
     first_bytes_written: cold.first.bytes_written,
     first_heap_bytes: cold.first_heap,
+    first_ms: cold.first_ms,
+    first_storage_ms: cold.first.storage_ms,
+    disk_bytes: statSync(snapshot(turns)).size,
     first_reads: Object.entries(cold.first.queries)
       .filter((entry) => entry[1].rows > 0)
       .sort((left, right) => right[1].bytes - left[1].bytes)

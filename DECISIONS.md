@@ -1497,3 +1497,35 @@ At nanocode b29f16138 with the 8 MiB default:
 | uncompacted 1,600 | 15.6 KB (811 KB) | 1.07 MB, 1,471 rows | 30.2 MB, 21,665 rows | 50.5 KB |
 
 The written column averages the turns since the previous count. The reopen itself reads little, but the first turn after it reads about the whole turn log (41 MB of nanocode_log bodies at 3,200 compacted turns, 15 MB at 1,600 uncompacted), and that read grows with the history. Bytes written per turn grow with the history in the compacted workload.
+
+A Durable Object session can keep the minimum write set gate log instead of the turn log (2026-12-02). With `gate_log: true` in the host options, AgentRuntime opens each Claude session as a facts-only session over nanocode's gate log (`nanocode::gates`). It is opt-in and never the default. It reads no turn-log rows: a scope that has turn-log state opens as a new, empty gate-log session. The storage is the SQLite layout of SqlGates: one `mws_gate` row per gate, `mws_root` written once per session and at compaction, no head row and no secondary index. The object is the session's single writer, so a gate is one conditional INSERT, and the output gate holds every reply and outgoing request until that row is durable. `GateWorker` binds gate bytes as BLOBs through the request body (`{"b": [offset, length]}` parameters) and the host returns BLOB cells as raw bytes, so no gate crosses the bridge as hex. The turn log and checkpoint statements are unchanged.
+
+A gate-log session keeps only what the gate log holds. Host events, event pages, retries, interruption notes, queued edits, imported turns and hand effect rows answer an error. Code Mode `store()` values live only in process memory, because the gate log has no cell journal yet. The extractor's tool table is `exec`, `wait` (with Code Mode) and the registered tools in catalog order, so a session must reopen with the same tool configuration. Only Claude runs on it.
+
+`node scripts/measure-turns.ts --layout gates|log` measures both layouts on one build. It now also reports `storage_ms_per_turn`, `open_ms`, `first_ms` and `disk_bytes` (the size of the database file). One run each on a shared 32-core box (load 40 to 200), nanocode at the gate-log commits on de398ad8e:
+
+| Uncompacted, turns | 200 | 800 | 3,200 | 6,400 |
+| --- | --- | --- | --- | --- |
+| rows written per turn, gates / log | 2.0 / 16.2 | 2.0 / 16.9 | 2.0 / 18.5 | 2.0 / 20.9 |
+| bytes bound per turn, gates / log | 907 / 13,294 | 911 / 15,199 | 916 / 18,652 | 918 / 23,660 |
+| reopen reads, gates / log | 404 rows, 195 KB / 99 rows, 135 KB | 786, 359 KB / 471, 437 KB | 676, 314 KB / 118, 375 KB | 532, 253 KB / 1,052, 1.21 MB |
+| first turn after reopen reads, gates / log | 0 / 2,304 rows, 1.78 MB | 0 / 6,290, 4.50 MB | 0 / 14,195, 10.0 MB | 0 / 33,970, 26.1 MB |
+| wasm memory after that turn, gates / log | 15 / 23 MiB | 21 / 25 MiB | 20 / 31 MiB | 17 / 40 MiB |
+| open, gates / log | 73 / 27 ms | 94 / 41 ms | 39 / 29 ms | 47 / 95 ms |
+| first turn, gates / log | 250 / 371 ms | 135 / 1,114 ms | 55 / 4,339 ms | 94 / 8,849 ms |
+| database, gates / log | 0.25 / 2.9 MB | 0.79 / 10.6 MB | 2.99 / 44.7 MB | 5.91 / 90.6 MB |
+
+| Compacted, turns | 200 | 800 | 1,600 (gates) / 3,200 (log) | 6,400 (log) |
+| --- | --- | --- | --- | --- |
+| rows written per turn, gates / log | 2.04 / 19.7 | 2.03 / 26.6 | 2.03 / 30.7 | 31.2 |
+| bytes bound per turn, gates / log | 924 / 23,086 | 924 / 41,327 | 928 / 79,707 | 124,071 |
+| reopen reads, gates / log | 18 rows, 32 KB / 95, 139 KB | 48, 45 KB / 112, 224 KB | 88, 63 KB / 95, 481 KB | 163, 891 KB |
+| first turn after reopen reads, gates / log | 0 / 1,369 rows, 1.59 MB | 0 / 4,143, 3.78 MB | 0 / 13,431, 10.6 MB | 28,917, 25.0 MB |
+| wasm memory after that turn, gates / log | 13 / 30 MiB | 14 / 26 MiB | 16 / 31 MiB | 37 MiB |
+| database, gates / log | 0.25 / 4.1 MB | 0.80 / 15.6 MB | 1.54 / 72.5 MB | 179 MB |
+
+Two gates per turn are the workload's floor: `exec` is an external call, so its batch needs a durable gate before it runs, and the reply needs one more. On that SDK a long-lived gate-log runtime held about 0.6 MiB more wasm memory per compacted turn (152 MiB at turn 250, 358 MiB at turn 600) while its writes stayed flat. On nanocode e52b796 the same 300-turn build stays at 17 to 31 MiB. From e52b796 to the pin below, a gate-log session that compacted once fails to reopen ("fact 9 does not fold: Claude code rounds keep rounds the fold never saw"). An uncompacted gate-log session and every turn-log session reopen. Validation: cargo clippy -D warnings on the wasm target, npm run check:types, the measurements above.
+
+At 1,000 turns (same SDK, one run each, run at the same time on that box) the storage cost per turn is: compacted, gates 2.03 rows, 926 bytes and 2.2 ms of SQLite time against the log's 27.9 rows, 45,202 bytes and 10.3 ms; uncompacted, gates 2.0 rows, 911 bytes and 4.2 ms against 17.0 rows, 15,199 bytes and 11.8 ms. The compacted reopen reads 58 rows (49 KB, 1.9 ms of SQLite time) and the first turn after it reads nothing, against 4,464 rows (3.7 MB) for the log. The database holds 0.98 MB against 19.5 MB.
+
+The SDK pin moves to nanocode 747a2bce0ae1cff1b32eb1a485875723e6dae707 (2026-12-02), the first pin with SqlGates on SQLite (dfe2537), the `nanocode::gates` re-exports (0edde68) and a facts-only SharedStore that keeps its state payloads in process memory (747a2bc). Every new layout and format stays unwritten by default. At this pin `node scripts/measure-turns.ts --turns 40,100` writes 17.9 / 18.6 rows per compacted turn with the turn log and 2 with the gate log. nanocode_wasm.wasm measures 22,707,698 bytes.

@@ -957,8 +957,8 @@ async function create(
     },
 
     regionStatements(request: any): Contracts.Statement[] {
-      const statements = internal.statements(request.statements)
       const region = request.root_region
+      const statements = internal.statements(request.statements, region ? undefined : request.body)
       if (!region) return statements
 
       const body: Uint8Array | undefined = request.body
@@ -981,7 +981,7 @@ async function create(
       ]
     },
 
-    statements(statements: any[]): Contracts.Statement[] {
+    statements(statements: any[], body?: Uint8Array): Contracts.Statement[] {
       for (const statement of statements) {
         const head = statement[0]
         if (typeof head === 'number') {
@@ -991,6 +991,14 @@ async function create(
         } else if (Array.isArray(head)) {
           state.queries.set(head[0], head[1])
           statement[0] = head[1]
+        }
+
+        for (let index = 1; index < statement.length; index++) {
+          const range = statement[index]?.b
+          if (range === undefined) continue
+          if (body === undefined)
+            throw new Error('a SQL statement binds bytes the request does not carry')
+          statement[index] = body.slice(range[0], range[0] + range[1]).buffer
         }
       }
       return statements as Contracts.Statement[]
@@ -1004,9 +1012,15 @@ async function create(
         for (const row of rows) {
           length += 4 + 4 * row.length
           for (const cell of row) {
-            if (cell !== null && typeof cell !== 'string')
-              throw new Error('SQL host returned a value that is neither text nor null')
-            const prepared = cell === null || Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            const prepared = (() => {
+              if (cell === null) return cell
+              if (cell instanceof ArrayBuffer) return new Uint8Array(cell)
+              if (ArrayBuffer.isView(cell))
+                return new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
+              if (typeof cell !== 'string')
+                throw new Error('SQL host returned a value that is neither text, bytes nor null')
+              return Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            })()
             cells.push(prepared)
             if (prepared !== null) length += prepared.length
           }
@@ -1866,6 +1880,7 @@ async function create(
   state.timings.record('wasm.instantiate', performance.now() - instantiateStarted)
   if (
     sql.value_limit !== undefined ||
+    options.gate_log !== undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
@@ -1876,6 +1891,7 @@ async function create(
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,
+      gate_log: options.gate_log,
       memory_budget: options.memory_budget,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,

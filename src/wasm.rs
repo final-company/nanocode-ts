@@ -4,9 +4,11 @@ mod bridge;
 mod cells;
 mod children;
 mod events;
+mod gates;
 mod hand;
 #[cfg(feature = "heap-count")]
 mod heap;
+mod logs;
 mod mcp;
 mod remote;
 mod store;
@@ -636,6 +638,8 @@ enum Command {
         #[serde(default)]
         blob_threshold: Option<usize>,
         #[serde(default)]
+        gate_log: bool,
+        #[serde(default)]
         memory_budget: Option<u64>,
         #[serde(default)]
         restarts: Option<u64>,
@@ -839,7 +843,7 @@ enum Command {
     },
 }
 
-type Log = OneLog;
+use logs::Log;
 
 type Hand = (String, Arc<dyn CodeModeHost>);
 
@@ -876,6 +880,7 @@ thread_local! {
     static PHASE: RefCell<Phase> = const { RefCell::new(Phase::Empty) };
     static LOGS: RefCell<HashMap<String, Arc<Log>>> = RefCell::new(HashMap::new());
     static BLOB_THRESHOLD: Cell<Option<usize>> = const { Cell::new(None) };
+    static GATE_LOG: Cell<bool> = const { Cell::new(false) };
     static RESTARTS: Cell<Option<u64>> = const { Cell::new(None) };
     static RETAIN_FINISHED: Cell<Option<usize>> = const { Cell::new(None) };
     static MEMORY_BUDGET: RefCell<Option<nanocode_sync::Budget>> = const { RefCell::new(None) };
@@ -1044,6 +1049,11 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
     if let Some(log) = LOGS.with_borrow(|logs| logs.get(scope).cloned()) {
         return Ok(log);
     }
+    if GATE_LOG.get() {
+        return Err(format!(
+            "thread {scope} keeps a gate log, which opens with its session"
+        ));
+    }
     let max_row_bytes = store::value_limit()
         .map(|limit| {
             let key = scope.len().max(CHILD_SCOPE_CHARS) + SEQ_DIGITS;
@@ -1072,7 +1082,27 @@ async fn log(scope: &str) -> Result<Arc<Log>, String> {
     let opened = over
         .legacy()
         .ok_or_else(|| format!("thread {scope} is not served by its old writer"))?;
-    Ok(LOGS.with_borrow_mut(|logs| Arc::clone(logs.entry(scope.to_owned()).or_insert(opened))))
+    Ok(LOGS.with_borrow_mut(|logs| {
+        Arc::clone(
+            logs.entry(scope.to_owned())
+                .or_insert_with(|| Arc::new(Log::One(opened))),
+        )
+    }))
+}
+
+async fn gate_log(scope: &str, session_id: &str) -> Result<Arc<Log>, String> {
+    if let Some(log) = LOGS.with_borrow(|logs| logs.get(scope).cloned()) {
+        return Ok(log);
+    }
+    let resend = RETAIN_FINISHED
+        .get()
+        .ok_or("a gate log session takes log_retained_turns as its resend window")?;
+    let gates = gates::Gates::new(session_id, u64::try_from(resend).map_err(text)?)
+        .await
+        .map_err(text)?;
+    let log = Arc::new(Log::Gates(gates));
+    LOGS.with_borrow_mut(|logs| logs.insert(scope.to_owned(), Arc::clone(&log)));
+    Ok(log)
 }
 
 fn current() -> Option<Rc<Session>> {
@@ -1562,13 +1592,18 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     {
         fire_root_region(client, &config.session_id).await;
     }
-    let log = log(&config.scope).await?;
+    let log = if GATE_LOG.get() {
+        if !matches!(config.provider, Provider::Claude) {
+            return Err(configuration("a gate log session runs a Claude model"));
+        }
+        gate_log(&config.scope, &config.session_id).await?
+    } else {
+        log(&config.scope).await?
+    };
     if config.remote_children {
         log.settle_durably();
     }
-    let store = nanocode::session_store(log.store())
-        .map_err(text)?
-        .with_logged_prompts();
+    let store = log.session_store()?;
     let codex_search = codex
         .as_ref()
         .filter(|endpoint| {
@@ -1777,18 +1812,39 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .build()
         .map_err(configuration)
     };
-    let gated = |tools: Tools, settings: nanocode::tool_contract::ToolSettings| {
-        let builder = tools
-            .into_builder()
-            .effect_gate(log.gate())
-            .tool_settings(settings);
-        match config.cell_yield_ms {
-            Some(after) => builder.cell_yield(Duration::from_millis(after)),
-            None => builder,
-        }
-        .build()
-        .map_err(configuration)
-    };
+    let gated =
+        |tools: Tools, settings: nanocode::tool_contract::ToolSettings, family: Provider| {
+            if let Log::Gates(gates) = log.as_ref()
+                && matches!(
+                    (family, config.provider),
+                    (Provider::Claude, Provider::Claude)
+                )
+            {
+                let names = gates::CODE_MODE_TOOLS
+                    .iter()
+                    .filter(|_| local)
+                    .map(|name| (*name).to_owned())
+                    .chain(
+                        tools
+                            .registered_tools()
+                            .map(|tool| tool.definition().name().to_owned()),
+                    )
+                    .collect();
+                gates
+                    .extract(Box::new(nanocode::gates::ClaudeExtract::new(names)))
+                    .map_err(configuration)?;
+            }
+            let builder = tools
+                .into_builder()
+                .effect_gate(log.gate())
+                .tool_settings(settings);
+            match config.cell_yield_ms {
+                Some(after) => builder.cell_yield(Duration::from_millis(after)),
+                None => builder,
+            }
+            .build()
+            .map_err(configuration)
+        };
     let mut builder = Nanocode::builder();
     if BLOB_THRESHOLD.get().is_some() {
         builder = builder.images(
@@ -1799,12 +1855,14 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         builder = builder.google(harness).tools(gated(
             selected(Provider::Antigravity)?,
             nanocode::tool_contract::ToolSettings::DEFAULT,
+            Provider::Antigravity,
         )?);
     }
     if let Some((harness, _)) = claude {
         builder = builder.claude(harness.tools(gated(
             selected(Provider::Claude)?,
             nanocode::tool_contract::ToolSettings::DEFAULT,
+            Provider::Claude,
         )?));
     }
     if let Some(harness) = codex {
@@ -1815,6 +1873,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 gated(
                     selected(Provider::Codex)?,
                     config.codex_options.tool_settings(),
+                    Provider::Codex,
                 )?
                 .into_builder()
                 .web_search(hosted_search)
@@ -1918,6 +1977,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             thinking: thinking.unwrap_or_else(|| model.default_thinking()),
             service_tier: config.service_tier.unwrap_or_default(),
         });
+    if let Log::Gates(gates) = log.as_ref() {
+        gates
+            .open(&config.session_id)
+            .await
+            .map_err(|error| Opening::Failed(error.to_string()))?;
+    }
     match TurnInbox::open(
         (*runtime).clone(),
         &store,
@@ -2401,6 +2466,7 @@ fn execute(command: Command) -> Executed {
         Command::HandClosed {} => executed(hand::closed()),
         Command::Configure {
             blob_threshold,
+            gate_log,
             memory_budget,
             restarts,
             retain_finished,
@@ -2408,6 +2474,7 @@ fn execute(command: Command) -> Executed {
             websocket_message_bytes_max,
         } => executed(async move {
             BLOB_THRESHOLD.set(blob_threshold);
+            GATE_LOG.set(gate_log);
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);
