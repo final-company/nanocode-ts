@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -383,8 +383,6 @@ const limit = budget.isolateBytes * budget.reopenShare
 const reported = ['reopen', 'reopen growth', 'turn', 'turn growth'].filter(
   (gate) => !workload.gates.includes(gate),
 )
-const first = measured[0]
-const last = measured.at(-1)
 const failures = []
 console.log(
   (values.workload ?? 'compacted') +
@@ -407,24 +405,6 @@ for (const entry of measured) {
       mebibytes(entry.after) +
       ' after the next turn',
   )
-  if (entry.bytes > limit && workload.gates.includes('reopen'))
-    failures.push(
-      'reopen after ' +
-        entry.turns +
-        ' turns holds ' +
-        mebibytes(entry.bytes) +
-        ' of ' +
-        mebibytes(limit),
-    )
-  if (entry.after > limit && workload.gates.includes('turn'))
-    failures.push(
-      'the first turn after a reopen after ' +
-        entry.turns +
-        ' turns holds ' +
-        mebibytes(entry.after) +
-        ' of ' +
-        mebibytes(limit),
-    )
 }
 
 for (const entry of measured) {
@@ -456,55 +436,84 @@ for (const entry of measured) {
   )
 }
 
-const growth = last.bytes / first.bytes
+const early = measured.slice(0, Math.floor(measured.length / 2))
+const late = measured.slice(early.length)
+const highest = (entries, field) =>
+  entries.reduce((most, entry) => (entry[field] > most[field] ? entry : most))
+const marks = (entries) => entries[0].turns + '-' + entries.at(-1).turns
+const written = [...writes.values()]
+const totalBytes = written.reduce((total, entry) => total + entry.bytes, 0)
+const totalTurns = written.reduce((total, entry) => total + entry.turns, 0)
 console.log(
-  'reopen growth from ' +
-    first.turns +
-    ' to ' +
-    last.turns +
-    ' turns: ' +
-    growth.toFixed(2) +
-    'x of ' +
-    budget.growth +
-    'x',
+  'storage over turns 1-' +
+    measured.at(-1).turns +
+    ': wrote ' +
+    Math.round(totalBytes / totalTurns) +
+    ' bytes a turn',
 )
-if (growth > budget.growth && workload.gates.includes('reopen growth'))
-  failures.push(
-    'reopen memory grows ' +
-      growth.toFixed(2) +
-      'x from ' +
-      first.turns +
-      ' to ' +
-      last.turns +
-      ' turns, more than ' +
-      budget.growth +
-      'x',
-  )
 
-const turnGrowth = last.after / first.after
-console.log(
-  'first turn growth from ' +
-    first.turns +
-    ' to ' +
-    last.turns +
-    ' turns: ' +
-    turnGrowth.toFixed(2) +
-    'x of ' +
-    budget.growth +
-    'x',
-)
-if (turnGrowth > budget.growth && workload.gates.includes('turn growth'))
-  failures.push(
-    'the first turn after a reopen grows ' +
-      turnGrowth.toFixed(2) +
-      'x from ' +
-      first.turns +
-      ' to ' +
-      last.turns +
-      ' turns, more than ' +
+for (const [name, field, what] of [
+  ['reopen', 'bytes', 'reopen memory'],
+  ['turn', 'after', 'the first turn after a reopen'],
+]) {
+  const most = highest(measured, field)
+  const mean = measured.reduce((total, entry) => total + entry[field], 0) / measured.length
+  console.log(
+    name +
+      ' over ' +
+      measured.length +
+      ' marks: max ' +
+      mebibytes(most[field]) +
+      ' (after ' +
+      most.turns +
+      ' turns), mean ' +
+      mebibytes(mean) +
+      ', limit ' +
+      mebibytes(limit),
+  )
+  if (most[field] > limit && workload.gates.includes(name))
+    failures.push(
+      what +
+        ' after ' +
+        most.turns +
+        ' turns holds ' +
+        mebibytes(most[field]) +
+        ' of ' +
+        mebibytes(limit),
+    )
+
+  const growth = highest(late, field)[field] / highest(early, field)[field]
+  console.log(
+    name +
+      ' growth, max over marks ' +
+      marks(late) +
+      ' over max over marks ' +
+      marks(early) +
+      ': ' +
+      growth.toFixed(2) +
+      'x of ' +
       budget.growth +
       'x',
   )
+  if (growth > budget.growth && workload.gates.includes(name + ' growth'))
+    failures.push(
+      what +
+        ' grows ' +
+        growth.toFixed(2) +
+        'x from marks ' +
+        marks(early) +
+        ' to marks ' +
+        marks(late) +
+        ', more than ' +
+        budget.growth +
+        'x',
+    )
+}
+
+writeFileSync(
+  join(output, 'measured.json'),
+  JSON.stringify({ measured, writes: Object.fromEntries(writes) }, null, 2) + '\n',
+)
 
 if (failures.length > 0) {
   console.error(failures.join('\n') + '\nfind what a reopened session holds before releasing')
