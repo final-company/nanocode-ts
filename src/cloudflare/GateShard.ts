@@ -34,14 +34,20 @@ const version = 2
 const segmentStates = { expired: 2, live: 0, packed: 1 } as const
 
 const schema = [
-  'CREATE TABLE IF NOT EXISTS mws_shard_pack (first INTEGER PRIMARY KEY, last INTEGER NOT NULL, seg INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, length INTEGER NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS mws_shard_segment (seg INTEGER PRIMARY KEY, first INTEGER NOT NULL, opened INTEGER NOT NULL, state INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS mws_shard_session (session INTEGER PRIMARY KEY, id TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID',
+  'DROP TABLE IF EXISTS mws_shard',
+  'DROP TABLE IF EXISTS mws_shard_spill',
+  'CREATE TABLE IF NOT EXISTS mws_shard_segment (seg INTEGER PRIMARY KEY, first INTEGER NOT NULL, opened INTEGER NOT NULL, state INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS mws_shard_pack (first INTEGER PRIMARY KEY, last INTEGER NOT NULL, seg INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, length INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS mws_shard_1 (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)',
+  'CREATE TABLE IF NOT EXISTS mws_shard_spill_1 (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID',
 ] as const
 
 const statements = {
-  close: 'UPDATE mws_shard_segment SET state = CAST(?2 AS INTEGER) WHERE seg = CAST(?1 AS INTEGER)',
+  expired: 'UPDATE mws_shard_segment SET state = 2 WHERE seg = CAST(?1 AS INTEGER)',
+  firstSegment:
+    'INSERT INTO mws_shard_segment (seg, first, opened, state) VALUES (1, 1, CAST(?1 AS INTEGER), 0) ON CONFLICT (seg) DO NOTHING',
   createFormats:
     'CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)',
   enrol:
@@ -51,6 +57,7 @@ const statements = {
   pack: 'INSERT INTO mws_shard_pack (first, last, seg, name, at, length) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER))',
   packOf:
     'SELECT CAST(first AS TEXT), CAST(last AS TEXT), name, CAST(at AS TEXT), CAST(length AS TEXT) FROM mws_shard_pack WHERE first <= CAST(?1 AS INTEGER) ORDER BY first DESC LIMIT 1',
+  packed: 'UPDATE mws_shard_segment SET state = 1 WHERE seg = CAST(?1 AS INTEGER) AND state = 0',
   packsOf: 'SELECT name FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER) ORDER BY first',
   putTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
@@ -64,22 +71,24 @@ const statements = {
 } as const
 
 function segmentStatements(seg: number) {
-  const rows = `mws_shard_${seg}`
-  const spill = `mws_shard_spill_${seg}`
+  const parity = seg % 2
+  const rows = `mws_shard_${parity}`
+  const spill = `mws_shard_spill_${parity}`
   const walk = `WITH RECURSIVE w(id) AS (SELECT CAST(?2 AS INTEGER) UNION ALL SELECT json_extract(s.dir, ?1 || '[0]') FROM w JOIN ${rows} s ON s.id = w.id WHERE json_extract(s.dir, ?1 || '[1]') > CAST(?3 AS INTEGER)) `
   return {
     chunked: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]')) FROM ${rows} s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id`,
+    bound: `WITH c AS (SELECT s.id AS id, sum(length(s.body) + coalesce((SELECT sum(length(p.body)) FROM ${spill} p WHERE p.row = s.id), 0)) OVER (ORDER BY s.id) AS run FROM ${rows} s WHERE s.id > CAST(?1 AS INTEGER)) SELECT CAST(id AS TEXT) FROM c WHERE run >= CAST(?2 AS INTEGER) OR id = (SELECT max(id) FROM c) ORDER BY id LIMIT 1`,
     create: [
-      `CREATE TABLE IF NOT EXISTS ${rows} (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)`,
-      `CREATE TABLE IF NOT EXISTS ${spill} (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID`,
+      `CREATE TABLE ${rows} (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)`,
+      `CREATE TABLE ${spill} (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID`,
     ],
-    drop: [`DROP TABLE IF EXISTS ${rows}`, `DROP TABLE IF EXISTS ${spill}`],
+    drop: [`DROP TABLE ${rows}`, `DROP TABLE ${spill}`],
     flush: `INSERT INTO ${rows} (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ?2, ?3, nullif(?4, x''))`,
     frames: `SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[2]') AS TEXT), CAST(json_extract(j.value, '$[3]') AS TEXT) FROM ${rows} s, json_each(s.dir) j WHERE s.id > (SELECT coalesce(max(id), 0) FROM ${rows}) - CAST(?1 AS INTEGER) ORDER BY s.id`,
     last: `SELECT CAST(coalesce(max(id), 0) AS TEXT) FROM ${rows}`,
     live: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')), CAST(json_extract(s.dir, ?1 || '[0]') AS TEXT) FROM ${rows} s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id`,
     pieces: `SELECT CAST(row AS TEXT), CAST(session AS TEXT), body FROM ${spill} WHERE row >= CAST(?1 AS INTEGER) AND row <= CAST(?2 AS INTEGER) ORDER BY row, session, piece`,
-    rows: `SELECT CAST(id AS TEXT), body, dir FROM ${rows} WHERE id > CAST(?1 AS INTEGER) ORDER BY id`,
+    rows: `SELECT CAST(id AS TEXT), body, dir FROM ${rows} WHERE id > CAST(?1 AS INTEGER) AND id <= CAST(?2 AS INTEGER) ORDER BY id`,
     spill: `INSERT INTO ${spill} (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)`,
     spilled: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM ${rows} s JOIN ${spill} p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece`,
     tips: `SELECT CAST(id AS TEXT), tips FROM ${rows} WHERE id > (SELECT coalesce(max(id), 0) FROM ${rows}) - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1`,
@@ -494,6 +503,7 @@ function migrate(storage: DurableObjectStorage) {
 
   storage.transactionSync(() => {
     for (const statement of schema) storage.sql.exec(statement)
+    storage.sql.exec(statements.firstSegment, String(Date.now()))
     storage.sql.exec(statements.writeFormat, component, String(version))
   })
 }
@@ -517,7 +527,7 @@ function load(storage: DurableObjectStorage, every: number): Warm {
   const segment = segmentStatements(current.seg)
   const window = String(every)
   const lastRow = integer(storage.sql.exec(segment.last).raw().next().value?.[0])
-  if (lastRow < current.first)
+  if (lastRow < current.first && current.seg !== 1)
     throw new Error(`segment ${current.seg} holds no row from its first ${current.first}`)
 
   const tipped = storage.sql.exec(segment.tips, window).raw().next()
@@ -525,6 +535,7 @@ function load(storage: DurableObjectStorage, every: number): Warm {
 
   const [tipsRow, tips] = (() => {
     if (!tipped.done) return [integer(tipped.value[0]), decodeTips(bytes(tipped.value[1]))] as const
+    if (current.seg === 1 && lastRow < every) return [0, new Map<bigint, AgentTip>()] as const
     throw new Error(`segment ${current.seg} holds no tips within its last ${every} rows`)
   })()
 
@@ -1357,8 +1368,12 @@ export function create(options: create.Options): create.ReturnType {
       try {
         const now = Date.now()
         const current = warm.segments.at(-1)
+        const previous = warm.segments.at(-2)
         const roll =
-          !current || (this.#packs && now - current.opened >= this.#packs.segmentMs)
+          current &&
+          this.#packs &&
+          now - current.opened >= this.#packs.segmentMs &&
+          previous?.state !== segmentStates.live
             ? now
             : undefined
         const built = build(warm, { frames, policy, roll })
@@ -1517,18 +1532,19 @@ export function create(options: create.Options): create.ReturnType {
       const made: { at: number; first: number; last: number; length: number; name: string }[] = []
       let after = segment.first - 1
       for (let index = 0; ; index++) {
-        const rows: Spilling[] = []
-        let size = 0
-        for (const columns of sql.exec(tables.rows, String(after)).raw()) {
-          const row = { body: bytes(columns[1]), dir: text(columns[2]), id: integer(columns[0]) }
-          rows.push(row)
-          size += row.body.length
-          if (size >= packs.packBytes) break
-        }
+        const bound = sql.exec(tables.bound, String(after), String(packs.packBytes)).raw().next()
+        if (bound.done) break
 
+        const rows: Spilling[] = [
+          ...sql.exec(tables.rows, String(after), String(integer(bound.value[0]))).raw(),
+        ].map((columns) => ({
+          body: bytes(columns[1]),
+          dir: text(columns[2]),
+          id: integer(columns[0]),
+        }))
         const low = rows[0]
         const high = rows.at(-1)
-        if (!low || !high) break
+        if (!low || !high) throw new Error(`segment ${segment.seg} holds no rows after ${after}`)
 
         const pieces = new Map<string, Uint8Array[]>()
         for (const columns of sql.exec(tables.pieces, String(low.id), String(high.id)).raw()) {
@@ -1556,7 +1572,7 @@ export function create(options: create.Options): create.ReturnType {
             String(pack.at),
             String(pack.length),
           )
-        sql.exec(statements.close, String(segment.seg), String(segmentStates.packed))
+        sql.exec(statements.packed, String(segment.seg))
         for (const statement of tables.drop) sql.exec(statement)
       })
       segment.state = segmentStates.packed
@@ -1564,16 +1580,16 @@ export function create(options: create.Options): create.ReturnType {
 
     async #expire(packs: Packs, segment: Segment) {
       const sql = this.ctx.storage.sql
-      const names = [...sql.exec(statements.packsOf, String(segment.seg)).raw()].map(
-        (columns) => `${packs.prefix}/${text(columns[0])}`,
-      )
-      if (names.length > 0) await packs.bucket.delete(names)
-
-      this.ctx.storage.transactionSync(() => {
-        sql.exec(statements.forget, String(segment.seg))
-        sql.exec(statements.close, String(segment.seg), String(segmentStates.expired))
+      const names = this.ctx.storage.transactionSync(() => {
+        sql.exec(statements.expired, String(segment.seg))
+        return [...sql.exec(statements.packsOf, String(segment.seg)).raw()].map(
+          (columns) => `${packs.prefix}/${text(columns[0])}`,
+        )
       })
       segment.state = segmentStates.expired
+      if (names.length > 0) await packs.bucket.delete(names)
+
+      sql.exec(statements.forget, String(segment.seg))
     }
 
     #durable(key: bigint): AgentTip | undefined {
