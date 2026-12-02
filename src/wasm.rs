@@ -11,6 +11,7 @@ mod heap;
 mod logs;
 mod mcp;
 mod remote;
+mod shard;
 mod store;
 mod threads;
 mod tools;
@@ -639,6 +640,8 @@ enum Command {
         blob_threshold: Option<usize>,
         #[serde(default)]
         gate_log: bool,
+        #[serde(default)]
+        gate_shard: bool,
         #[serde(default)]
         memory_budget: Option<u64>,
         #[serde(default)]
@@ -2472,14 +2475,19 @@ fn execute(command: Command) -> Executed {
         Command::Configure {
             blob_threshold,
             gate_log,
+            gate_shard,
             memory_budget,
             restarts,
             retain_finished,
             value_limit,
             websocket_message_bytes_max,
         } => executed(async move {
+            if gate_shard && !gate_log {
+                return Err("gate_shard takes gate_log".to_owned());
+            }
             BLOB_THRESHOLD.set(blob_threshold);
             GATE_LOG.set(gate_log);
+            gates::configure_shard(gate_shard);
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);

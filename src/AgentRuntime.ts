@@ -905,6 +905,59 @@ async function create(
         }
         case 'blob_get':
           return await internal.blobs().get(request.key)
+        case 'gate_append': {
+          const body: Uint8Array = request.body
+          return await internal.shard(request.session.key).append({
+            chunks: body.slice(request.gate),
+            compaction: request.compaction,
+            epoch: request.epoch,
+            gate: body.slice(0, request.gate),
+            head: request.head,
+            seq: request.seq,
+            session: internal.gateSession(request.session),
+          })
+        }
+        case 'gate_chunks': {
+          const body: Uint8Array = request.body
+          const positions: [number, number][] = request.keys
+          const size = body.byteLength / positions.length
+          const keys = positions.map(([seq, ord], index) => ({
+            hash: body.slice(index * size, (index + 1) * size),
+            ord,
+            seq,
+          }))
+          return prefixed(
+            await internal
+              .shard(request.session.key)
+              .chunks({ keys, session: internal.gateSession(request.session) }),
+          )
+        }
+        case 'gate_claim':
+          return await internal
+            .shard(request.session.key)
+            .claim(internal.gateSession(request.session))
+        case 'gate_live': {
+          const live = await internal
+            .shard(request.session.key)
+            .live(internal.gateSession(request.session))
+          return framed(live.head, prefixed(live.gates))
+        }
+        case 'gate_put_template': {
+          const body: Uint8Array = request.body
+          await internal.shard(request.key).putTemplate({
+            body: body.slice(request.digest),
+            digest: body.slice(0, request.digest),
+          })
+          return null
+        }
+        case 'gate_template':
+          return await internal.shard(request.key).template(request.body)
+        case 'gate_tip': {
+          const tip = await internal
+            .shard(request.session.key)
+            .tip(internal.gateSession(request.session))
+          return tip && { check: tip.check === null ? null : String(tip.check), head: tip.head }
+        }
         case 'log': {
           state.counters.log_calls++
           return internal.rows(
@@ -945,6 +998,16 @@ async function create(
     blobs() {
       if (!state.options.blobs) throw new Error('the host blob store is not configured')
       return state.options.blobs
+    },
+
+    gateSession(session: { id: string; key: string }): Contracts.GateSession {
+      return { id: session.id, key: BigInt(session.key) }
+    },
+
+    shard(key: string): Contracts.GateShard {
+      const host = state.options.gate_shard
+      if (!host) throw new Error('the gate shard is not configured')
+      return host.namespace.getByName(String(BigInt(key) % BigInt(host.shards)))
     },
 
     workspace(): Contracts.WorkspaceHost {
@@ -1382,6 +1445,7 @@ async function create(
         live: state.options.live,
         wake: state.options.wake,
         blobs: state.options.blobs,
+        gate_shard: state.options.gate_shard,
       }
       const project =
         config.workspace && options.workspace && !config.environment?.project_instructions
@@ -1875,12 +1939,17 @@ async function create(
     },
   }
 
+  const shards = options.gate_shard?.shards
+  if (shards !== undefined && (!Number.isSafeInteger(shards) || shards <= 0))
+    throw new Error('gate_shard.shards must be a positive integer')
+
   const instantiateStarted = performance.now()
   state.engine = await (options.engine ?? localEngine)(module, internal.engineHost())
   state.timings.record('wasm.instantiate', performance.now() - instantiateStarted)
   if (
     sql.value_limit !== undefined ||
     options.gate_log !== undefined ||
+    options.gate_shard !== undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
@@ -1892,6 +1961,7 @@ async function create(
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,
       gate_log: options.gate_log,
+      gate_shard: options.gate_shard !== undefined,
       memory_budget: options.memory_budget,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
@@ -1944,6 +2014,18 @@ function framed(head: unknown, body: Uint8Array): Framed {
 
 function isFramed(value: unknown): value is Framed {
   return typeof value === 'object' && value !== null && FRAMED in value
+}
+
+function prefixed(parts: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((total, part) => total + 4 + part.byteLength, 0))
+  const view = new DataView(out.buffer)
+  let offset = 0
+  for (const part of parts) {
+    view.setUint32(offset, part.byteLength, true)
+    out.set(part, offset + 4)
+    offset += 4 + part.byteLength
+  }
+  return out
 }
 
 function cellPath(cwd: string, path: string): string {

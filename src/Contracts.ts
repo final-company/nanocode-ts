@@ -550,6 +550,7 @@ export type HostOptions = {
   blobs?: BlobHost
   engine?: EngineFactory
   gate_log?: boolean
+  gate_shard?: GateShardHost
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number

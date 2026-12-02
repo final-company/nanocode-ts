@@ -15,7 +15,7 @@ use nanocode::{
 use nanocode_sync::Atom;
 use serde_json::value::RawValue;
 
-use super::store::GateWorker;
+use super::{shard::HostShards, store::GateWorker};
 
 pub const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
 
@@ -101,14 +101,23 @@ pub struct Gates {
 }
 
 thread_local! {
+    static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn configure_shard(sharded: bool) {
+    SHARDED.set(sharded);
 }
 
 async fn store() -> Result<SharedGates, StoreError> {
     if let Some(store) = STORE.with_borrow(Clone::clone) {
         return Ok(store);
     }
-    let opened: SharedGates = Arc::new(SqlGates::open(Arc::new(GateWorker::log()), 0).await?);
+    let opened: SharedGates = if SHARDED.get() {
+        Arc::new(HostShards)
+    } else {
+        Arc::new(SqlGates::open(Arc::new(GateWorker::log()), 0).await?)
+    };
     STORE.with_borrow_mut(|cached| *cached = Some(Arc::clone(&opened)));
     Ok(opened)
 }

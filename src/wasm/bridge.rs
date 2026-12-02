@@ -211,7 +211,15 @@ fn settle(reply: Reply) -> Result<Value, Value> {
 }
 
 pub async fn bytes(request: Value) -> Result<Option<Vec<u8>>, Value> {
-    match self::request(request).await {
+    optional(self::request(request).await)
+}
+
+pub async fn bytes_with(request: Value, body: &[u8]) -> Result<Option<Vec<u8>>, Value> {
+    optional(send(encode(&request), Some(body)).await)
+}
+
+fn optional(reply: Reply) -> Result<Option<Vec<u8>>, Value> {
+    match reply {
         Reply::Bytes(bytes) => Ok(Some(bytes)),
         Reply::Json(response) if response.get("ok") == Some(&Value::Null) => Ok(None),
         Reply::Json(response) => Err(response["error"].clone()),
