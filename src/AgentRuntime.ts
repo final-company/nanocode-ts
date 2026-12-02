@@ -873,7 +873,7 @@ async function create(
         case 'events': {
           state.counters.event_batches++
           state.counters.events += request.events.length
-          state.options.published(request.events, request.bytes)
+          state.options.published?.(request.events, request.bytes)
           internal.notify()
           return null
         }
@@ -1950,9 +1950,11 @@ async function create(
     sql.value_limit !== undefined ||
     options.gate_log !== undefined ||
     options.gate_shard !== undefined ||
+    options.live === undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
+    options.published === undefined ||
     sql.sole_writer !== undefined ||
     options.websocket_message_bytes_max !== undefined ||
     options.blobs
@@ -1963,7 +1965,9 @@ async function create(
         : undefined,
       gate_log: options.gate_log,
       gate_shard: options.gate_shard !== undefined,
+      live: options.live !== undefined,
       memory_budget: options.memory_budget,
+      published: options.published !== undefined,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
       sole_writer: sql.sole_writer,

@@ -667,7 +667,11 @@ enum Command {
         #[serde(default)]
         gate_shard: bool,
         #[serde(default)]
+        live: Option<bool>,
+        #[serde(default)]
         memory_budget: Option<u64>,
+        #[serde(default)]
+        published: Option<bool>,
         #[serde(default)]
         restarts: Option<u64>,
         #[serde(default)]
@@ -2575,7 +2579,9 @@ fn execute(command: Command) -> Executed {
             blob_threshold,
             gate_log,
             gate_shard,
+            live,
             memory_budget,
+            published,
             restarts,
             retain_finished,
             sole_writer,
@@ -2589,6 +2595,7 @@ fn execute(command: Command) -> Executed {
             GATE_LOG.set(gate_log);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
+            events::configure(live.unwrap_or(true), published.unwrap_or(true));
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);
