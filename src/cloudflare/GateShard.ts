@@ -29,48 +29,62 @@ const varintLow = 0x7f
 
 const varintMore = 0x80
 
-const version = 1
+const version = 2
 
-const walk =
-  "WITH RECURSIVE w(id) AS (SELECT CAST(?2 AS INTEGER) UNION ALL SELECT json_extract(s.dir, ?1 || '[0]') FROM w JOIN mws_shard s ON s.id = w.id WHERE json_extract(s.dir, ?1 || '[1]') > CAST(?3 AS INTEGER)) "
+const segmentStates = { expired: 2, live: 0, packed: 1 } as const
 
 const schema = [
-  'CREATE TABLE IF NOT EXISTS mws_shard (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)',
+  'CREATE TABLE IF NOT EXISTS mws_shard_pack (first INTEGER PRIMARY KEY, last INTEGER NOT NULL, seg INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, length INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS mws_shard_segment (seg INTEGER PRIMARY KEY, first INTEGER NOT NULL, opened INTEGER NOT NULL, state INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS mws_shard_session (session INTEGER PRIMARY KEY, id TEXT NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS mws_shard_spill (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID',
 ] as const
 
 const statements = {
-  chunked:
-    walk +
-    "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]')) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id",
+  close: 'UPDATE mws_shard_segment SET state = CAST(?2 AS INTEGER) WHERE seg = CAST(?1 AS INTEGER)',
   createFormats:
     'CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)',
   enrol:
     'INSERT INTO mws_shard_session (session, id) VALUES (CAST(?1 AS INTEGER), ?2) ON CONFLICT (session) DO NOTHING',
-  flush:
-    "INSERT INTO mws_shard (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ?2, ?3, nullif(?4, x''))",
-  frames:
-    "SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[2]') AS TEXT), CAST(json_extract(j.value, '$[3]') AS TEXT) FROM mws_shard s, json_each(s.dir) j WHERE s.id > (SELECT coalesce(max(id), 0) FROM mws_shard) - CAST(?1 AS INTEGER) ORDER BY s.id",
-  last: 'SELECT CAST(coalesce(max(id), 0) AS TEXT) FROM mws_shard',
-  live:
-    walk +
-    "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id",
+  forget: 'DELETE FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER)',
+  open: 'INSERT INTO mws_shard_segment (seg, first, opened, state) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), 0)',
+  pack: 'INSERT INTO mws_shard_pack (first, last, seg, name, at, length) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER))',
+  packOf:
+    'SELECT CAST(first AS TEXT), CAST(last AS TEXT), name, CAST(at AS TEXT), CAST(length AS TEXT) FROM mws_shard_pack WHERE first <= CAST(?1 AS INTEGER) ORDER BY first DESC LIMIT 1',
+  packsOf: 'SELECT name FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER) ORDER BY first',
   putTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
   readFormat: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
+  segments:
+    'SELECT CAST(seg AS TEXT), CAST(first AS TEXT), CAST(opened AS TEXT), CAST(state AS TEXT) FROM mws_shard_segment ORDER BY seg',
   session: 'SELECT id FROM mws_shard_session WHERE session = CAST(?1 AS INTEGER)',
-  spill:
-    'INSERT INTO mws_shard_spill (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)',
-  spilled:
-    walk +
-    "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM mws_shard s JOIN mws_shard_spill p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece",
   template: 'SELECT body FROM mws_template WHERE digest = ?1',
-  tips: 'SELECT CAST(id AS TEXT), tips FROM mws_shard WHERE id > (SELECT coalesce(max(id), 0) FROM mws_shard) - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1',
   writeFormat:
     'INSERT INTO nanocode_formats (component, version) VALUES (?1, CAST(?2 AS INTEGER)) ON CONFLICT (component) DO UPDATE SET version = excluded.version',
 } as const
+
+function segmentStatements(seg: number) {
+  const rows = `mws_shard_${seg}`
+  const spill = `mws_shard_spill_${seg}`
+  const walk = `WITH RECURSIVE w(id) AS (SELECT CAST(?2 AS INTEGER) UNION ALL SELECT json_extract(s.dir, ?1 || '[0]') FROM w JOIN ${rows} s ON s.id = w.id WHERE json_extract(s.dir, ?1 || '[1]') > CAST(?3 AS INTEGER)) `
+  return {
+    chunked: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]')) FROM ${rows} s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id`,
+    create: [
+      `CREATE TABLE IF NOT EXISTS ${rows} (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)`,
+      `CREATE TABLE IF NOT EXISTS ${spill} (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID`,
+    ],
+    drop: [`DROP TABLE IF EXISTS ${rows}`, `DROP TABLE IF EXISTS ${spill}`],
+    flush: `INSERT INTO ${rows} (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ?2, ?3, nullif(?4, x''))`,
+    frames: `SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[2]') AS TEXT), CAST(json_extract(j.value, '$[3]') AS TEXT) FROM ${rows} s, json_each(s.dir) j WHERE s.id > (SELECT coalesce(max(id), 0) FROM ${rows}) - CAST(?1 AS INTEGER) ORDER BY s.id`,
+    last: `SELECT CAST(coalesce(max(id), 0) AS TEXT) FROM ${rows}`,
+    live: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')), CAST(json_extract(s.dir, ?1 || '[0]') AS TEXT) FROM ${rows} s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id`,
+    pieces: `SELECT CAST(row AS TEXT), CAST(session AS TEXT), body FROM ${spill} WHERE row >= CAST(?1 AS INTEGER) AND row <= CAST(?2 AS INTEGER) ORDER BY row, session, piece`,
+    rows: `SELECT CAST(id AS TEXT), body, dir FROM ${rows} WHERE id > CAST(?1 AS INTEGER) ORDER BY id`,
+    spill: `INSERT INTO ${spill} (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)`,
+    spilled: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM ${rows} s JOIN ${spill} p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece`,
+    tips: `SELECT CAST(id AS TEXT), tips FROM ${rows} WHERE id > (SELECT coalesce(max(id), 0) FROM ${rows}) - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1`,
+  }
+}
 
 type AgentTip = { check: bigint; last: number; root: number; row: number }
 
@@ -99,9 +113,40 @@ type Tips = { tips: Map<bigint, AgentTip>; tipsRow: number }
 
 type Building = Tips & { policy: Policy }
 
-type Built = Tips & { flushed: Contracts.GateFlushed; lastRow: number; rows: Row[] }
+type Segment = { first: number; opened: number; seg: number; state: number }
 
-type Warm = Tips & { lastRow: number }
+type Built = Tips & {
+  flushed: Contracts.GateFlushed
+  lastRow: number
+  rolled: Segment | undefined
+  rows: Row[]
+  seg: number
+}
+
+type Warm = Tips & { lastRow: number; segments: Segment[] }
+
+type Bucket = {
+  delete(keys: string[]): Promise<void>
+  get(
+    key: string,
+    options: { range: { length: number; offset: number } },
+  ): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>
+  put(key: string, value: Uint8Array): Promise<unknown>
+}
+
+type Packs = {
+  bucket: Bucket
+  packBytes: number
+  prefix: string
+  retainMs: number
+  segmentMs: number
+}
+
+type Piece = { chunks: Uint8Array; gate: Uint8Array; seq: number }
+
+type Part = { earliest: number; frames: Piece[]; prev: number }
+
+type Slice = { first: number; last: number; length: number; offset: number; prev: number }
 
 type Policy = { tipsEvery: number; valueLimit: number }
 
@@ -284,8 +329,9 @@ function spills(request: Contracts.GateAppend, policy: Policy): boolean {
   return fixed + gate + request.chunks.length > policy.valueLimit
 }
 
-function open(state: Building, id: number): Row {
-  const due = id - state.tipsRow >= state.policy.tipsEvery
+function open(state: Building, options: { forced: boolean; id: number }): Row {
+  const id = options.id
+  const due = options.forced || id - state.tipsRow >= state.policy.tipsEvery
   if (due) state.tipsRow = id
   return {
     body: [],
@@ -332,7 +378,23 @@ function place(row: Row, options: { frame: Frame; key: bigint; text: string; tip
   })
 }
 
-function build(warm: Warm, options: { frames: readonly [bigint, Frame][]; policy: Policy }): Built {
+function build(
+  warm: Warm,
+  options: { frames: readonly [bigint, Frame][]; policy: Policy; roll: number | undefined },
+): Built {
+  const current = warm.segments.at(-1)
+  const rolled =
+    options.roll === undefined
+      ? undefined
+      : {
+          first: warm.lastRow + 1,
+          opened: options.roll,
+          seg: (current?.seg ?? 0) + 1,
+          state: segmentStates.live,
+        }
+  const seg = rolled?.seg ?? current?.seg
+  if (seg === undefined) throw new Error('the shard flushed before it opened a segment')
+
   const fits = (row: Row, extra: number) => bound(row) + extra <= options.policy.valueLimit
   const state: Building = {
     policy: options.policy,
@@ -340,7 +402,7 @@ function build(warm: Warm, options: { frames: readonly [bigint, Frame][]; policy
     tipsRow: warm.tipsRow,
   }
   const rows: Row[] = []
-  let row = open(state, warm.lastRow + 1)
+  let row = open(state, { forced: rolled !== undefined, id: warm.lastRow + 1 })
   for (const [key, frame] of options.frames) {
     for (;;) {
       if (!fits(row, 0))
@@ -356,7 +418,7 @@ function build(warm: Warm, options: { frames: readonly [bigint, Frame][]; policy
       }
 
       rows.push(row)
-      row = open(state, row.id + 1)
+      row = open(state, { forced: false, id: row.id + 1 })
     }
   }
   rows.push(row)
@@ -366,7 +428,7 @@ function build(warm: Warm, options: { frames: readonly [bigint, Frame][]; policy
     flushed.bytes += each.bodyLength + each.dir.length + each.tips.length
     if (each.tips.length > 0) flushed.tips++
   }
-  return { flushed, lastRow: row.id, rows, tips: state.tips, tipsRow: state.tipsRow }
+  return { flushed, lastRow: row.id, rolled, rows, seg, tips: state.tips, tipsRow: state.tipsRow }
 }
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {
@@ -397,17 +459,27 @@ function write(storage: DurableObjectStorage, options: { built: Built; policy: P
         pieces.push([row.id, key, piece, chunks.subarray(piece * room, (piece + 1) * room)])
     }
 
+  const segment = segmentStatements(built.seg)
   storage.transactionSync(() => {
+    if (built.rolled) {
+      for (const statement of segment.create) storage.sql.exec(statement)
+      storage.sql.exec(
+        statements.open,
+        String(built.rolled.seg),
+        String(built.rolled.first),
+        String(built.rolled.opened),
+      )
+    }
     for (const row of built.rows)
       storage.sql.exec(
-        statements.flush,
+        segment.flush,
         String(row.id),
         blob(concat(row.body)),
         `{${row.dir}}`,
         blob(row.tips),
       )
     for (const [row, key, piece, body] of pieces)
-      storage.sql.exec(statements.spill, String(row), signed(key), String(piece), blob(body))
+      storage.sql.exec(segment.spill, String(row), signed(key), String(piece), blob(body))
   })
   return pieces.length
 }
@@ -426,16 +498,34 @@ function migrate(storage: DurableObjectStorage) {
   })
 }
 
+function segments(storage: DurableObjectStorage): Segment[] {
+  return [...storage.sql.exec(statements.segments).raw()].map((columns) => ({
+    first: integer(columns[1]),
+    opened: integer(columns[2]),
+    seg: integer(columns[0]),
+    state: integer(columns[3]),
+  }))
+}
+
 function load(storage: DurableObjectStorage, every: number): Warm {
+  const all = segments(storage)
+  const current = all.at(-1)
+  if (!current) return { lastRow: 0, segments: all, tips: new Map(), tipsRow: 0 }
+  if (current.state !== segmentStates.live)
+    throw new Error(`the shard's newest segment ${current.seg} is not live`)
+
+  const segment = segmentStatements(current.seg)
   const window = String(every)
-  const lastRow = integer(storage.sql.exec(statements.last).raw().next().value?.[0])
-  const tipped = storage.sql.exec(statements.tips, window).raw().next()
-  const frames = storage.sql.exec(statements.frames, window).raw()
+  const lastRow = integer(storage.sql.exec(segment.last).raw().next().value?.[0])
+  if (lastRow < current.first)
+    throw new Error(`segment ${current.seg} holds no row from its first ${current.first}`)
+
+  const tipped = storage.sql.exec(segment.tips, window).raw().next()
+  const frames = storage.sql.exec(segment.frames, window).raw()
 
   const [tipsRow, tips] = (() => {
     if (!tipped.done) return [integer(tipped.value[0]), decodeTips(bytes(tipped.value[1]))] as const
-    if (lastRow < every) return [0, new Map<bigint, AgentTip>()] as const
-    throw new Error(`the shard holds no tips within its last ${every} rows of ${lastRow}`)
+    throw new Error(`segment ${current.seg} holds no tips within its last ${every} rows`)
   })()
 
   for (const columns of frames) {
@@ -452,7 +542,160 @@ function load(storage: DurableObjectStorage, every: number): Warm {
         row,
       })
   }
-  return { lastRow, tips, tipsRow }
+  return { lastRow, segments: all, tips, tipsRow }
+}
+
+function text(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('a shard row holds no text')
+  return value
+}
+
+function signedKey(text: string): bigint {
+  return BigInt.asIntN(64, BigInt(text))
+}
+
+function bySigned(left: bigint, right: bigint): number {
+  if (left === right) return 0
+  return left < right ? -1 : 1
+}
+
+function segmentOf(all: readonly Segment[], row: number): Segment {
+  for (let index = all.length - 1; index >= 0; index--) {
+    const segment = all[index]
+    if (segment && segment.first <= row) return segment
+  }
+  throw new Error(`row ${row} lies in no segment`)
+}
+
+type Spilling = { body: Uint8Array; dir: string; id: number }
+
+function encodePack(rows: readonly Spilling[], pieces: Map<string, Uint8Array[]>) {
+  const slices = new Map<
+    bigint,
+    { first: number; frames: Uint8Array[]; last: number; prev: number }
+  >()
+  for (const row of rows) {
+    const dir: unknown = JSON.parse(row.dir)
+    if (typeof dir !== 'object' || dir === null) throw new Error(`row ${row.id} holds no directory`)
+
+    for (const [name, value] of Object.entries(dir)) {
+      if (!Array.isArray(value) || value.length !== dirFields)
+        throw new Error(`row ${row.id} holds a malformed frame`)
+
+      const field = (index: number): number => {
+        const found: unknown = value[index]
+        if (typeof found !== 'number' || !Number.isSafeInteger(found))
+          throw new Error(`row ${row.id} holds a malformed frame`)
+        return found
+      }
+      const prev = field(0)
+      const seq = field(1)
+      const off = field(4)
+      const length = field(5)
+      const chunkOff = field(6)
+      const chunkLength = field(7)
+
+      const gate = row.body.subarray(off - 1, off - 1 + length)
+      const chunks = (() => {
+        if (chunkOff > 0) return row.body.subarray(chunkOff - 1, chunkOff - 1 + chunkLength)
+        if (chunkLength === 0) return emptyTail
+        return concat(pieces.get(`${row.id}:${name}`) ?? [])
+      })()
+      if (gate.length !== length || chunks.length !== chunkLength)
+        throw new Error(`row ${row.id} is shorter than its frame of session ${name}`)
+
+      const key = signedKey(name)
+      const header: number[] = []
+      putVar(header, seq)
+      putVar(header, gate.length)
+      const middle: number[] = []
+      putVar(middle, chunks.length)
+
+      const slice = slices.get(key) ?? {
+        first: seq,
+        frames: new Array<Uint8Array>(),
+        last: seq,
+        prev,
+      }
+      slice.frames.push(Uint8Array.from(header), gate, Uint8Array.from(middle), chunks)
+      slice.last = seq
+      slices.set(key, slice)
+    }
+  }
+
+  const parts: Uint8Array[] = []
+  const index: number[] = []
+  let offset = 0
+  const keys = [...slices.keys()].sort(bySigned)
+  putVar(index, keys.length)
+  for (const key of keys) {
+    const slice = slices.get(key)
+    if (!slice) continue
+
+    const body = concat(slice.frames)
+    parts.push(body)
+    putWord(index, BigInt.asUintN(64, key))
+    putVar(index, offset)
+    putVar(index, body.length)
+    putVar(index, slice.first)
+    putVar(index, slice.last)
+    putVar(index, slice.prev)
+    offset += body.length
+  }
+  parts.push(Uint8Array.from(index))
+  return { at: offset, bytes: concat(parts), length: index.length }
+}
+
+function decodeIndex(source: Uint8Array): Map<bigint, Slice> {
+  const truncated = () => new Error('a pack index is truncated')
+  const at = { offset: 0 }
+  const count = takeVar(source, at)
+  if (count === undefined) throw truncated()
+
+  const slices = new Map<bigint, Slice>()
+  for (let index = 0; index < count; index++) {
+    const key = takeWord(source, at)
+    const offset = takeVar(source, at)
+    const length = takeVar(source, at)
+    const first = takeVar(source, at)
+    const last = takeVar(source, at)
+    const prev = takeVar(source, at)
+    if (
+      key === undefined ||
+      offset === undefined ||
+      length === undefined ||
+      first === undefined ||
+      last === undefined ||
+      prev === undefined
+    )
+      throw truncated()
+    slices.set(key, { first, last, length, offset, prev })
+  }
+
+  if (at.offset !== source.length) throw new Error('bytes follow a pack index')
+  return slices
+}
+
+function decodeSlice(source: Uint8Array): Piece[] {
+  const truncated = () => new Error('a pack slice is truncated')
+  const at = { offset: 0 }
+  const frames: Piece[] = []
+  while (at.offset < source.length) {
+    const seq = takeVar(source, at)
+    const gateLength = takeVar(source, at)
+    if (seq === undefined || gateLength === undefined) throw truncated()
+
+    const gate = source.subarray(at.offset, at.offset + gateLength)
+    at.offset += gateLength
+    const chunkLength = takeVar(source, at)
+    if (chunkLength === undefined || gate.length !== gateLength) throw truncated()
+
+    const chunks = source.subarray(at.offset, at.offset + chunkLength)
+    at.offset += chunkLength
+    if (chunks.length !== chunkLength) throw truncated()
+    frames.push({ chunks, gate, seq })
+  }
+  return frames
 }
 
 function checked(session: Contracts.GateSession): bigint {
@@ -896,14 +1139,31 @@ export function create(options: create.Options): create.ReturnType {
   if (!Number.isSafeInteger(options.windowMs) || options.windowMs < 0)
     throw new Error('windowMs must be a non-negative integer')
 
+  const spilling = options.packs && {
+    bucket: options.packs.bucket,
+    packBytes: positive(options.packs.packBytes, 'packs.packBytes'),
+    retainMs: positive(options.packs.retainMs, 'packs.retainMs'),
+    segmentMs: positive(options.packs.segmentMs, 'packs.segmentMs'),
+  }
+
   class Shard extends DurableObject<unknown> implements Contracts.GateShard {
+    #failed: unknown
     #loaded: Warm | undefined
+    #maintaining: Promise<void> | undefined
+    #packs: Packs | undefined
     #pending = new Map<bigint, Frame>()
     #timer: ReturnType<typeof setTimeout> | undefined
 
     constructor(ctx: DurableObjectState, env: unknown) {
       super(ctx, env)
       migrate(ctx.storage)
+      this.#packs = spilling && {
+        bucket: spilling.bucket(env),
+        packBytes: spilling.packBytes,
+        prefix: ctx.id.toString(),
+        retainMs: spilling.retainMs,
+        segmentMs: spilling.segmentMs,
+      }
     }
 
     append(request: Contracts.GateAppend): Promise<Contracts.GateAppended> {
@@ -957,22 +1217,10 @@ export function create(options: create.Options): create.ReturnType {
       const tip = this.#durable(key)
       if (!tip) throw new Error('a chunk row is missing')
 
-      const seqs = [...new Set(request.keys.map((chunk) => chunk.seq))].sort((a, b) => a - b)
-      const params = [path(key), String(tip.row), String(first(head(tip))), `[${seqs.join(',')}]`]
-      const packed = new Map<number, Uint8Array[]>()
-      const collect = (cursor: Iterable<unknown[]>) => {
-        for (const columns of cursor) {
-          const seq = integer(columns[0])
-          const parts = packed.get(seq) ?? []
-          parts.push(bytes(columns[1]))
-          packed.set(seq, parts)
-        }
-      }
-      collect(this.ctx.storage.sql.exec(statements.chunked, ...params).raw())
-      collect(this.ctx.storage.sql.exec(statements.spilled, ...params, signed(key)).raw())
-
+      const seqs = new Set(request.keys.map((chunk) => chunk.seq))
       const framed = new Map<number, [Uint8Array, Uint8Array][]>()
-      for (const [seq, parts] of packed) framed.set(seq, unpackChunks(concat(parts)))
+      for (const piece of await this.#chain(key, { seqs, tip }))
+        if (seqs.has(piece.seq)) framed.set(piece.seq, unpackChunks(piece.chunks))
 
       return request.keys.map((chunk) => {
         const found = framed.get(chunk.seq)?.[chunk.ord]
@@ -1004,9 +1252,20 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     flush(): Contracts.GateFlushed {
+      const failed = this.#failed
+      this.#failed = undefined
+      if (failed !== undefined) throw failed
+
       const drained = this.#drain()
       if ('error' in drained) throw drained.error
       return drained.flushed
+    }
+
+    async maintained(): Promise<void> {
+      await this.#maintaining
+      const failed = this.#failed
+      this.#failed = undefined
+      if (failed !== undefined) throw failed
     }
 
     async live(session: Contracts.GateSession): Promise<Contracts.GateLive> {
@@ -1023,16 +1282,10 @@ export function create(options: create.Options): create.ReturnType {
       const at = head(tip)
       const gates: Uint8Array[] = []
       let expected = first(at)
-      const cursor = this.ctx.storage.sql.exec(
-        statements.live,
-        path(key),
-        String(tip.row),
-        String(expected),
-      )
-      for (const columns of cursor.raw()) {
-        const seq = integer(columns[0])
-        if (seq !== expected) throw new Error(`the live gates skip from ${expected} to ${seq}`)
-        gates.push(bytes(columns[1]))
+      for (const piece of await this.#chain(key, { seqs: undefined, tip })) {
+        if (piece.seq !== expected)
+          throw new Error(`the live gates skip from ${expected} to ${piece.seq}`)
+        gates.push(piece.gate.slice())
         expected++
       }
 
@@ -1102,10 +1355,22 @@ export function create(options: create.Options): create.ReturnType {
       const frames = [...this.#pending].sort(byKey)
       this.#pending = new Map()
       try {
-        const built = build(warm, { frames, policy })
+        const now = Date.now()
+        const current = warm.segments.at(-1)
+        const roll =
+          !current || (this.#packs && now - current.opened >= this.#packs.segmentMs)
+            ? now
+            : undefined
+        const built = build(warm, { frames, policy, roll })
         const spilled = write(this.ctx.storage, { built, policy })
-        this.#loaded = { lastRow: built.lastRow, tips: built.tips, tipsRow: built.tipsRow }
+        this.#loaded = {
+          lastRow: built.lastRow,
+          segments: built.rolled ? [...warm.segments, built.rolled] : warm.segments,
+          tips: built.tips,
+          tipsRow: built.tipsRow,
+        }
         for (const [, frame] of frames) frame.settle({ head: frame.next, status: 'committed' })
+        this.#maintain()
         return { flushed: { ...built.flushed, spilled } }
       } catch (error) {
         this.#loaded = undefined
@@ -1113,6 +1378,202 @@ export function create(options: create.Options): create.ReturnType {
         for (const [, frame] of frames) frame.settle({ error: text, status: 'uncertain' })
         return { error }
       }
+    }
+
+    async #chain(key: bigint, options: { seqs: ReadonlySet<number> | undefined; tip: AgentTip }) {
+      const stop = first(head(options.tip))
+      const cache = new Map<string, Map<bigint, Slice>>()
+      const parts: Piece[][] = []
+      let row = options.tip.row
+      while (row > 0) {
+        const segment = segmentOf(this.#warm().segments, row)
+        if (segment.state === segmentStates.expired)
+          throw new Error(
+            `the session's live gates reach segment ${segment.seg}, which retention expired`,
+          )
+
+        const part =
+          segment.state === segmentStates.live
+            ? this.#rows(segment, { key, row, seqs: options.seqs, stop })
+            : await this.#packed({ cache, key, row, stop })
+        parts.unshift(part.frames)
+        if (part.earliest <= stop || part.prev === 0) break
+        row = part.prev
+      }
+      return parts.flat()
+    }
+
+    #rows(
+      segment: Segment,
+      options: { key: bigint; row: number; seqs: ReadonlySet<number> | undefined; stop: number },
+    ): Part {
+      const sql = this.ctx.storage.sql
+      const tables = segmentStatements(segment.seg)
+      const params = [path(options.key), String(options.row), String(options.stop)]
+      const frames: Piece[] = []
+      let found: { earliest: number; prev: number } | undefined
+      for (const columns of sql.exec(tables.live, ...params).raw()) {
+        const seq = integer(columns[0])
+        found ??= { earliest: seq, prev: integer(columns[2]) }
+        frames.push({ chunks: emptyTail, gate: bytes(columns[1]), seq })
+      }
+      if (!found) throw new Error(`row ${options.row} holds no frame of the session`)
+      if (!options.seqs) return { ...found, frames }
+
+      const wanted = `[${[...options.seqs].sort((a, b) => a - b).join(',')}]`
+      const packed = new Map<number, Uint8Array[]>()
+      const collect = (cursor: Iterable<unknown[]>) => {
+        for (const columns of cursor) {
+          const seq = integer(columns[0])
+          const parts = packed.get(seq) ?? []
+          parts.push(bytes(columns[1]))
+          packed.set(seq, parts)
+        }
+      }
+      collect(sql.exec(tables.chunked, ...params, wanted).raw())
+      collect(sql.exec(tables.spilled, ...params, wanted, signed(options.key)).raw())
+      for (const frame of frames) {
+        const parts = packed.get(frame.seq)
+        if (parts) frame.chunks = concat(parts)
+      }
+      return { ...found, frames }
+    }
+
+    async #packed(options: {
+      cache: Map<string, Map<bigint, Slice>>
+      key: bigint
+      row: number
+      stop: number
+    }): Promise<Part> {
+      const packs = this.#packs
+      if (!packs) throw new Error('the shard holds packed segments but no pack bucket')
+
+      const found = this.ctx.storage.sql.exec(statements.packOf, String(options.row)).raw().next()
+      if (found.done) throw new Error(`row ${options.row} lies in no pack`)
+
+      const [low, high, name, at, length] = found.value
+      if (options.row < integer(low) || options.row > integer(high))
+        throw new Error(`row ${options.row} lies in no pack`)
+
+      const label = text(name)
+      const index =
+        options.cache.get(label) ??
+        decodeIndex(
+          await this.#read(packs, { at: integer(at), length: integer(length), name: label }),
+        )
+      options.cache.set(label, index)
+
+      const slice = index.get(options.key)
+      if (!slice) throw new Error(`pack ${label} holds no frame of the session`)
+
+      const frames = decodeSlice(
+        await this.#read(packs, { at: slice.offset, length: slice.length, name: label }),
+      ).filter((frame) => frame.seq >= options.stop)
+      return { earliest: slice.first, frames, prev: slice.prev }
+    }
+
+    async #read(packs: Packs, options: { at: number; length: number; name: string }) {
+      const object = await packs.bucket.get(`${packs.prefix}/${options.name}`, {
+        range: { length: options.length, offset: options.at },
+      })
+      if (!object) throw new Error(`pack ${options.name} is missing`)
+
+      const body = new Uint8Array(await object.arrayBuffer())
+      if (body.length !== options.length)
+        throw new Error(`pack ${options.name} answered ${body.length} of ${options.length} bytes`)
+      return body
+    }
+
+    #maintain() {
+      const packs = this.#packs
+      if (!packs || this.#maintaining) return
+
+      this.#maintaining = (async () => {
+        const all = this.#warm().segments
+        for (const segment of all.slice(0, -1))
+          if (segment.state === segmentStates.live) await this.#spill(packs, segment)
+
+        for (const [index, segment] of all.entries()) {
+          const next = all[index + 1]
+          if (
+            segment.state === segmentStates.packed &&
+            next &&
+            next.opened + packs.retainMs <= Date.now()
+          )
+            await this.#expire(packs, segment)
+        }
+      })()
+        .catch((error: unknown) => {
+          this.#failed = error
+        })
+        .finally(() => {
+          this.#maintaining = undefined
+        })
+    }
+
+    async #spill(packs: Packs, segment: Segment) {
+      const sql = this.ctx.storage.sql
+      const tables = segmentStatements(segment.seg)
+      const made: { at: number; first: number; last: number; length: number; name: string }[] = []
+      let after = segment.first - 1
+      for (let index = 0; ; index++) {
+        const rows: Spilling[] = []
+        let size = 0
+        for (const columns of sql.exec(tables.rows, String(after)).raw()) {
+          const row = { body: bytes(columns[1]), dir: text(columns[2]), id: integer(columns[0]) }
+          rows.push(row)
+          size += row.body.length
+          if (size >= packs.packBytes) break
+        }
+
+        const low = rows[0]
+        const high = rows.at(-1)
+        if (!low || !high) break
+
+        const pieces = new Map<string, Uint8Array[]>()
+        for (const columns of sql.exec(tables.pieces, String(low.id), String(high.id)).raw()) {
+          const name = `${integer(columns[0])}:${text(columns[1])}`
+          const parts = pieces.get(name) ?? []
+          parts.push(bytes(columns[2]))
+          pieces.set(name, parts)
+        }
+
+        const pack = encodePack(rows, pieces)
+        const name = `${segment.seg}-${index}`
+        await packs.bucket.put(`${packs.prefix}/${name}`, pack.bytes)
+        made.push({ at: pack.at, first: low.id, last: high.id, length: pack.length, name })
+        after = high.id
+      }
+
+      this.ctx.storage.transactionSync(() => {
+        for (const pack of made)
+          sql.exec(
+            statements.pack,
+            String(pack.first),
+            String(pack.last),
+            String(segment.seg),
+            pack.name,
+            String(pack.at),
+            String(pack.length),
+          )
+        sql.exec(statements.close, String(segment.seg), String(segmentStates.packed))
+        for (const statement of tables.drop) sql.exec(statement)
+      })
+      segment.state = segmentStates.packed
+    }
+
+    async #expire(packs: Packs, segment: Segment) {
+      const sql = this.ctx.storage.sql
+      const names = [...sql.exec(statements.packsOf, String(segment.seg)).raw()].map(
+        (columns) => `${packs.prefix}/${text(columns[0])}`,
+      )
+      if (names.length > 0) await packs.bucket.delete(names)
+
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(statements.forget, String(segment.seg))
+        sql.exec(statements.close, String(segment.seg), String(segmentStates.expired))
+      })
+      segment.state = segmentStates.expired
     }
 
     #durable(key: bigint): AgentTip | undefined {
@@ -1149,6 +1610,14 @@ export function create(options: create.Options): create.ReturnType {
 export declare namespace create {
   type Options = {
     messageBytes: number
+    packs?:
+      | {
+          bucket(env: unknown): Bucket
+          packBytes: number
+          retainMs: number
+          segmentMs: number
+        }
+      | undefined
     tipsEvery: number
     valueLimit?: number | undefined
     windowMs: number
@@ -1162,6 +1631,7 @@ export declare namespace create {
       Contracts.GateShard & {
         fetch(request: Request): Promise<Response>
         flush(): Contracts.GateFlushed
+        maintained(): Promise<void>
         webSocketClose(socket: WebSocket, code: number, reason: string): void
         webSocketMessage(socket: WebSocket, message: ArrayBuffer | string): Promise<void>
       }
