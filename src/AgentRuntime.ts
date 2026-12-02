@@ -28,6 +28,52 @@ const NULL_CELL = 0xffffffff
 
 const maxTimerMs = 2 ** 31 - 1
 
+const noop = () => {}
+
+const okReply: { ok: unknown } = { ok: null }
+const errorReply: { error: unknown } = { error: null }
+
+class CancelToken {
+  aborted = false
+  reason: unknown = undefined
+  _listener: ((this: AbortSignal, ev: Event) => void) | null = null
+  addEventListener(_type: string, fn: (this: AbortSignal, ev: Event) => void) {
+    this._listener = fn
+  }
+  removeEventListener() {
+    this._listener = null
+  }
+  throwIfAborted() {
+    if (this.aborted) throw this.reason
+  }
+  abort(reason?: unknown) {
+    if (this.aborted) return
+    this.aborted = true
+    this.reason = reason ?? new DOMException('The operation was aborted', 'AbortError')
+    this._listener?.call(this as unknown as AbortSignal, new Event('abort'))
+    this._listener = null
+  }
+  reset() {
+    this.aborted = false
+    this.reason = undefined
+    this._listener = null
+  }
+}
+
+const tokenPool: CancelToken[] = []
+const tokenPoolLimit = 32
+
+function acquireToken(): CancelToken {
+  return tokenPool.pop() ?? new CancelToken()
+}
+
+function releaseToken(token: CancelToken) {
+  if (tokenPool.length < tokenPoolLimit) {
+    token.reset()
+    tokenPool.push(token)
+  }
+}
+
 type Socket = {
   socket: Contracts.MessageSocket
   spare: Contracts.SpareSocket
@@ -233,6 +279,7 @@ async function create(
     cold: Cold | undefined
     speculative: Speculative | undefined
     warming: Promise<void> | undefined
+    opNames: Map<string, { queue: string; host: string }>
   } = {
     runtimeId: Contracts.sessionUuid(),
     startedAt: Date.now(),
@@ -327,6 +374,7 @@ async function create(
     cold: undefined,
     speculative: undefined,
     warming: undefined,
+    opNames: new Map<string, { queue: string; host: string }>(),
   }
   state.sql = sql
   state.options = options
@@ -355,22 +403,28 @@ async function create(
       state.counters.bridge_request_bytes += bytes.byteLength + (body?.byteLength ?? 0)
       state.timings.record('bridge.decode', performance.now() - received)
       state.counters.host_calls++
-      state.inflight.set(id, () => {})
-      void Promise.resolve()
-        .then(async () => {
-          const started = performance.now()
-          state.timings.record(`queue.${request.op}`, started - received)
-          try {
-            return await internal.execute(id, request)
-          } finally {
-            state.timings.record(`host.${request.op}`, performance.now() - started)
-          }
-        })
-        .then(
-          (ok) => ({ ok }),
-          (error) => ({ error: encodeError(error) }),
-        )
-        .then((reply) => internal.complete(id, reply))
+      state.inflight.set(id, noop)
+      void internal.dispatch(id, request, received)
+    },
+
+    async dispatch(id: number, request: { op: string }, received: number): Promise<void> {
+      const names = state.opNames.get(request.op) ?? internal.cacheOp(request.op)
+      const started = performance.now()
+      state.timings.record(names.queue, started - received)
+      try {
+        const result = await internal.execute(id, request)
+        internal.completeOk(id, result)
+      } catch (error) {
+        internal.completeError(id, error)
+      } finally {
+        state.timings.record(names.host, performance.now() - started)
+      }
+    },
+
+    cacheOp(op: string): { queue: string; host: string } {
+      const names = { queue: 'queue.' + op, host: 'host.' + op }
+      state.opNames.set(op, names)
+      return names
     },
 
     engineHost(): Contracts.EngineHost {
@@ -681,28 +735,36 @@ async function create(
         }
         case 'child_tool': {
           if (!state.options.childTool) throw new Error('child tools are not configured')
-          const controller = new AbortController()
-          internal.onCancel(id, () => controller.abort())
-          return await state.options.childTool(
-            request.name,
-            request.input,
-            request.context,
-            controller.signal,
-          )
+          const token = acquireToken()
+          internal.onCancel(id, () => token.abort())
+          try {
+            return await state.options.childTool(
+              request.name,
+              request.input,
+              request.context,
+              token as unknown as AbortSignal,
+            )
+          } finally {
+            releaseToken(token)
+          }
         }
         case 'tool_call': {
           if (!state.options.tools) throw new Error('host tools are not configured')
           state.counters.tool_calls++
-          const controller = new AbortController()
-          internal.onCancel(id, () => controller.abort())
-          return (
-            (await state.options.tools.call(
-              request.name,
-              request.input,
-              controller.signal,
-              request.context,
-            )) ?? null
-          )
+          const token = acquireToken()
+          internal.onCancel(id, () => token.abort())
+          try {
+            return (
+              (await state.options.tools.call(
+                request.name,
+                request.input,
+                token as unknown as AbortSignal,
+                request.context,
+              )) ?? null
+            )
+          } finally {
+            releaseToken(token)
+          }
         }
         case 'file_read':
           return await internal.workspace().read(request.path)
@@ -719,29 +781,37 @@ async function create(
         case 'file_remove':
           return (await internal.workspace().remove(request.path)) ?? null
         case 'shell_run': {
-          const controller = new AbortController()
-          internal.onCancel(id, () => controller.abort())
-          return await internal.workspace().run(
-            {
-              command: request.command,
-              cwd: request.cwd,
-              timeout_ms: request.timeout_ms ?? null,
-              ...(typeof request.stdin === 'string' ? { stdin: request.stdin } : {}),
-            },
-            controller.signal,
-          )
+          const token = acquireToken()
+          internal.onCancel(id, () => token.abort())
+          try {
+            return await internal.workspace().run(
+              {
+                command: request.command,
+                cwd: request.cwd,
+                timeout_ms: request.timeout_ms ?? null,
+                ...(typeof request.stdin === 'string' ? { stdin: request.stdin } : {}),
+              },
+              token as unknown as AbortSignal,
+            )
+          } finally {
+            releaseToken(token)
+          }
         }
         case 'cell_wasm': {
           const workspace = internal.workspace()
           if (!workspace.wasm) throw new Error('self workspace does not run WebAssembly')
-          const controller = new AbortController()
-          internal.onCancel(id, () => controller.abort())
-          return await workspace.wasm(
-            request.body instanceof Uint8Array
-              ? { ...request.request, module_bytes: request.body }
-              : request.request,
-            controller.signal,
-          )
+          const token = acquireToken()
+          internal.onCancel(id, () => token.abort())
+          try {
+            return await workspace.wasm(
+              request.body instanceof Uint8Array
+                ? { ...request.request, module_bytes: request.body }
+                : request.request,
+              token as unknown as AbortSignal,
+            )
+          } finally {
+            releaseToken(token)
+          }
         }
         case 'cell_fetch': {
           const input = request.request as {
@@ -1267,19 +1337,34 @@ async function create(
       for (const handle of [...state.sockets.keys()]) internal.closeSocket(handle, detail, outcome)
     },
 
-    complete(id: number, reply: { ok: unknown } | { error: unknown }) {
+    completeOk(id: number, result: unknown) {
       if (!internal.live(id)) {
         state.counters.dropped_replies++
         return
       }
       state.inflight.delete(id)
-      if ('ok' in reply && isFramed(reply.ok))
-        internal.enter('complete_bytes', id, ...internal.writeFramed(reply.ok))
-      else if ('ok' in reply && isEncoded(reply.ok))
-        internal.enter('complete_bytes', id, ...internal.writeEncoded(reply.ok))
-      else if ('ok' in reply && reply.ok instanceof Uint8Array)
-        internal.enter('complete_bytes', id, ...internal.writeBytes(reply.ok))
-      else internal.enter('complete', id, ...internal.write(reply))
+      if (isFramed(result))
+        internal.enter('complete_bytes', id, ...internal.writeFramed(result))
+      else if (isEncoded(result))
+        internal.enter('complete_bytes', id, ...internal.writeEncoded(result))
+      else if (result instanceof Uint8Array)
+        internal.enter('complete_bytes', id, ...internal.writeBytes(result))
+      else {
+        okReply.ok = result
+        internal.enter('complete', id, ...internal.write(okReply))
+        okReply.ok = null
+      }
+    },
+
+    completeError(id: number, error: unknown) {
+      if (!internal.live(id)) {
+        state.counters.dropped_replies++
+        return
+      }
+      state.inflight.delete(id)
+      errorReply.error = encodeError(error)
+      internal.enter('complete', id, ...internal.write(errorReply))
+      errorReply.error = null
     },
 
     async command(op: string, fields: object): Promise<unknown> {
