@@ -2561,3 +2561,98 @@ async function projectInstructions(
   }
   return undefined
 }
+
+
+export function sharedEngineFactory(module: WebAssembly.Module): Contracts.EngineFactory {
+  type Exports = {
+    memory: WebAssembly.Memory
+    allocate(length: number): number
+    output_length(): number
+    poll(): void
+    resume(pointer: number, length: number): number
+  } & Record<Contracts.EngineCall, (id: number, pointer: number, length: number) => void>
+
+  let active: {
+    host: Contracts.EngineHost
+    stored: Map<bigint, Uint8Array>
+    sql: ((statements: Uint8Array) => Uint8Array) | undefined
+    reply: Uint8Array
+  }
+
+  const bytes = (pointer: number, length: number) =>
+    new Uint8Array(wasm.memory.buffer, pointer, length)
+
+  const imports = {
+    dispatch: (id: number, pointer: number, length: number) =>
+      active.host.dispatch(id, bytes(pointer, length)),
+    dispatch_body: (
+      id: number,
+      pointer: number,
+      length: number,
+      body: number,
+      bodyLength: number,
+    ) => active.host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
+    cancel: (id: number) => active.host.cancel(id),
+    clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
+    calendar_date: (pointer: number, length: number) =>
+      calendarDate(new TextDecoder().decode(bytes(pointer, length))),
+    random: (pointer: number, length: number) => {
+      crypto.getRandomValues(bytes(pointer, length))
+    },
+    reply: (id: number, pointer: number, length: number) =>
+      active.host.reply(id, bytes(pointer, length)),
+    panicked: (pointer: number, length: number) => active.host.panicked(bytes(pointer, length)),
+    snapshot_length: (setup: bigint) => active.stored.get(setup)?.length ?? 0,
+    snapshot_read: (setup: bigint, pointer: number, length: number) => {
+      bytes(pointer, length).set(active.stored.get(setup)!)
+    },
+    snapshot_write: (setup: bigint, pointer: number, length: number) => {
+      active.stored.set(setup, bytes(pointer, length).slice())
+    },
+  }
+  const resumeImports = {
+    sql: (pointer: number, length: number) => {
+      if (!active.sql) throw new Error('the resume path reads SQL only while it renders')
+      active.reply = active.sql(bytes(pointer, length).slice())
+      return active.reply.byteLength
+    },
+    sql_read: (pointer: number) => {
+      bytes(pointer, active.reply.byteLength).set(active.reply)
+    },
+  }
+
+  const instance = WebAssembly.instantiate(module, { host: imports, resume: resumeImports })
+  let wasm: Exports
+
+  return async (_module: WebAssembly.Module, host: Contracts.EngineHost): Promise<Contracts.Engine> => {
+    if (!wasm) wasm = (await instance).exports as unknown as Exports
+    const stored = new Map<bigint, Uint8Array>()
+    return {
+      get memoryBytes() {
+        return wasm.memory.buffer.byteLength
+      },
+      enter(call, id, length, fill) {
+        active = { host, stored, sql: undefined, reply: new Uint8Array(0) }
+        if (call && fill) {
+          const pointer = wasm.allocate(length)
+          fill(new Uint8Array(wasm.memory.buffer, pointer, length))
+          wasm[call](id, pointer, length)
+        }
+        wasm.poll()
+      },
+      resume(input, read) {
+        active = { host, stored, sql: read, reply: new Uint8Array(0) }
+        try {
+          const pointer = wasm.allocate(input.byteLength)
+          new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+          const at = wasm.resume(pointer, input.byteLength)
+          return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
+        } finally {
+          active.sql = undefined
+          active.reply = new Uint8Array(0)
+        }
+      },
+    }
+  }
+}
+
