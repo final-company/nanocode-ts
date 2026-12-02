@@ -1683,6 +1683,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .tools
         .iter()
         .any(|tool| tool.name() == "image_gen__imagegen");
+    for tool in &config.tools {
+        if let Some(effect) = tool.effect() {
+            log.declare(tool.name(), effect);
+        }
+    }
     shared.extend(tools::tools(config.tools));
     let codex_hosted_search = model
         .as_codex()

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use nanocode::{
     FunctionHandler, FunctionTool,
     tool_contract::{Tool, ToolContext},
+    turnlog::EffectClass,
 };
 use nanocode_code_mode::embedded::HostFuture;
 use serde::Deserialize;
@@ -17,6 +18,8 @@ pub struct HostTool {
     parameters: Value,
     #[serde(default)]
     content: bool,
+    #[serde(default)]
+    effect: Option<EffectClass>,
     #[serde(default)]
     wire: bool,
 }
@@ -53,6 +56,10 @@ impl FunctionHandler for Bridge {
 }
 
 impl HostTool {
+    pub const fn effect(&self) -> Option<EffectClass> {
+        self.effect
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

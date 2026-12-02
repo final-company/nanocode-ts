@@ -28,6 +28,7 @@ export type HostTool = {
   description: string
   parameters: Record<string, unknown>
   content?: boolean
+  effect?: 'external' | 'idempotent' | 'none' | undefined
 }
 
 export type HandEnvironment = {
