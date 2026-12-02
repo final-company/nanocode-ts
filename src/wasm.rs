@@ -388,7 +388,7 @@ struct Configuration {
     #[serde(default)]
     prompt_hand: Option<String>,
     #[serde(default)]
-    code_mode: bool,
+    code_mode: Option<bool>,
     #[serde(default)]
     event_coalesce_ms: u64,
     #[serde(default)]
@@ -1524,7 +1524,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let model = config.model().map_err(configuration)?;
     let subagent_models = config.subagent_models().map_err(configuration)?;
     let thinking = config.thinking().map_err(configuration)?;
-    if config.code_mode && config.remote {
+    let code_mode = config
+        .code_mode
+        .unwrap_or(cfg!(feature = "full") && !config.remote);
+    if code_mode && config.remote {
         return Err(configuration(
             "code_mode runs cells in this host; leave remote unset",
         ));
@@ -1539,7 +1542,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         )));
     }
     let placement = config.remote || config.hands;
-    let local = config.code_mode;
+    let local = code_mode;
     let instructions = |application: Option<&str>| application.unwrap_or_default().to_owned();
     let resolve = |environment: Option<Environment>| {
         environment
@@ -1568,9 +1571,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let environment = resolve(environment)?;
     let (claude, codex, antigravity) = config.endpoints().map_err(configuration)?;
     #[cfg(not(feature = "full"))]
-    if codex.is_some() || antigravity.is_some() || config.code_mode {
+    if codex.is_some() || antigravity.is_some() || code_mode {
         return Err(configuration(
-            "this module runs Claude sessions without Code Mode cells: leave providers.codex and code_mode unset",
+            "this module runs Claude sessions without Code Mode cells: leave providers.codex unset and code_mode unset or false",
         ));
     }
     #[cfg(feature = "full")]

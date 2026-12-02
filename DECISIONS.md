@@ -1605,3 +1605,7 @@ scripts/measure-turns.ts takes `--budget <bytes|none>` and `--chain <bytes>` (th
 ## 2026-12-02: the gates module leaves Codex and Antigravity out by cfg, not by nanocode features
 
 nanocode 5c9080f05 replaced the facade's codex and antigravity features (ca1efc98f) with `--cfg nanocode_claude_only`, because a consumer with `default-features = false` that named only `local-cells` lost both backends (616 errors in the downstream step). scripts/build.mjs sets the cfg through RUSTFLAGS for the target/gates build only; `full` no longer names nanocode features. nanocode_wasm_gates.wasm is 9,858,925 bytes at this pin.
+
+## 2026-12-02: code_mode defaults by module
+
+AgentRuntime passes `code_mode` only when the host sets it. nanocode_wasm.wasm defaults it to `!remote`, as AgentRuntime did; nanocode_wasm_gates.wasm defaults it to false and refuses `code_mode: true`. A gate-log Durable Object that imports the gates module no longer has to set `code_mode: false` to open.

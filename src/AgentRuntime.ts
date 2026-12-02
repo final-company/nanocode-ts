@@ -1476,7 +1476,7 @@ async function create(
             provider: config.provider ?? 'claude',
             remote: state.remote,
             hands: state.hands,
-            code_mode: config.code_mode ?? !state.remote,
+            code_mode: config.code_mode,
             event_coalesce_ms: config.event_coalesce_ms ?? 0,
             tools: config.tools ?? [],
           },
