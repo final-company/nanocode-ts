@@ -8,6 +8,12 @@ const component = 'gatelog_shard'
 
 const dirFields = 8
 
+const emptyTail = new Uint8Array()
+
+const frameHeaderBytes = Uint32Array.BYTES_PER_ELEMENT + Uint8Array.BYTES_PER_ELEMENT
+
+const moreFragments = 1
+
 const epoch = 1
 
 const hashBytes = 32
@@ -70,6 +76,7 @@ type AgentTip = { check: bigint; last: number; root: number; row: number }
 
 type Frame = {
   check: bigint
+  done: Promise<void>
   chunks: Uint8Array
   gate: Uint8Array
   next: Contracts.GateHead
@@ -99,6 +106,22 @@ type Warm = Tips & { lastRow: number }
 type Policy = { tipsEvery: number; valueLimit: number }
 
 type Offset = { offset: number }
+
+type Wire = { json: unknown; tail: Uint8Array }
+
+type Call = {
+  deadline: ReturnType<typeof setTimeout>
+  parts: Uint8Array[]
+  reject(error: Error): void
+  resolve(reply: Wire): void
+}
+
+type Link =
+  | { state: 'closed' }
+  | { opening: Promise<WebSocket>; state: 'opening' }
+  | { socket: WebSocket; state: 'open' }
+
+type Stub = Contracts.GateShard & { fetch(input: string, init?: RequestInit): Promise<Response> }
 
 const noTip: AgentTip = { check: 0n, last: 0, root: 0, row: 0 }
 
@@ -448,7 +471,424 @@ function positive(value: number, name: string): number {
   return value
 }
 
+const utf8Encoder = new TextEncoder()
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
+
+function encodeWire(wire: Wire): Uint8Array {
+  const text = utf8Encoder.encode(JSON.stringify(wire.json))
+  const out = new Uint8Array(Uint32Array.BYTES_PER_ELEMENT + text.length + wire.tail.length)
+  new DataView(out.buffer).setUint32(0, text.length, true)
+  out.set(text, Uint32Array.BYTES_PER_ELEMENT)
+  out.set(wire.tail, Uint32Array.BYTES_PER_ELEMENT + text.length)
+  return out
+}
+
+function decodeWire(payload: Uint8Array): Wire {
+  if (payload.length < Uint32Array.BYTES_PER_ELEMENT)
+    throw new Error('a gate shard message is truncated')
+  const length = new DataView(payload.buffer, payload.byteOffset).getUint32(0, true)
+  const end = Uint32Array.BYTES_PER_ELEMENT + length
+  if (end > payload.length) throw new Error('a gate shard message is truncated')
+  return {
+    json: JSON.parse(utf8Decoder.decode(payload.subarray(Uint32Array.BYTES_PER_ELEMENT, end))),
+    tail: payload.subarray(end),
+  }
+}
+
+function fragments(
+  payload: Uint8Array,
+  options: { id: number; messageBytes: number },
+): Uint8Array[] {
+  const room = options.messageBytes - frameHeaderBytes
+  const out: Uint8Array[] = []
+  for (let start = 0; start === 0 || start < payload.length; start += room) {
+    const part = payload.subarray(start, start + room)
+    const frame = new Uint8Array(frameHeaderBytes + part.length)
+    const view = new DataView(frame.buffer)
+    view.setUint32(0, options.id, true)
+    view.setUint8(Uint32Array.BYTES_PER_ELEMENT, start + room < payload.length ? moreFragments : 0)
+    frame.set(part, frameHeaderBytes)
+    out.push(frame)
+  }
+  return out
+}
+
+function framed(message: ArrayBuffer): { id: number; more: boolean; part: Uint8Array } {
+  if (message.byteLength < frameHeaderBytes) throw new Error('a gate shard frame is truncated')
+  const view = new DataView(message)
+  return {
+    id: view.getUint32(0, true),
+    more: (view.getUint8(Uint32Array.BYTES_PER_ELEMENT) & moreFragments) !== 0,
+    part: new Uint8Array(message, frameHeaderBytes),
+  }
+}
+
+function record(value: unknown, name: string): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    throw new Error(`a gate shard ${name} is not an object`)
+  return value as Record<string, unknown>
+}
+
+function count(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+    throw new Error(`a gate shard ${name} is not a count`)
+  return value
+}
+
+function wireHead(value: unknown): Contracts.GateHead {
+  const head = record(value, 'head')
+  return {
+    epoch: count(head.epoch, 'head epoch'),
+    last: count(head.last, 'head last'),
+    root: count(head.root, 'head root'),
+  }
+}
+
+function wireSession(value: unknown): Contracts.GateSession {
+  const session = record(value, 'session')
+  if (typeof session.id !== 'string' || typeof session.key !== 'string')
+    throw new Error('a gate shard session is malformed')
+  return { id: session.id, key: BigInt(session.key) }
+}
+
+function sessionJson(session: Contracts.GateSession): { id: string; key: string } {
+  return { id: session.id, key: session.key.toString() }
+}
+
+function split(tail: Uint8Array, lengths: unknown): Uint8Array[] {
+  if (!Array.isArray(lengths)) throw new Error('a gate shard reply holds no lengths')
+  const out: Uint8Array[] = []
+  let at = 0
+  for (const length of lengths) {
+    const size = count(length, 'length')
+    if (at + size > tail.length) throw new Error('a gate shard reply is truncated')
+    out.push(tail.slice(at, at + size))
+    at += size
+  }
+  if (at !== tail.length) throw new Error('a gate shard reply has trailing bytes')
+  return out
+}
+
+async function answer(shard: Contracts.GateShard, wire: Wire): Promise<Wire> {
+  const request = record(wire.json, 'request')
+  const tail = wire.tail
+  switch (request.op) {
+    case 'append': {
+      const gate = count(request.gate, 'gate length')
+      if (gate > tail.length) throw new Error('a gate shard append is truncated')
+      const appended = await shard.append({
+        chunks: tail.slice(gate),
+        compaction: request.compaction === true,
+        epoch: count(request.epoch, 'epoch'),
+        gate: tail.slice(0, gate),
+        head: wireHead(request.head),
+        seq: count(request.seq, 'seq'),
+        session: wireSession(request.session),
+      })
+      return { json: appended, tail: emptyTail }
+    }
+    case 'chunks': {
+      if (!Array.isArray(request.keys)) throw new Error('a gate shard chunk request holds no keys')
+      const size = request.keys.length === 0 ? 0 : tail.length / request.keys.length
+      if (!Number.isSafeInteger(size)) throw new Error('a gate shard chunk request is truncated')
+      const keys = request.keys.map((position: unknown, index) => {
+        if (!Array.isArray(position)) throw new Error('a gate shard chunk key is malformed')
+        return {
+          hash: tail.slice(index * size, (index + 1) * size),
+          ord: count(position[1], 'chunk ord'),
+          seq: count(position[0], 'chunk seq'),
+        }
+      })
+      const chunks = await shard.chunks({ keys, session: wireSession(request.session) })
+      return { json: chunks.map((chunk) => chunk.length), tail: concat(chunks) }
+    }
+    case 'claim':
+      return { json: await shard.claim(wireSession(request.session)), tail: emptyTail }
+    case 'live': {
+      const live = await shard.live(wireSession(request.session))
+      return {
+        json: { gates: live.gates.map((gate) => gate.length), head: live.head },
+        tail: concat(live.gates),
+      }
+    }
+    case 'putTemplate': {
+      const digest = count(request.digest, 'digest length')
+      if (digest > tail.length) throw new Error('a gate shard template is truncated')
+      await shard.putTemplate({ body: tail.slice(digest), digest: tail.slice(0, digest) })
+      return { json: null, tail: emptyTail }
+    }
+    case 'template': {
+      const body = await shard.template(tail.slice())
+      return { json: body !== null, tail: body ?? emptyTail }
+    }
+    case 'tip': {
+      const tip = await shard.tip(wireSession(request.session))
+      return {
+        json: tip && { check: tip.check === null ? null : tip.check.toString(), head: tip.head },
+        tail: emptyTail,
+      }
+    }
+    default:
+      throw new Error('a gate shard request names no known operation')
+  }
+}
+
+export class ClosedError extends Error {
+  override name = 'GateShard.ClosedError'
+}
+
+export function connect(
+  namespace: connect.Namespace,
+  options: connect.Options,
+): connect.ReturnType {
+  const idleMs = positive(options.idleMs, 'idleMs')
+  const replyMs = positive(options.replyMs, 'replyMs')
+  const messageBytes = positive(options.messageBytes, 'messageBytes')
+  if (messageBytes <= frameHeaderBytes)
+    throw new Error(`messageBytes must exceed the ${frameHeaderBytes}-byte frame header`)
+
+  const shards = new Map<string, Contracts.GateShard>()
+
+  function shard(name: string): Contracts.GateShard {
+    const stub = namespace.getByName(name)
+    const calls = new Map<number, Call>()
+    let idle: ReturnType<typeof setTimeout> | undefined
+    let link: Link = { state: 'closed' }
+    let next = 0
+
+    function drop(error: Error) {
+      link = { state: 'closed' }
+      if (idle !== undefined) clearTimeout(idle)
+      idle = undefined
+      const pending = [...calls.values()]
+      calls.clear()
+      for (const call of pending) {
+        clearTimeout(call.deadline)
+        call.reject(error)
+      }
+    }
+
+    function receive(message: unknown) {
+      if (!(message instanceof ArrayBuffer))
+        throw new ClosedError('the gate shard sent a text message')
+
+      const frame = framed(message)
+      const call = calls.get(frame.id)
+      if (!call) throw new Error(`the gate shard answered call ${frame.id}, which is not pending`)
+
+      call.parts.push(frame.part.slice())
+      if (frame.more) return
+
+      calls.delete(frame.id)
+      clearTimeout(call.deadline)
+      const wire = decodeWire(concat(call.parts))
+      const reply = wire.json
+      if (typeof reply === 'object' && reply !== null && 'error' in reply)
+        call.reject(new Error(String(reply.error)))
+      else call.resolve(wire)
+
+      if (calls.size === 0) {
+        if (idle !== undefined) clearTimeout(idle)
+        idle = setTimeout(() => {
+          idle = undefined
+          if (calls.size > 0 || link.state !== 'open') return
+          const socket = link.socket
+          link = { state: 'closed' }
+          socket.close(1000, 'idle')
+        }, idleMs)
+      }
+    }
+
+    async function dial(): Promise<WebSocket> {
+      const response = await stub.fetch('https://gate-shard/', {
+        headers: { Upgrade: 'websocket' },
+      })
+      const socket = response.webSocket
+      if (!socket)
+        throw new ClosedError(`the gate shard refused the WebSocket with status ${response.status}`)
+
+      socket.accept()
+      socket.binaryType = 'arraybuffer'
+      socket.addEventListener('message', (event) => {
+        try {
+          receive(event.data)
+        } catch (error) {
+          socket.close(1002, 'the gate shard sent a malformed frame')
+          drop(error instanceof Error ? error : new ClosedError(String(error)))
+        }
+      })
+      socket.addEventListener('close', (event) => {
+        if (link.state === 'open' && link.socket === socket)
+          drop(new ClosedError(`the gate shard socket closed with code ${event.code}`))
+      })
+      socket.addEventListener('error', () => {
+        if (link.state === 'open' && link.socket === socket)
+          drop(new ClosedError('the gate shard socket failed'))
+      })
+      return socket
+    }
+
+    async function open(): Promise<WebSocket> {
+      if (link.state === 'open') return link.socket
+      if (link.state === 'opening') return link.opening
+
+      const opening = dial()
+      link = { opening, state: 'opening' }
+      try {
+        const socket = await opening
+        link = { socket, state: 'open' }
+        return socket
+      } catch (error) {
+        link = { state: 'closed' }
+        throw error
+      }
+    }
+
+    async function send(payload: Uint8Array): Promise<Wire> {
+      const socket = await open()
+      if (idle !== undefined) clearTimeout(idle)
+      idle = undefined
+
+      const id = next
+      next = (next + 1) >>> 0
+      const [frame, ...rest] = fragments(payload, { id, messageBytes })
+      if (!frame || rest.length > 0) throw new Error('a gate shard request exceeds one message')
+
+      const reply = new Promise<Wire>((resolve, reject) => {
+        const deadline = setTimeout(() => {
+          if (link.state === 'open' && link.socket === socket) {
+            socket.close(1000, 'unanswered')
+            drop(new ClosedError(`the gate shard did not answer within ${replyMs} ms`))
+          }
+        }, replyMs)
+        calls.set(id, { deadline, parts: [], reject, resolve })
+      })
+      socket.send(frame)
+      return reply
+    }
+
+    function call(wire: Wire): Promise<Wire> {
+      return send(encodeWire(wire))
+    }
+
+    function fitting(wire: Wire): Uint8Array | undefined {
+      const payload = encodeWire(wire)
+      return frameHeaderBytes + payload.length <= messageBytes ? payload : undefined
+    }
+
+    return {
+      async append(request) {
+        const wire = {
+          json: {
+            compaction: request.compaction,
+            epoch: request.epoch,
+            gate: request.gate.length,
+            head: request.head,
+            op: 'append',
+            seq: request.seq,
+            session: sessionJson(request.session),
+          },
+          tail: concat([request.gate, request.chunks]),
+        }
+        const payload = fitting(wire)
+        if (!payload) return stub.append(request)
+
+        const reply = await send(payload)
+        return reply.json as Contracts.GateAppended
+      },
+
+      async chunks(request) {
+        if (request.keys.length === 0) return []
+
+        const wire = {
+          json: {
+            keys: request.keys.map((key) => [key.seq, key.ord]),
+            op: 'chunks',
+            session: sessionJson(request.session),
+          },
+          tail: concat(request.keys.map((key) => key.hash)),
+        }
+        const payload = fitting(wire)
+        if (!payload) return stub.chunks(request)
+
+        const reply = await send(payload)
+        return split(reply.tail, reply.json)
+      },
+
+      async claim(session) {
+        const reply = await call({
+          json: { op: 'claim', session: sessionJson(session) },
+          tail: emptyTail,
+        })
+        return wireHead(reply.json)
+      },
+
+      async live(session) {
+        const reply = await call({
+          json: { op: 'live', session: sessionJson(session) },
+          tail: emptyTail,
+        })
+        const live = record(reply.json, 'live reply')
+        return { gates: split(reply.tail, live.gates), head: wireHead(live.head) }
+      },
+
+      async putTemplate(request) {
+        const wire = {
+          json: { digest: request.digest.length, op: 'putTemplate' },
+          tail: concat([request.digest, request.body]),
+        }
+        const payload = fitting(wire)
+        if (!payload) return stub.putTemplate(request)
+
+        await send(payload)
+      },
+
+      async template(digest) {
+        const reply = await call({ json: { op: 'template' }, tail: digest })
+        return reply.json === true ? reply.tail.slice() : null
+      },
+
+      async tip(session) {
+        const reply = await call({
+          json: { op: 'tip', session: sessionJson(session) },
+          tail: emptyTail,
+        })
+        if (reply.json === null) return null
+
+        const tip = record(reply.json, 'tip reply')
+        if (tip.check !== null && typeof tip.check !== 'string')
+          throw new Error('a gate shard tip holds no check')
+        return { check: tip.check === null ? null : BigInt(tip.check), head: wireHead(tip.head) }
+      },
+    }
+  }
+
+  return {
+    getByName(name) {
+      const known = shards.get(name)
+      if (known) return known
+
+      const created = shard(name)
+      shards.set(name, created)
+      return created
+    },
+  }
+}
+
+export declare namespace connect {
+  type Namespace = { getByName(name: string): Stub }
+
+  type Options = { idleMs: number; messageBytes: number; replyMs: number }
+
+  type ReturnType = Contracts.GateShardHost['namespace']
+}
+
 export function create(options: create.Options): create.ReturnType {
+  const messageBytes = positive(options.messageBytes, 'messageBytes')
+  if (messageBytes <= frameHeaderBytes)
+    throw new Error(`messageBytes must exceed the ${frameHeaderBytes}-byte frame header`)
+
   const policy: Policy = {
     tipsEvery: positive(options.tipsEvery, 'tipsEvery'),
     valueLimit: positive(options.valueLimit ?? Sql.valueLimitBytes, 'valueLimit'),
@@ -482,9 +922,14 @@ export function create(options: create.Options): create.ReturnType {
       if (this.#pending.has(key) || tip.last !== request.head.last)
         return Promise.resolve({ head: head(tip), status: 'fenced' })
 
+      let finish = () => {}
+      const done = new Promise<void>((resolve) => {
+        finish = resolve
+      })
       return new Promise((settle) => {
         this.#pending.set(key, {
           check,
+          done,
           chunks: request.chunks,
           gate: request.gate,
           next: {
@@ -494,17 +939,21 @@ export function create(options: create.Options): create.ReturnType {
           },
           root: request.compaction ? request.seq : tip.root,
           seq: request.seq,
-          settle,
+          settle(appended) {
+            settle(appended)
+            finish()
+          },
           spilled,
         })
         this.#timer ??= setTimeout(() => this.#drain(), options.windowMs)
       })
     }
 
-    chunks(request: Contracts.GateChunks): Uint8Array[] {
+    async chunks(request: Contracts.GateChunks): Promise<Uint8Array[]> {
       if (request.keys.length === 0) return []
 
       const key = checked(request.session)
+      await this.#settled(key)
       const tip = this.#durable(key)
       if (!tip) throw new Error('a chunk row is missing')
 
@@ -533,14 +982,25 @@ export function create(options: create.Options): create.ReturnType {
       })
     }
 
-    claim(session: Contracts.GateSession): Contracts.GateHead {
+    async claim(session: Contracts.GateSession): Promise<Contracts.GateHead> {
       const key = checked(session)
       const owner = this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(statements.enrol, signed(key), session.id)
         return this.#owner(key)
       })
       if (owner !== session.id) throw collides(session)
+
+      await this.#settled(key)
       return head(this.#durable(key) ?? noTip)
+    }
+
+    async fetch(request: Request): Promise<Response> {
+      if (request.headers.get('Upgrade') !== 'websocket')
+        return new Response('a gate shard takes only WebSocket upgrades', { status: 426 })
+
+      const pair = new WebSocketPair()
+      this.ctx.acceptWebSocket(pair[1])
+      return new Response(null, { status: 101, webSocket: pair[0] })
     }
 
     flush(): Contracts.GateFlushed {
@@ -549,8 +1009,9 @@ export function create(options: create.Options): create.ReturnType {
       return drained.flushed
     }
 
-    live(session: Contracts.GateSession): Contracts.GateLive {
+    async live(session: Contracts.GateSession): Promise<Contracts.GateLive> {
       const key = checked(session)
+      await this.#settled(key)
       const tip = this.#durable(key)
       if (!tip) {
         const owner = this.#owner(key)
@@ -590,7 +1051,12 @@ export function create(options: create.Options): create.ReturnType {
       return rows[0] ? bytes(rows[0][0]) : null
     }
 
-    tip(session: Contracts.GateSession): Contracts.GateTip | null {
+    async tip(session: Contracts.GateSession): Promise<Contracts.GateTip | null> {
+      await this.#settled(checked(session))
+      return this.#tipNow(session)
+    }
+
+    #tipNow(session: Contracts.GateSession): Contracts.GateTip | null {
       const key = checked(session)
       const tip = this.#durable(key)
       if (tip) return { check: tip.check, head: head(tip) }
@@ -599,6 +1065,32 @@ export function create(options: create.Options): create.ReturnType {
       if (owner === undefined) return null
       if (owner !== session.id) throw collides(session)
       return { check: null, head: head(noTip) }
+    }
+
+    webSocketClose(socket: WebSocket, code: number, reason: string) {
+      socket.close(code, reason)
+    }
+
+    async webSocketMessage(socket: WebSocket, message: ArrayBuffer | string) {
+      if (typeof message === 'string') {
+        socket.close(1003, 'a gate shard takes binary messages')
+        return
+      }
+
+      const frame = framed(message)
+      if (frame.more) {
+        socket.close(1009, 'a gate shard request arrived in fragments')
+        return
+      }
+
+      const reply = await answer(this, decodeWire(frame.part)).catch((error: unknown) => ({
+        json: { error: error instanceof Error ? error.message : String(error) },
+        tail: emptyTail,
+      }))
+      if (socket.readyState !== WebSocket.OPEN) return
+
+      for (const part of fragments(encodeWire(reply), { id: frame.id, messageBytes }))
+        socket.send(part)
     }
 
     #drain(): { error: unknown } | { flushed: Contracts.GateFlushed } {
@@ -628,7 +1120,7 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     #fenced(session: Contracts.GateSession): Contracts.GateHead {
-      const tip = this.tip(session)
+      const tip = this.#tipNow(session)
       if (!tip) throw new Error('the session was never claimed')
       return tip.head
     }
@@ -639,6 +1131,10 @@ export function create(options: create.Options): create.ReturnType {
       const owner = row.value[0]
       if (typeof owner !== 'string') throw new Error('a session id is not text')
       return owner
+    }
+
+    async #settled(key: bigint) {
+      await this.#pending.get(key)?.done
     }
 
     #warm(): Warm {
@@ -652,6 +1148,7 @@ export function create(options: create.Options): create.ReturnType {
 
 export declare namespace create {
   type Options = {
+    messageBytes: number
     tipsEvery: number
     valueLimit?: number | undefined
     windowMs: number
@@ -661,6 +1158,12 @@ export declare namespace create {
     Shard: new (
       ctx: DurableObjectState,
       env: unknown,
-    ) => DurableObject<unknown> & Contracts.GateShard & { flush(): Contracts.GateFlushed }
+    ) => DurableObject<unknown> &
+      Contracts.GateShard & {
+        fetch(request: Request): Promise<Response>
+        flush(): Contracts.GateFlushed
+        webSocketClose(socket: WebSocket, code: number, reason: string): void
+        webSocketMessage(socket: WebSocket, message: ArrayBuffer | string): Promise<void>
+      }
   }
 }
