@@ -328,6 +328,7 @@ dependencies = [
  "nanocode-durability",
  "nanocode-gatelog",
  "nanocode-gates",
+ "nanocode-log-query-runtime",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-scope",
@@ -869,6 +870,35 @@ name = "nanocode-jpeg"
 version = "0.7.0"
 dependencies = [
  "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-log-query"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-turnlog",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-log-query-runtime"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-log-query",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-turnlog",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

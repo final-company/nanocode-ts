@@ -1659,3 +1659,18 @@ The first turn finishes later: 85.2 to 94.5 ms at 1,000 turns in a new process a
 ## 2026-12-02: pin nanocode 3709710d2
 
 `sdk-revision.json` moves from a8b3fb90e to 3709710d2. The range adds 3709710d2 (a facts-only Claude session holds each synced message once: the history keeps its indexed form with the JSON held and drops the typed copy, while the fold keeps its own), c1b4f12c7 and f86121b29 (turn-log held-chain budgeting and snapshot trial measuring), and 1427105db (the append-only Postgres gate log resumes in one store call), which this package's Durable Object path does not run. No persisted format and no `Cargo.lock` entry changes. Measured with scope-bench harness/h2h/do (gates module built as `scripts/build.mjs` builds it, events off, local workerd 1.20261120.1, 3 interleaved runs, the SDK at a8b3fb90e before and a8b3fb90e plus 3709710d2 after, with pi-durable 1.7.0, medians): linear memory at 200 / 1,000 / 6,400 bench turns 4.00 / 4.00 / 4.06 to 3.75 / 3.75 / 4.06 MiB; prd shape at 200 turns (compaction every 10) 21.44 to 19.69 MiB; linear memory per extra object (8 objects, 200 turns) 3.89 to 3.82 MiB; the V8 heap unchanged. Crash test (`node crash.mjs --arms slim --shapes bench,prd --kinds kill,evict --trials 8 --turns 40`) on this pin: no acknowledged turn lost, no duplicate turn, no side-effecting tool run twice, every turn completed (32 trials). Checks: `npm run check:types`, `cargo clippy --locked --lib --target wasm32-unknown-unknown --profile wasm --no-default-features --features agents` under `--cfg nanocode_claude_only` with `-D warnings`, and the gates module build (9,832,495 bytes).
+
+## 2026-12-02: a cold resume renders with claude::durability::spliced first
+
+`resume` calls `claude::durability::spliced` first and calls `claude::durability::resumed` only when it declines. The two calls sit in separate `#[inline(never)]` functions, so a spliced render runs, and V8 compiles, none of the full path's code. `spliced` writes the request from the gate entries and the template body without the facts rebuild, the typed fold or a serde round trip, and returns the same bytes and headers as `resumed`. Why: V8 compiles wasm functions lazily, and the code a cold render ran was most of its time. A Liftoff trace of one cold reopen after 1,000 bench turns (name-section build, `--trace-wasm-compilation-times`) compiled 483,797 bytes in 1,121 functions (10.3 ms of Liftoff) before, and 184,190 bytes in 363 functions (4.2 ms) after.
+
+Measured with scope-bench harness/h2h/do (tools/coldbench.mjs and tools/twoiso.mjs, bench turn, compaction every 100 turns, local workerd 1.20261120.1, Node 24.11.1, AMD EPYC 4244P, n=15 interleaved, p50 / p90 ms from `/open` to the first model request), 7cb9a7b against this commit, with pi-durable 1.7.0 in the same runs:
+
+| turns | case | pi-durable | 7cb9a7b | this commit |
+|---|---|---|---|---|
+| 1,000 | new workerd process | 28.9 / 30.5 | 25.7 / 27.5 | 15.0 / 16.3 |
+| 6,400 | new workerd process | 29.7 / 31.6 | 27.3 / 28.7 | 16.2 / 17.0 |
+| 1,000 | second isolate in a process that ran the module | 28.1 / 30.5 | 12.4 / 13.4 | 8.8 / 9.2 |
+| 6,400 | second isolate in a process that ran the module | 27.8 / 28.9 | 12.1 / 15.3 | 8.6 / 9.7 |
+
+Every timed reopen adopted the early response. The first turn still ends after pi-durable's in a new process (93.8 to 90.6 ms at 1,000 turns, pi 37.2 ms), because the runtime then compiles its own open and render. Workerd startup is unchanged (64.1 to 64.3 ms, pi 32.0 ms). The crash test (crash.mjs, resume arm, bench and prd, SIGKILL and `ctx.abort()`, 8 trials each) lost no acknowledged turn, duplicated none, ran no side-effecting tool twice and showed no unexplained request difference.

@@ -7,7 +7,7 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    claude::durability::{Resumed, resumed},
+    claude::durability::{Resumed, resumed, spliced},
     gates::{
         Policy, Tools, Window,
         log::{
@@ -195,10 +195,46 @@ enum Outcome {
     Rendered { body: String, headers: String },
 }
 
-fn render(request: Request) -> Result<Outcome, String> {
-    let level = Level::new(LEVEL_MIN).ok_or("the lowest zstd level is not a level")?;
+#[inline(never)]
+fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
     let store: Arc<dyn GateStore> =
         Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+    let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
+    ready(spliced(
+        store,
+        Session::new(request.session_id.clone()),
+        policy,
+        names,
+        &request.request_id,
+        prompt,
+    ))?
+}
+
+#[inline(never)]
+fn full(request: Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
+    let store: Arc<dyn GateStore> =
+        Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+    let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
+    let mut effects = Effects::builtin();
+    for tool in request.tools {
+        if let Some(effect) = tool.effect {
+            effects.insert(tool.name, effect);
+        }
+    }
+    ready(resumed(
+        store,
+        Session::new(request.session_id),
+        policy,
+        None,
+        &HostTools(effects),
+        names,
+        &request.request_id,
+        prompt,
+    ))?
+}
+
+fn render(request: Request) -> Result<Outcome, String> {
+    let level = Level::new(LEVEL_MIN).ok_or("the lowest zstd level is not a level")?;
     let policy = Policy {
         codec: Codec::Zstd {
             level,
@@ -208,24 +244,11 @@ fn render(request: Request) -> Result<Outcome, String> {
         seen: Window::Turns(request.resend_turns),
         thinking: ThinkingRetention::Session,
     };
-    let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
-    let mut effects = Effects::builtin();
-    for tool in request.tools {
-        if let Some(effect) = tool.effect {
-            effects.insert(tool.name, effect);
-        }
-    }
-    let prompt = Prompt::from(request.prompt);
-    let resumed = ready(resumed(
-        store,
-        Session::new(request.session_id),
-        policy,
-        None,
-        &HostTools(effects),
-        names,
-        &request.request_id,
-        &prompt,
-    ))??;
+    let prompt = Prompt::from(request.prompt.clone());
+    let resumed = match lean(&request, policy, &prompt)? {
+        Resumed::Declined(_) => full(request, policy, &prompt)?,
+        rendered @ Resumed::Rendered { .. } => rendered,
+    };
     let (body, headers) = match resumed {
         Resumed::Declined(reason) => return Ok(Outcome::Declined(reason)),
         Resumed::Rendered { body, headers } => (body, headers),
