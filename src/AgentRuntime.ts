@@ -1953,6 +1953,7 @@ async function create(
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
     options.memory_budget !== undefined ||
+    sql.sole_writer !== undefined ||
     options.websocket_message_bytes_max !== undefined ||
     options.blobs
   ) {
@@ -1965,6 +1966,7 @@ async function create(
       memory_budget: options.memory_budget,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
+      sole_writer: sql.sole_writer,
       value_limit: sql.value_limit,
       websocket_message_bytes_max: options.websocket_message_bytes_max,
     })

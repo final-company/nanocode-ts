@@ -64,6 +64,7 @@ export function create(storage: DurableObjectStorage, options: create.Options = 
     },
     row,
     storage,
+    sole_writer: sql.sole_writer,
     timings,
     transaction: sql.transaction,
     value_limit: sql.value_limit,

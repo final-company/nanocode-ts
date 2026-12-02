@@ -23,6 +23,7 @@ export type Observation = {
 }
 
 export type Host = Contracts.SqlHost & {
+  readonly sole_writer: true
   readonly value_limit: number
   readonly storage: Storage
   transaction(
@@ -95,6 +96,7 @@ export function create(storage: Storage, options: create.Options = {}): Host {
         })
       }
     },
+    sole_writer: true,
     value_limit: valueLimit,
   }
 }

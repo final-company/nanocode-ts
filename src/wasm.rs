@@ -649,6 +649,8 @@ enum Command {
         #[serde(default)]
         retain_finished: Option<usize>,
         #[serde(default)]
+        sole_writer: bool,
+        #[serde(default)]
         value_limit: Option<usize>,
         #[serde(default)]
         websocket_message_bytes_max: Option<u64>,
@@ -2479,6 +2481,7 @@ fn execute(command: Command) -> Executed {
             memory_budget,
             restarts,
             retain_finished,
+            sole_writer,
             value_limit,
             websocket_message_bytes_max,
         } => executed(async move {
@@ -2488,6 +2491,7 @@ fn execute(command: Command) -> Executed {
             BLOB_THRESHOLD.set(blob_threshold);
             GATE_LOG.set(gate_log);
             gates::configure_shard(gate_shard);
+            gates::configure_sole_writer(sole_writer);
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);

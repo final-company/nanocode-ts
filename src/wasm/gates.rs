@@ -102,11 +102,16 @@ pub struct Gates {
 
 thread_local! {
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn configure_shard(sharded: bool) {
     SHARDED.set(sharded);
+}
+
+pub fn configure_sole_writer(sole: bool) {
+    SOLE.set(sole);
 }
 
 async fn store() -> Result<SharedGates, StoreError> {
@@ -115,6 +120,8 @@ async fn store() -> Result<SharedGates, StoreError> {
     }
     let opened: SharedGates = if SHARDED.get() {
         Arc::new(HostShards)
+    } else if SOLE.get() {
+        Arc::new(SqlGates::sole(Arc::new(GateWorker::log())).await?)
     } else {
         Arc::new(SqlGates::open(Arc::new(GateWorker::log()), 0).await?)
     };
