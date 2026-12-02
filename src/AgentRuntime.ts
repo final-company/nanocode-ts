@@ -1,9 +1,26 @@
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
+import * as Resume from './internal/Resume.ts'
 import * as Utf8 from './internal/Utf8.ts'
 import * as Timing from './Timing.ts'
 
+type Cold = {
+  config: Record<string, unknown>
+  endpoint: string
+  session_id: string
+  tools: readonly Contracts.HostTool[]
+  used: boolean
+}
+
 type Pending = { resolve(value: unknown): void; reject(reason: unknown): void }
+
+type Speculative = {
+  body: Uint8Array
+  controller: AbortController
+  endpoint: string
+  headers: string
+  response: Promise<Response>
+}
 
 type Upload = { length: number; writer: WritableStreamDefaultWriter<Uint8Array>; written: number }
 
@@ -51,6 +68,9 @@ export type Metrics = {
   root_regions_dropped: number
   root_regions_invalid: number
   root_regions_stale: number
+  resumes_adopted: number
+  resumes_declined: number
+  resumes_missed: number
   model_requests: number
   model_sockets: number
   socket_sends: number
@@ -75,9 +95,13 @@ export async function localEngine(
   type Exports = {
     memory: WebAssembly.Memory
     allocate(length: number): number
+    output_length(): number
     poll(): void
+    resume(pointer: number, length: number): number
   } & Record<Contracts.EngineCall, (id: number, pointer: number, length: number) => void>
   let exports: Exports | undefined
+  let sql: ((statements: Uint8Array) => Uint8Array) | undefined
+  let reply: Uint8Array = new Uint8Array(0)
   const stored = snapshots.get(module) ?? new Map<bigint, Uint8Array>()
   snapshots.set(module, stored)
   const bytes = (pointer: number, length: number) =>
@@ -109,7 +133,17 @@ export async function localEngine(
       stored.set(setup, bytes(pointer, length).slice())
     },
   }
-  const instance = await WebAssembly.instantiate(module, { host: imports })
+  const resume = {
+    sql: (pointer: number, length: number) => {
+      if (!sql) throw new Error('the resume path reads SQL only while it renders')
+      reply = sql(bytes(pointer, length).slice())
+      return reply.byteLength
+    },
+    sql_read: (pointer: number) => {
+      bytes(pointer, reply.byteLength).set(reply)
+    },
+  }
+  const instance = await WebAssembly.instantiate(module, { host: imports, resume })
   const wasm = instance.exports as unknown as Exports
   exports = wasm
   return {
@@ -123,6 +157,18 @@ export async function localEngine(
         wasm[call](id, pointer, length)
       }
       wasm.poll()
+    },
+    resume(input, read) {
+      sql = read
+      try {
+        const pointer = wasm.allocate(input.byteLength)
+        new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+        const at = wasm.resume(pointer, input.byteLength)
+        return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
+      } finally {
+        sql = undefined
+        reply = new Uint8Array(0)
+      }
     },
   }
 }
@@ -182,6 +228,9 @@ async function create(
     subscription: boolean
     opened: boolean
     queries: Map<number, string>
+    cold: Cold | undefined
+    speculative: Speculative | undefined
+    warming: Promise<void> | undefined
   } = {
     runtimeId: Contracts.sessionUuid(),
     startedAt: Date.now(),
@@ -225,6 +274,9 @@ async function create(
       root_regions_dropped: 0,
       root_regions_invalid: 0,
       root_regions_stale: 0,
+      resumes_adopted: 0,
+      resumes_declined: 0,
+      resumes_missed: 0,
       model_requests: 0,
       model_sockets: 0,
       socket_sends: 0,
@@ -260,9 +312,13 @@ async function create(
     subscription: false,
     opened: false,
     queries: new Map<number, string>(),
+    cold: undefined,
+    speculative: undefined,
+    warming: undefined,
   }
   state.sql = sql
   state.options = options
+  const hostOptions = options
   const internal = {
     async shutdown(): Promise<void> {
       state.counters.disposals++
@@ -426,21 +482,35 @@ async function create(
               { once: true },
             )
           let response: Response
+          const speculative = state.speculative
+          state.speculative = undefined
           try {
-            response = await state.options.dispatch(
-              {
-                provider: request.provider,
-                endpoint: request.endpoint,
-                method: request.method ?? 'POST',
-                headers: request.headers,
-                body,
-                length: body instanceof Uint8Array ? body.byteLength : request.length,
-                origin: request.origin ?? null,
-                subagent: request.subagent ?? null,
-              },
-              controller.signal,
-              timing,
-            )
+            const sent =
+              speculative === undefined
+                ? body
+                : body instanceof Uint8Array
+                  ? body
+                  : await internal.collect(body, request.length)
+            const adopted =
+              speculative === undefined
+                ? undefined
+                : await internal.adopt(speculative, request, sent as Uint8Array, controller.signal)
+            response =
+              adopted ??
+              (await state.options.dispatch(
+                {
+                  provider: request.provider,
+                  endpoint: request.endpoint,
+                  method: request.method ?? 'POST',
+                  headers: request.headers,
+                  body: sent,
+                  length: sent instanceof Uint8Array ? sent.byteLength : request.length,
+                  origin: request.origin ?? null,
+                  subagent: request.subagent ?? null,
+                },
+                controller.signal,
+                timing,
+              ))
           } catch (error) {
             const failure = upload === undefined ? undefined : state.uploadFailures.get(upload)
             if (upload !== undefined) {
@@ -1212,7 +1282,172 @@ async function create(
       else internal.enter('complete', id, ...internal.write(reply))
     },
 
-    command(op: string, fields: object): Promise<unknown> {
+    async command(op: string, fields: object): Promise<unknown> {
+      if (state.cold) await internal.warm()
+      return internal.send(op, fields)
+    },
+
+    async speculate(
+      cold: Cold,
+      input: {
+        images?: string[]
+        instruction_revision?: number
+        prompt: string
+        request_id: string
+      },
+    ): Promise<void> {
+      cold.used = true
+      const dispatch = state.options.dispatch
+      const engine = state.engine
+      const resend = hostOptions.log_retained_turns
+      if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
+      if (input.instruction_revision !== undefined) return
+      const started = performance.now()
+      const rendered = (() => {
+        try {
+          return Resume.render(engine, {
+            request: {
+              prompt: input.prompt,
+              request_id: input.request_id,
+              resend_turns: resend,
+              session_id: cold.session_id,
+              tools: cold.tools.map((tool) => ({ effect: tool.effect, name: tool.name })),
+            },
+            sql: state.sql,
+          })
+        } catch (error) {
+          return { kind: 'declined' as const, reason: String(error) }
+        }
+      })()
+      state.timings.record('resume.render', performance.now() - started)
+      if (rendered.kind === 'declined') {
+        state.counters.resumes_declined++
+        return
+      }
+
+      const controller = new AbortController()
+      const timing: Contracts.RuntimeTiming = {
+        runtime_id: state.runtimeId,
+        dispatch_id: 0,
+        origin: URL.parse(cold.endpoint)?.origin,
+        provider: 'claude',
+        started_ms: internal.elapsed(),
+        body_read_wait_ms: 0,
+        body_reads: 0,
+        bytes: 0,
+        max_chunk_gap_ms: 0,
+      }
+      const response = dispatch(
+        {
+          provider: 'claude',
+          endpoint: cold.endpoint,
+          method: 'POST',
+          headers: rendered.headers,
+          body: rendered.body,
+          length: rendered.body.byteLength,
+          origin: null,
+          subagent: null,
+        },
+        controller.signal,
+        timing,
+      )
+      response.catch(() => undefined)
+      state.speculative = {
+        body: rendered.body,
+        controller,
+        endpoint: cold.endpoint,
+        headers: JSON.stringify(rendered.headers),
+        response,
+      }
+      await response.then(
+        () => undefined,
+        () => undefined,
+      )
+    },
+
+    async adopt(
+      speculative: Speculative,
+      request: {
+        endpoint: string
+        headers: [string, string][]
+        method?: string
+        provider?: string | null
+      },
+      body: Uint8Array,
+      signal: AbortSignal,
+    ): Promise<Response | undefined> {
+      const same =
+        request.provider === 'claude' &&
+        (request.method ?? 'POST') === 'POST' &&
+        request.endpoint === speculative.endpoint &&
+        JSON.stringify(request.headers) === speculative.headers &&
+        body.byteLength === speculative.body.byteLength &&
+        body.every((byte, index) => byte === speculative.body[index])
+      if (!same) {
+        speculative.controller.abort()
+        state.counters.resumes_missed++
+        return undefined
+      }
+      signal.addEventListener('abort', () => speculative.controller.abort(), { once: true })
+      state.counters.resumes_adopted++
+      return await speculative.response
+    },
+
+    async collect(stream: ReadableStream<Uint8Array>, length: number): Promise<Uint8Array> {
+      const out = new Uint8Array(length)
+      let offset = 0
+      for await (const chunk of stream) {
+        out.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      if (offset !== length) throw new Error(`request body ended at ${offset} of ${length} bytes`)
+      return out
+    },
+
+    async instantiate(): Promise<void> {
+      const started = performance.now()
+      state.engine = await (hostOptions.engine ?? localEngine)(module, internal.engineHost())
+      state.timings.record('wasm.instantiate', performance.now() - started)
+    },
+
+    async init(config: Record<string, unknown>): Promise<void> {
+      try {
+        const started = performance.now()
+        const opened = (await internal.send('init', { config })) as {
+          attached_hands?: string[]
+          mcp_unavailable?: string[]
+          rejected?: { error: string; kind: string }
+        }
+        if (opened.rejected)
+          throw new Contracts.HostFailureError(opened.rejected.error, opened.rejected.kind, true)
+        for (const connection of opened.attached_hands ?? []) state.attached.add(connection)
+        state.mcpUnavailable = opened.mcp_unavailable ?? []
+        state.timings.record('sdk.open', performance.now() - started)
+      } catch (error) {
+        internal.terminate(error)
+        throw error
+      }
+      state.counters.initializations++
+    },
+
+    warm(): Promise<void> {
+      state.warming ??= (async () => {
+        const cold = state.cold
+        try {
+          await configure(internal, sql, hostOptions)
+          if (cold) await internal.init(cold.config)
+          state.cold = undefined
+        } catch (error) {
+          state.speculative?.controller.abort()
+          state.speculative = undefined
+          internal.fail(error)
+          throw error
+        }
+      })()
+      return state.warming
+    },
+
+    send(op: string, fields: object): Promise<unknown> {
       if (state.stopped)
         return Promise.reject(state.failure ?? new Error('agent runtime is closed'))
       const id = ++state.nextCommand
@@ -1254,6 +1489,8 @@ async function create(
       if (state.stopped) return
       state.stopped = true
       state.engine?.close?.()
+      state.speculative?.controller.abort()
+      state.speculative = undefined
       const cancellations = [...state.inflight.values()]
       state.counters.host_cancellations += cancellations.length
       state.inflight.clear()
@@ -1466,41 +1703,47 @@ async function create(
       state.hands = config.hands ?? false
       state.remote = config.remote ?? false
       state.subscription = config.subscription
-      try {
-        const initStarted = performance.now()
-        const opened = (await internal.command('init', {
-          config: {
-            ...config,
-            runtime_id: state.runtimeId,
-            started_ms: state.started,
-            provider: config.provider ?? 'claude',
-            remote: state.remote,
-            hands: state.hands,
-            code_mode: config.code_mode,
-            event_coalesce_ms: config.event_coalesce_ms ?? 0,
-            tools: config.tools ?? [],
-          },
-        })) as {
-          attached_hands?: string[]
-          mcp_unavailable?: string[]
-          rejected?: { error: string; kind: string }
-        }
-        if (opened.rejected)
-          throw new Contracts.HostFailureError(opened.rejected.error, opened.rejected.kind, true)
-        for (const connection of opened.attached_hands ?? []) state.attached.add(connection)
-        state.mcpUnavailable = opened.mcp_unavailable ?? []
-        state.timings.record('sdk.open', performance.now() - initStarted)
-      } catch (error) {
-        internal.terminate(error)
-        throw error
+      const init = {
+        ...config,
+        runtime_id: state.runtimeId,
+        started_ms: state.started,
+        provider: config.provider ?? 'claude',
+        remote: state.remote,
+        hands: state.hands,
+        code_mode: config.code_mode,
+        event_coalesce_ms: config.event_coalesce_ms ?? 0,
+        tools: config.tools ?? [],
       }
-      state.counters.initializations++
+      const resumable =
+        hostOptions.resume === true &&
+        hostOptions.gate_log === true &&
+        hostOptions.gate_shard === undefined &&
+        init.provider === 'claude' &&
+        init.code_mode === false &&
+        !init.subscription &&
+        !init.hands &&
+        !init.remote &&
+        !init.gateway &&
+        !init.root_region &&
+        !init.mcp_servers?.length
+      if (resumable && state.warming === undefined) {
+        state.cold = {
+          config: init,
+          endpoint: config.endpoint,
+          session_id: config.session_id,
+          tools: init.tools,
+          used: false,
+        }
+        return
+      }
+      await internal.warm()
+      await internal.init(init)
     },
 
     get metrics(): Readonly<Metrics> {
       return {
         ...state.counters,
-        wasm_memory_bytes: state.engine.memoryBytes,
+        wasm_memory_bytes: state.engine?.memoryBytes ?? 0,
         timing: {
           runtime_id: state.runtimeId,
           started_at: state.startedAt,
@@ -1525,7 +1768,7 @@ async function create(
     },
 
     get memoryBytes(): number {
-      return state.engine.memoryBytes
+      return state.engine?.memoryBytes ?? 0
     },
 
     get connected(): boolean {
@@ -1545,6 +1788,7 @@ async function create(
         metadata: unknown
       },
     ): Promise<Contracts.Submitted> {
+      if (state.cold && !state.cold.used) await internal.speculate(state.cold, input)
       return (await internal.command('submit', { scope, ...input })) as Contracts.Submitted
     },
 
@@ -1943,9 +2187,17 @@ async function create(
   if (shards !== undefined && (!Number.isSafeInteger(shards) || shards <= 0))
     throw new Error('gate_shard.shards must be a positive integer')
 
-  const instantiateStarted = performance.now()
-  state.engine = await (options.engine ?? localEngine)(module, internal.engineHost())
-  state.timings.record('wasm.instantiate', performance.now() - instantiateStarted)
+  await internal.instantiate()
+  if (!options.resume || !options.gate_log) await internal.warm()
+
+  return self
+}
+
+async function configure(
+  internal: { send(op: string, fields: object): Promise<unknown> },
+  sql: Contracts.SqlHost,
+  options: Contracts.HostOptions,
+) {
   if (
     sql.value_limit !== undefined ||
     options.gate_log !== undefined ||
@@ -1959,7 +2211,7 @@ async function create(
     options.websocket_message_bytes_max !== undefined ||
     options.blobs
   ) {
-    await internal.command('configure', {
+    await internal.send('configure', {
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,
@@ -1975,9 +2227,8 @@ async function create(
       websocket_message_bytes_max: options.websocket_message_bytes_max,
     })
   }
-
-  return self
 }
+
 export async function instantiate(
   module: WebAssembly.Module,
   sql: Contracts.SqlHost,

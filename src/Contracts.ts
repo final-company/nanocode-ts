@@ -492,6 +492,7 @@ export type Engine = {
     fill: ((target: Uint8Array) => void) | null,
   ): void
   close?(): void
+  resume?(input: Uint8Array, sql: (statements: Uint8Array) => Uint8Array): Uint8Array
 }
 
 export type EngineFactory = (module: WebAssembly.Module, host: EngineHost) => Promise<Engine>
@@ -557,6 +558,7 @@ export type HostOptions = {
   memory_budget?: number
   live?(events: LoggedEvent[]): void
   published?(events: LoggedEvent[], bytes: number[]): void
+  resume?: boolean
   wake?(): void
   websocket_message_bytes_max?: number
 }
