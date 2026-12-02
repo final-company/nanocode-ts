@@ -495,6 +495,57 @@ export type Engine = {
 
 export type EngineFactory = (module: WebAssembly.Module, host: EngineHost) => Promise<Engine>
 
+export type GateAppend = {
+  chunks: Uint8Array
+  compaction: boolean
+  epoch: number
+  gate: Uint8Array
+  head: GateHead
+  seq: number
+  session: GateSession
+}
+
+export type GateAppended =
+  | { head: GateHead; status: 'committed' | 'fenced' }
+  | { error: string; status: 'uncertain' }
+
+export type GateChunkKey = { hash: Uint8Array; ord: number; seq: number }
+
+export type GateChunks = { keys: readonly GateChunkKey[]; session: GateSession }
+
+export type GateFlushed = {
+  bytes: number
+  frames: number
+  rows: number
+  spilled: number
+  tips: number
+}
+
+export type GateHead = { epoch: number; last: number; root: number }
+
+export type GateLive = { gates: readonly Uint8Array[]; head: GateHead }
+
+export type GateSession = { id: string; key: bigint }
+
+export type GateShard = {
+  append(request: GateAppend): Promise<GateAppended>
+  chunks(request: GateChunks): readonly Uint8Array[] | Promise<readonly Uint8Array[]>
+  claim(session: GateSession): GateHead | Promise<GateHead>
+  live(session: GateSession): GateLive | Promise<GateLive>
+  putTemplate(request: GateTemplate): void | Promise<void>
+  template(digest: Uint8Array): Uint8Array | null | Promise<Uint8Array | null>
+  tip(session: GateSession): GateTip | null | Promise<GateTip | null>
+}
+
+export type GateShardHost = {
+  namespace: { getByName(name: string): GateShard }
+  shards: number
+}
+
+export type GateTemplate = { body: Uint8Array; digest: Uint8Array }
+
+export type GateTip = { check: bigint | null; head: GateHead }
+
 export type HostOptions = {
   blobs?: BlobHost
   engine?: EngineFactory

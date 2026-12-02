@@ -50,6 +50,10 @@
       "types": "./dist/cloudflare/index.d.ts",
       "default": "./dist/cloudflare/index.js"
     },
+    "./cloudflare/gate-shard": {
+      "types": "./dist/cloudflare/GateShard.d.ts",
+      "default": "./dist/cloudflare/GateShard.js"
+    },
     "./cloudflare/transport": {
       "types": "./dist/cloudflare/Transport.d.ts",
       "default": "./dist/cloudflare/Transport.js"

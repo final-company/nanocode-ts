@@ -1,5 +1,6 @@
 export * as App from './App.ts'
 export * as Forward from './Forward.ts'
+export * as GateShard from './GateShard.ts'
 export * as Gateway from './Gateway.ts'
 export * as Limit from './Limit.ts'
 export * as Listings from './Listings.ts'
