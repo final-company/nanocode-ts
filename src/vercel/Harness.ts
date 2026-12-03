@@ -87,7 +87,7 @@ type Counts = {
 
 type Gates = { retained_turns: number }
 
-type Rotating = { due(): boolean; hold?: Journal.Hold | undefined }
+type Rotating = { due(): boolean; hold?: Journal.Hold | undefined; key: string }
 
 type Layout = { gates: Gates; migrating: boolean }
 
@@ -310,7 +310,7 @@ export function create(options: create.Options = {}): create.ReturnType {
     arrived: Promise<void> | undefined,
     warm: Warm | undefined,
     settled: () => Promise<void>,
-    rotating: Rotating = { due: () => false },
+    rotating: Rotating = { due: () => false, key: rotateKey },
   ): Promise<Warm | undefined> {
     const opening = performance.now()
     const channel = (ctx.config as { hand?: unknown } | undefined)?.hand
@@ -608,7 +608,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           seen = hints.count
           await ctx.refresh()
         }
-        if (rotatedAway(ctx.state())) return undefined
+        if (rotatedAway(ctx.state(), rotating.key)) return undefined
         const pending = waiting(ctx.state()).filter((submission) => !placed.has(submission.id))
         let thinking =
           pending[0] && effort(ctx.state(), { before: pending[0].id, initial: session.thinking })
@@ -767,11 +767,17 @@ export function create(options: create.Options = {}): create.ReturnType {
       const warm =
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
       const arrived = warm ? arrival(ctx, warm) : undefined
-      const rotating = ctx.state().effects.get(rotateKey)?.status
+      const rotateAt = await rotationKey(ctx)
+      const rotating = ctx.state().effects.get(rotateAt)?.status
       if (rotating === 'completed' && gateLog.rotate)
-        await rotate(ctx, gateLog.rotate, undefined, undefined)
+        await rotate(ctx, {
+          rotation: gateLog.rotate,
+          session: undefined,
+          hold: undefined,
+          key: rotateAt,
+        })
       if (
-        rotatedAway(ctx.state()) ||
+        rotatedAway(ctx.state(), rotateAt) ||
         (rotating !== 'pending' &&
           !arrived &&
           isIdle(ctx.state(), { batches: Journal.count(ctx.state()) }))
@@ -920,6 +926,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         if (rotated && !(await adopt(ctx, journal, rotation, rotated, handoffs, options.replicas)))
           return
         const rotating: Rotating = {
+          key: rotateAt,
           due: () =>
             rotation !== undefined &&
             layout.gates !== undefined &&
@@ -966,7 +973,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             handoff.retained = undefined
             handoffs.keep(handoff)
           }
-          await rotate(ctx, rotation, session, rotating.hold)
+          await rotate(ctx, { rotation, session, hold: rotating.hold, key: rotateAt })
           return
         }
         if (served && waiting(ctx.state()).length === 0 && journal.idle) return
@@ -983,7 +990,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         const owned = ran ? kept : reusable
         const retain = !moved && (outcome === 'settled' || outcome === 'idle') ? owned : undefined
         journal.close({ retain })
-        if (moved || rotatedAway(ctx.state())) {
+        if (moved || rotatedAway(ctx.state(), rotateAt)) {
           const dropped = options.replicas?.take(ctx.runId)
           dropped?.retained?.dispose()
           dropped?.sql.close()
@@ -1182,8 +1189,10 @@ async function adopt(
 
   const sessions = rotation.sessions()
   const previous = await sessions.inspect(rotated.from)
-  const named = previous.effects.get(rotateKey)
-  if (named?.status !== 'completed' || named.output !== ctx.runId) return false
+  if (
+    !rotations(previous).some((named) => named.status === 'completed' && named.output === ctx.runId)
+  )
+    return false
 
   if (seeding) {
     const { replica } = Journal.open(previous, {
@@ -1232,15 +1241,11 @@ async function forward(
     )
 }
 
-async function rotate(
-  ctx: DriveContext,
-  rotation: Rotate,
-  session: Session | undefined,
-  hold: Journal.Hold | undefined,
-): Promise<void> {
+async function rotate(ctx: DriveContext, options: rotate.Options): Promise<void> {
+  const { hold, key, rotation, session } = options
   const sessions = rotation.sessions()
   const successor = (await ctx.effect(
-    rotateKey,
+    key,
     { name: rotateKey, replay: 'safe', input: {} },
     async () => {
       if (!session) throw new Error(`nanocode: ${ctx.runId} has no session to rotate`)
@@ -1284,8 +1289,39 @@ function hintCounter(): { readonly count: number; listener(hint: { eventType: st
   }
 }
 
-function rotatedAway(state: SessionState): boolean {
-  const status = state.effects.get(rotateKey)?.status
+declare namespace rotate {
+  type Options = {
+    hold: Journal.Hold | undefined
+    key: string
+    rotation: Rotate
+    session: Session | undefined
+  }
+}
+
+const rotationAttempt = (n: number) => (n === 0 ? rotateKey : `${rotateKey}:${n}`)
+
+function rotations(state: SessionState): SessionState['effectOrder'] {
+  const found: SessionState['effectOrder'][number][] = []
+  for (let n = 0; state.effects.has(rotationAttempt(n)); n++)
+    found.push(state.effects.get(rotationAttempt(n))!)
+  return found
+}
+
+async function rotationKey(ctx: DriveContext): Promise<string> {
+  const state = ctx.state()
+  const attempts = rotations(state)
+  const last = attempts.at(-1)
+  const key = rotationAttempt(Math.max(0, attempts.length - 1))
+  if (last?.status !== 'running' || (last.startedEpoch ?? 0) >= state.epoch) return key
+
+  const step = await ctx.world.steps.get(ctx.runId, last.stepId, { resolveData: 'none' })
+  return step.status === 'completed' || step.status === 'failed'
+    ? rotationAttempt(attempts.length)
+    : key
+}
+
+function rotatedAway(state: SessionState, key: string): boolean {
+  const status = state.effects.get(key)?.status
   return status === 'running' || status === 'completed'
 }
 

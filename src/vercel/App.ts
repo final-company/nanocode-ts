@@ -137,6 +137,8 @@ function command(body: Body): Harness.SubagentCommand | string {
   }
 }
 
+const movedErrors = new Set(['HookNotFoundError', 'RunExpiredError'])
+
 type Sending = {
   fresh: boolean
   kind: string
@@ -241,7 +243,7 @@ export function create(options: create.Options) {
         try {
           return await agent.sessions.send(run, ...rest)
         } catch (error) {
-          if ((error as Error | undefined)?.name !== 'HookNotFoundError') throw error
+          if (!movedErrors.has((error as Error | undefined)?.name ?? '')) throw error
           const next = await head(run)
           if (next === run) throw error
           run = next
