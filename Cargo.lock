@@ -347,6 +347,7 @@ dependencies = [
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-platform",
+ "nanocode-process-contracts",
  "nanocode-scope",
  "nanocode-subagents",
  "nanocode-sync",
@@ -364,6 +365,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability",
+ "nanocode-gates",
  "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-tool-contracts",
