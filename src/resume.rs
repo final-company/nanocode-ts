@@ -7,12 +7,12 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    claude::durability::{Resumed, resumed, spliced_session},
+    claude::durability::{Resumed, resumed, spliced},
     gates::{
-        GateSession, Policy, Tools, Window,
+        Policy, Tools, Window,
         log::{
-            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, LiveContext,
-            Session, SqlGates, ThinkingRetention,
+            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, Session, SqlGates,
+            ThinkingRetention,
         },
     },
     turnlog::{EffectClass, Effects},
@@ -199,21 +199,15 @@ enum Outcome {
 fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
     let store: Arc<dyn GateStore> =
         Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
-    let session = Session::new(request.session_id.clone());
-    let gates = ready(GateSession::read(store, session, policy))
-        .and_then(|result| result.map_err(|error| format!("{error:?}")))?;
-    let live = gates.live().map_err(|error| format!("{error:?}"))?.clone();
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
-    let result = ready(spliced_session(
-        gates,
+    ready(spliced(
+        store,
+        Session::new(request.session_id.clone()),
+        policy,
         names,
         &request.request_id,
         prompt,
-    ))??;
-    if matches!(result, Resumed::Rendered { .. }) {
-        RESUMED.with_borrow_mut(|cached| *cached = Some(live));
-    }
-    Ok(result)
+    ))?
 }
 
 #[inline(never)]
@@ -271,11 +265,6 @@ fn render(request: Request) -> Result<Outcome, String> {
 
 thread_local! {
     static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    static RESUMED: std::cell::RefCell<Option<LiveContext>> = const { std::cell::RefCell::new(None) };
-}
-
-pub fn take_resumed() -> Option<LiveContext> {
-    RESUMED.with_borrow_mut(|cached| cached.take())
 }
 
 #[unsafe(no_mangle)]
