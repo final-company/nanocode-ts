@@ -280,6 +280,10 @@ export function create(retained: () => number, retainedBytes: () => number) {
       }
     },
 
+    listening(): boolean {
+      return state.listeners.size > 0
+    },
+
     async wait(milliseconds: number, version = state.revision): Promise<void> {
       if (version !== state.revision) return
       let finish!: () => void

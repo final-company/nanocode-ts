@@ -14,6 +14,7 @@
     "src/cloudflare/Forward.ts",
     "src/cloudflare/GateShard.ts",
     "src/cloudflare/Gateway.ts",
+    "src/cloudflare/Handoff.ts",
     "src/cloudflare/index.ts",
     "src/cloudflare/internal/**",
     "src/cloudflare/Limit.ts",
