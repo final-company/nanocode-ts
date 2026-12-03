@@ -6,7 +6,13 @@ import {
   type SyncFileSystem,
 } from '../../FileSystem.ts'
 import { encode, parentOf } from '../Fs.ts'
+import * as Bio from './bio.ts'
+import * as Crypto from './crypto.ts'
+import * as Extra from './extra.ts'
+import * as Gemmi from './gemmi.ts'
+import * as Lxml from './lxml.ts'
 import * as Pytest from './pytest.ts'
+import * as Shapely from './shapely.ts'
 
 export const sitePackages = '/usr/local/lib/python3.14/site-packages'
 
@@ -25,6 +31,44 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     name: 'pytest',
     summary: 'Embedded pytest test runner with --ctrf support',
     version: '9.1.1',
+  },
+  {
+    aliases: ['pycryptodome', 'pycryptodomex'],
+    files: Crypto.files,
+    name: 'cryptography',
+    summary: 'Embedded pure-Python cryptography and PyCryptodome (Crypto) primitives',
+    version: '44.0.0',
+  },
+  {
+    files: Lxml.files,
+    name: 'lxml',
+    summary: 'Embedded lxml.etree and lxml.html over stdlib XML/HTML parsers',
+    version: '5.4.0',
+  },
+  {
+    files: Bio.files,
+    name: 'biopython',
+    summary: 'Embedded Bio.PDB, Bio.Seq, Bio.SeqIO, Bio.SeqUtils and Bio.Align',
+    version: '1.85',
+  },
+  {
+    files: Shapely.files,
+    name: 'shapely',
+    summary: 'Embedded 2D computational geometry (Point, LineString, Polygon, STRtree)',
+    version: '2.1.2',
+  },
+  {
+    files: Gemmi.files,
+    name: 'gemmi',
+    summary: 'Embedded CIF reader and crystallographic unit cell symmetry expander',
+    version: '0.7.5',
+  },
+  {
+    aliases: ['statsmodels'],
+    files: Extra.files,
+    name: 'pypdfium2',
+    summary: 'Embedded pypdfium2 stub and statsmodels.stats.multitest',
+    version: '4.30.0',
   },
 ]
 

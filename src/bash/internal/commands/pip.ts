@@ -40,13 +40,10 @@ const alternatives: Record<string, string> = {
 }
 
 const nativePackages: Record<string, string> = {
-  cryptography: 'cryptography',
-  lxml: 'lxml',
   polars: 'polars',
   pyarrow: 'pyarrow',
   scipy: 'scipy',
   sklearn: 'scikit-learn',
-  statsmodels: 'statsmodels',
 }
 
 export function unsupportedImport(module: string): string | undefined {
