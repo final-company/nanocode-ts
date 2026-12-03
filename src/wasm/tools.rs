@@ -68,6 +68,7 @@ impl HostTool {
 pub fn tools(definitions: Vec<HostTool>) -> impl Iterator<Item = Arc<dyn Tool>> {
     let bridge: Arc<dyn FunctionHandler> = Arc::new(Bridge);
     definitions.into_iter().map(move |tool| {
+        #[cfg(not(nanocode_gates_only))]
         if tool.wire {
             return Arc::new(super::children::WireTool::new(
                 tool.name,
@@ -84,6 +85,6 @@ pub fn tools(definitions: Vec<HostTool>) -> impl Iterator<Item = Arc<dyn Tool>> 
             )
             .parallel_tool_calls(true)
             .content_results(tool.content),
-        )
+        ) as Arc<dyn Tool>
     })
 }

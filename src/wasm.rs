@@ -4,6 +4,7 @@ mod branch;
 mod bridge;
 #[cfg(feature = "full")]
 mod cells;
+#[cfg(not(nanocode_gates_only))]
 mod children;
 mod events;
 mod gates;
@@ -2121,10 +2122,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             ),
         );
     }
+    #[cfg(not(nanocode_gates_only))]
+    {
     if !config.subagents.unwrap_or(true) {
         builder = builder.without_subagents();
     } else if config.remote_children {
         builder = builder.child_host(children::HostChildren);
+    }
     }
     builder = builder
         .workspace(config.workspace.as_deref().unwrap_or("/"))
