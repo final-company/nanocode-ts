@@ -179,6 +179,7 @@ export function create(options: create.Options) {
     directDriveMs,
     deadlineMarginMs,
     defaultSelection: chosenDefault,
+    gateLog,
     hands: chosenHands,
     plans: planOptions,
     payers: chosenPayers,
@@ -214,6 +215,16 @@ export function create(options: create.Options) {
     model: defaultSelection.model,
     thinking: defaultSelection.thinking,
     durability,
+    ...(gateLog
+      ? {
+          gateLog: {
+            retainedTurns: gateLog.retainedTurns,
+            ...(gateLog.rotate
+              ? { rotate: { events: gateLog.rotate.events, sessions: () => agent.sessions } }
+              : {}),
+          },
+        }
+      : {}),
     ...(replicas ? { replicas } : {}),
     ...(warmDriveMs ? { warmed: (id: string) => warming.get(id) } : {}),
   })
@@ -224,7 +235,24 @@ export function create(options: create.Options) {
     ...(directDriveMs ? { directDriveMs } : {}),
     ...(deadlineMarginMs ? { deadlineMarginMs } : {}),
   })
-  const sessions = agent.sessions
+  const rotating = gateLog?.rotate !== undefined
+  const head = async (id: string) => (rotating ? Harness.head(await getWorld(), id) : id)
+  const sessions: typeof agent.sessions = {
+    ...agent.sessions,
+    inspect: async (id) => agent.sessions.inspect(await head(id)),
+    async send(id, ...rest) {
+      for (let run = await head(id); ; ) {
+        try {
+          return await agent.sessions.send(run, ...rest)
+        } catch (error) {
+          if (!rotating || (error as Error | undefined)?.name !== 'HookNotFoundError') throw error
+          const next = await head(run)
+          if (next === run) throw error
+          run = next
+        }
+      }
+    },
+  }
   const turns =
     drive === 'queue'
       ? undefined
@@ -254,7 +282,7 @@ export function create(options: create.Options) {
       start: () =>
         sessions.start({ config: { durability: kernel === 'on' ? 'run-ahead' : 'strict' } }),
       send: (id, text, kind) => sessions.send(id, text, kind),
-      inspect: (id) => sessions.inspect(id),
+      inspect: (id) => agent.sessions.inspect(id),
       liveEnd: (id) => {
         const current = sending.getStore()
         if (current && !current.sent) {
@@ -263,7 +291,7 @@ export function create(options: create.Options) {
         }
         return current?.fresh ? Promise.resolve(0) : sessions.liveEnd(id)
       },
-      liveEntries: (id, entries) => sessions.liveEntries(id, entries),
+      liveEntries: (id, entries) => agent.sessions.liveEntries(id, entries),
     },
     {
       ...(authorize ? { authorize } : {}),
@@ -304,7 +332,7 @@ export function create(options: create.Options) {
   const handRoutes = Hands.route({
     world: getWorld,
     owns: async (sessionId, channel) =>
-      ((await agent.sessions.inspect(sessionId)).config as { hand?: unknown } | undefined)?.hand ===
+      ((await sessions.inspect(sessionId)).config as { hand?: unknown } | undefined)?.hand ===
       channel,
     ...(hands && hands.holdMs ? { holdMs: hands.holdMs } : {}),
     ...(hands && hands.maxFrameBytes ? { maxFrameBytes: hands.maxFrameBytes } : {}),
@@ -394,7 +422,7 @@ export function create(options: create.Options) {
     if (!sessionId) return Response.json({ error: 'sessionId is required' }, { status: 400 })
     if (harness.workspace === false)
       return Response.json({ error: 'this deployment has no workspace' }, { status: 404 })
-    const state = await agent.sessions.inspect(sessionId).catch(() => undefined)
+    const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
     const journal = Journal.read(state, replicas)
     try {
@@ -423,7 +451,7 @@ export function create(options: create.Options) {
   const subagents = async (request: Request, sessionId: string): Promise<Response> => {
     const refused = await admit(request)
     if (refused) return refused
-    const state = await agent.sessions.inspect(sessionId).catch(() => undefined)
+    const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
     if ((state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined)?.gates)
       return Response.json(
@@ -467,17 +495,15 @@ export function create(options: create.Options) {
     const refused = await admit(request)
     if (refused) return refused
     const sessionId = body.sessionId
-    if (!(await agent.sessions.inspect(sessionId).catch(() => undefined)))
+    if (!(await sessions.inspect(sessionId).catch(() => undefined)))
       return Response.json({ error: 'no such session' }, { status: 404 })
-    const submission = await agent.sessions.send(
+    const submission = await sessions.send(
       sessionId,
       Harness.subagentText + JSON.stringify(parsed),
       'steer',
     )
     while (!request.signal.aborted) {
-      const effect = (await agent.sessions.inspect(sessionId)).effects.get(
-        `nanocode.place:${submission}`,
-      )
+      const effect = (await sessions.inspect(sessionId)).effects.get(`nanocode.place:${submission}`)
       if (effect?.status === 'completed') {
         const outcome = effect.output as Harness.SubagentOutcome
         if ('ok' in outcome)
@@ -514,19 +540,26 @@ export function create(options: create.Options) {
       const refused = await admit(request)
       if (refused) return refused
       return Response.json(
-        await Hands.listing(await getWorld(), { runId: params.get('sessionId')! }),
+        await Hands.listing(await getWorld(), { runId: await head(params.get('sessionId')!) }),
         { headers: { 'cache-control': 'no-store' } },
       )
     }
     if (streamsHands && params.has('hand')) return handRoutes.GET(request)
     if (params.get('cursor') === Transport.firstCursor && params.get('sessionId')) {
-      const state = await agent.sessions.inspect(params.get('sessionId')!).catch(() => undefined)
+      const state = await sessions.inspect(params.get('sessionId')!).catch(() => undefined)
       if (state && !state.submissions.length)
         return new Response('event: end\ndata: {}\n\n', {
           headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-store' },
         })
     }
-    if (!params.has('keepwarm')) return chat.GET(request)
+    if (!params.has('keepwarm')) {
+      const sessionId = params.get('sessionId')
+      const run = sessionId ? await head(sessionId) : undefined
+      if (!run || run === sessionId) return chat.GET(request)
+      const url = new URL(request.url)
+      url.searchParams.set('sessionId', run)
+      return chat.GET(new Request(url, request))
+    }
     await Wasm.load()
     return new Response(null, { status: 204 })
   }
@@ -545,10 +578,10 @@ export function create(options: create.Options) {
         return new Response('sessionId is required', { status: 400 })
       const refused = await admit(original)
       if (refused) return refused
-      const state = await agent.sessions.inspect(sent.sessionId).catch(() => undefined)
+      const state = await sessions.inspect(sent.sessionId).catch(() => undefined)
       if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
       return Response.json(
-        { submission: await agent.sessions.send(sent.sessionId, Harness.cancelText, 'steer') },
+        { submission: await sessions.send(sent.sessionId, Harness.cancelText, 'steer') },
         { status: 202 },
       )
     }
@@ -577,7 +610,23 @@ export function create(options: create.Options) {
         signal: original.signal,
       })
     }
-    if (typeof body.sessionId === 'string') return post(request, body, false)
+    if (typeof body.sessionId === 'string') {
+      const run = await head(body.sessionId)
+      if (run === body.sessionId) return post(request, body, false)
+      const headers = new Headers(request.headers)
+      headers.delete('content-length')
+      const moved = { ...body, sessionId: run }
+      return post(
+        new Request(request.url, {
+          body: JSON.stringify(moved),
+          headers,
+          method: 'POST',
+          signal: request.signal,
+        }),
+        moved,
+        false,
+      )
+    }
     if (body.warm === true) {
       const started = await start(request, body)
       if (started instanceof Response) return started
@@ -617,7 +666,7 @@ export function create(options: create.Options) {
       afterMs = 500,
     } = (await request.json()) as { sessionId?: string; at?: 'tool' | 'any'; afterMs?: number }
     if (!sessionId) return new Response('sessionId is required', { status: 400 })
-    const id = await agent.sessions.chaos(sessionId, { at, afterMs })
+    const id = await agent.sessions.chaos(await head(sessionId), { at, afterMs })
     return Response.json({ armed: id, at, afterMs })
   }
 
@@ -635,7 +684,7 @@ export function create(options: create.Options) {
 export declare namespace create {
   type Options = Omit<
     Harness.create.Options,
-    'provider' | 'model' | 'thinking' | 'tools' | 'durability' | 'replicas' | 'warmed'
+    'provider' | 'model' | 'thinking' | 'tools' | 'durability' | 'gateLog' | 'replicas' | 'warmed'
   > & {
     account?(request: Request): string | null | undefined | Promise<string | null | undefined>
     authorize?: Authorize
@@ -645,6 +694,7 @@ export declare namespace create {
     directDriveMs?: number
     drive?: 'route' | 'queue'
     durability?: 'on' | 'strict'
+    gateLog?: { retainedTurns: number; rotate?: { events: number } | undefined }
     harnesses: SelectionHarness[]
     marks?: boolean
     payerHarnesses?: Partial<Record<Contracts.Payer, SelectionHarness[]>>
