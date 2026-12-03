@@ -273,7 +273,20 @@ function runSessionUuid(runId: string): string | undefined {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+/**
+ * The spec version world-local mints new runs at, until durable-harness creates sessions at the newest spec its fold
+ * reads. world-local 5.4+ mints spec 10, where a step's creation is recorded on its `step_started` alone, and
+ * durable-harness 0.0.2 folds the `step_created` a spec 8 World commits ahead of it: on a spec 10 run every effect
+ * closes as superseded and the session fails after its restarts. world-local reads this when the World is made
+ * (durable-harness `getWorld()`, after `create`); an explicit setting wins.
+ */
+function pinSpecVersion(): void {
+  if (typeof process === 'undefined' || !process.env) return
+  process.env.WORKFLOW_SPEC_VERSION ??= '8'
+}
+
 export function create(options: create.Options = {}): create.ReturnType {
+  pinSpecVersion()
   const tools = new Map((options.tools ?? []).map((tool) => [tool.name, tool]))
   const definitions = [...tools.values()].map((tool) => ({
     name: tool.name,
