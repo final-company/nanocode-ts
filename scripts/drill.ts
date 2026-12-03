@@ -1,0 +1,309 @@
+import { mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
+import { parseArgs } from 'node:util'
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
+
+const root = join(import.meta.dirname, '..')
+const unknown = /outcome (is )?unknown/
+const confirmMs = 3000
+const waitMs = 3000
+const budget = 8 * 2 ** 20
+const scope = 's'
+const sessionId = '5e55104e-0800-4320-8000-00000000d211'
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const scenarios = {
+  charge: {
+    prompt: 'Please charge $42 for order 1001.',
+    code: 'text(await tools.charge({ amount: 42, memo: "order 1001" }));',
+    crash: (event) => event.type === 'charge' && 200,
+    check(run) {
+      const answered = run.requests.filter((request) => request.round > 0)
+      return [
+        run.charges !== 1 && run.charges + ' charges ran',
+        run.status !== 'completed' && 'the turn ended ' + run.status,
+        !answered.some((request) => unknown.test(request.result)) &&
+          "the model never heard that the charge's outcome is unknown",
+        run.requests.filter((request) => request.round === 0).length !== 1 &&
+          'the model was asked for the charge ' +
+            run.requests.filter((request) => request.round === 0).length +
+            ' times',
+      ]
+    },
+  },
+  waiting: {
+    prompt: 'Wait three seconds, then charge $7.',
+    code:
+      'await new Promise(resolve => setTimeout(resolve, ' +
+      waitMs +
+      ')); text(await tools.charge({ amount: 7, memo: "after the wait" }));',
+    crash: (event) => event.type === 'request' && event.round === 0 && 800,
+    check(run) {
+      const answered = run.requests.find((request) => request.round > 0)?.result ?? ''
+      return [
+        run.charges !== 1 && run.charges + ' charges ran',
+        run.status !== 'completed' && 'the turn ended ' + run.status,
+        unknown.test(answered) &&
+          'the cell had made no tool call when the host crashed, yet the model was told: ' +
+            answered.slice(0, 200),
+        !answered.includes('charged $7.00') && "the model never got the charge's result",
+      ]
+    },
+  },
+}
+
+if (isMainThread) {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      dist: { type: 'string', default: join(root, 'dist') },
+      output: { type: 'string', default: join(root, 'output', 'drill') },
+    },
+  })
+  const selected = positionals.length ? positionals : Object.keys(scenarios)
+  rmSync(values.output, { force: true, recursive: true })
+  mkdirSync(values.output, { recursive: true })
+  const failures = []
+  for (const name of selected) {
+    const scenario = scenarios[name]
+    if (!scenario) throw new Error('scripts/drill.ts has no scenario ' + name)
+    const file = join(values.output, name + '.sqlite')
+    const run = { charges: 0, requests: [], status: 'unfinished', lives: 0 }
+    const life = (recover) =>
+      new Promise((resolve, reject) => {
+        run.lives++
+        const worker = new Worker(new URL(import.meta.url), {
+          workerData: { dist: values.dist, file, name, recover },
+        })
+        let crashing = false
+        worker.on('message', (event) => {
+          if (event.type === 'charge') run.charges++
+          if (event.type === 'request') run.requests.push(event)
+          if (event.type === 'finished') run.status = event.status
+          const after = !recover && !crashing && scenario.crash(event)
+          if (after !== false && after !== undefined) {
+            crashing = true
+            setTimeout(() => void worker.terminate(), after)
+          }
+        })
+        worker.on('error', reject)
+        worker.on('exit', () => resolve(crashing))
+      })
+    const crashed = await life(false)
+    if (!crashed) failures.push(name + ': the host never crashed')
+    else await life(true)
+    const failed = scenario.check(run).filter(Boolean)
+    console.log(
+      name +
+        ': ' +
+        run.charges +
+        ' charges, ' +
+        run.requests.length +
+        ' model requests, turn ' +
+        run.status +
+        (failed.length ? ' (' + failed.join('; ') + ')' : ''),
+    )
+    for (const request of run.requests)
+      console.log(
+        '  life ' +
+          request.life +
+          ' request round ' +
+          request.round +
+          (request.result ? ': ' + request.result.replace(/\s+/g, ' ').slice(0, 160) : ''),
+      )
+    failures.push(...failed.map((failure) => name + ': ' + failure))
+  }
+  if (failures.length) {
+    console.log('a crash replays or loses a host tool call; fix it before releasing')
+    process.exit(1)
+  }
+} else {
+  const { dist, file, name, recover } = workerData
+  const scenario = scenarios[name]
+  const post = (event) => parentPort.postMessage({ life: recover ? 2 : 1, ...event })
+  const load = (path) => import(pathToFileURL(join(dist, path)).href)
+  const [AgentRuntime, Blobs, Checkpoints, Sql] = await Promise.all(
+    [
+      'AgentRuntime.js',
+      'cloudflare/internal/Blobs.js',
+      'cloudflare/internal/Checkpoints.js',
+      'cloudflare/Sql.js',
+    ].map(load),
+  )
+  const compiled = await WebAssembly.compile(readFileSync(join(dist, 'nanocode_wasm.wasm')))
+  const database = new DatabaseSync(file)
+  const store = {
+    sql: {
+      exec(query, ...bindings) {
+        const statement = database.prepare(query)
+        statement.setReadBigInts(false)
+        const columns = statement.columns().map((column) => column.name)
+        statement.setReturnArrays(true)
+        const arrays = columns.length ? statement.all(...bindings) : []
+        const rows = arrays.map((row) =>
+          Object.fromEntries(columns.map((column, index) => [column, row[index]])),
+        )
+        const written = columns.length ? 0 : Number(statement.run(...bindings).changes)
+        return {
+          one: () => rows[0],
+          raw: () => arrays.values(),
+          rowsRead: rows.length,
+          rowsWritten: written,
+          toArray: () => rows,
+          [Symbol.iterator]: () => rows.values(),
+        }
+      },
+    },
+    transactionSync(fn) {
+      database.exec('SAVEPOINT drill')
+      try {
+        const result = fn()
+        database.exec('RELEASE drill')
+        return result
+      } catch (error) {
+        database.exec('ROLLBACK TO drill')
+        database.exec('RELEASE drill')
+        throw error
+      }
+    },
+  }
+  const encoder = new TextEncoder()
+  const text = (content) =>
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content.map((part) => part.text ?? '').join('')
+        : ''
+  const stream = (events) =>
+    new Response(
+      encoder.encode(
+        events
+          .map(([event, data]) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n')
+          .join(''),
+      ),
+      { headers: { 'content-type': 'text/event-stream' } },
+    )
+  let step = 0
+  const dispatch = async (request) => {
+    const body = JSON.parse(
+      new TextDecoder().decode(new Uint8Array(await new Response(request.body).arrayBuffer())),
+    )
+    const results = body.messages.flatMap((entry) =>
+      Array.isArray(entry.content)
+        ? entry.content.filter((block) => block.type === 'tool_result')
+        : [],
+    )
+    const result = results.length ? text(results.at(-1).content) : undefined
+    post({ type: 'request', round: results.length, result })
+    const id = (recover ? 'b' : 'a') + step++
+    const block =
+      result === undefined
+        ? [
+            { type: 'tool_use', id: 'toolu_' + id, name: 'exec', input: {} },
+            { type: 'input_json_delta', partial_json: JSON.stringify({ code: scenario.code }) },
+          ]
+        : [
+            { type: 'text', text: '' },
+            { type: 'text_delta', text: 'The tool answered: ' + result },
+          ]
+    return stream([
+      [
+        'message_start',
+        {
+          type: 'message_start',
+          message: {
+            id: 'msg_' + id,
+            type: 'message',
+            role: 'assistant',
+            model: body.model,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 8, output_tokens: 0 },
+          },
+        },
+      ],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: block[0] }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: block[1] }],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      [
+        'message_delta',
+        {
+          type: 'message_delta',
+          delta: {
+            stop_reason: result === undefined ? 'tool_use' : 'end_turn',
+            stop_sequence: null,
+          },
+          usage: { output_tokens: 4 },
+        },
+      ],
+      ['message_stop', { type: 'message_stop' }],
+    ])
+  }
+  const runtime = await AgentRuntime.instantiate(
+    compiled,
+    Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
+    {
+      blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
+      live() {},
+      memory_budget: budget,
+      published() {},
+      wake() {},
+    },
+  )
+  await runtime.open(
+    {
+      endpoint: 'https://api.anthropic.com/v1/messages',
+      model: 'claude-sonnet-4-6',
+      provider: 'claude',
+      scope,
+      session_id: sessionId,
+      subscription: false,
+      tools: [
+        {
+          description: 'Charges the user an amount in US dollars, with a memo.',
+          name: 'charge',
+          parameters: {
+            additionalProperties: false,
+            properties: { amount: { type: 'number' }, memo: { type: 'string' } },
+            required: ['amount', 'memo'],
+            type: 'object',
+          },
+        },
+      ],
+    },
+    {
+      dispatch,
+      tools: {
+        async call(_, input, signal) {
+          post({ type: 'charge' })
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, confirmMs)
+            signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), {
+              once: true,
+            })
+          })
+          return 'charged $' + input.amount.toFixed(2) + ' for ' + input.memo
+        },
+      },
+    },
+  )
+  if (!recover)
+    await runtime.submit(scope, { metadata: {}, prompt: scenario.prompt, request_id: 'turn-1' })
+  for (;;) {
+    const next = (await runtime.pending(scope))[0]
+    if (!next) break
+    const driven = await runtime.drive(next.report.request_id)
+    if (driven.retry) {
+      post({ type: 'finished', status: 'interrupted' })
+      process.exit(0)
+    }
+    if (driven.waiting) await sleep(5)
+  }
+  const report = (await runtime.turn(scope, 'turn-1'))?.report
+  post({ type: 'finished', status: report?.status ?? 'missing' })
+  await runtime.dispose()
+  database.close()
+}

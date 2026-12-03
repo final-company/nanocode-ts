@@ -100,6 +100,7 @@ try {
 
   run(['node', 'scripts/measure-reopen.ts'])
   run(['node', 'scripts/measure-reopen.ts', '--workload', 'uncompacted'])
+  run(['node', 'scripts/drill.ts'])
 
   if (!published) run(['node', 'scripts/publish-wasm.mjs', '--upload'])
   run(['npm', 'run', 'check:types'])
