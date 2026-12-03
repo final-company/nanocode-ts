@@ -5261,7 +5261,7 @@ ${input.request_id}`
         const ready = this.retiring ?? Promise.resolve()
         current = ready.then(() =>
           AgentRuntime.instantiate(wasm, this.store, {
-            gate_log: true,
+            gate_log: options.gateLog ?? true,
             log_retained_turns: options.retainedTurns,
             memory_budget:
               this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
@@ -5270,7 +5270,7 @@ ${input.request_id}`
             blobs: this.blobs,
             published: (events, bytes) => this.published(scope, events, bytes),
             live: (events) => this.lived(scope, events),
-            resume: true,
+            resume: options.gateLog ?? true,
             wake: () => this.eventHub.notify(),
             ...(this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
               ? {}
@@ -5944,6 +5944,13 @@ export declare namespace create {
     plans?: Plans.Options<E>
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
     retainedTurns?: number
+    /**
+     * Whether each session opens on the gate log (default true). A gate log session keeps no
+     * event pages, so GET /sessions/<name>/events answers 503 once a cursor is older than the
+     * events this object holds in memory. Set false to keep sessions on the turn log until the
+     * gate log serves event pages. Temporary: it goes away once it does.
+     */
+    gateLog?: boolean
     rootRegion?: boolean
     streamToolInput?: boolean
     subagentBudgets?: boolean
