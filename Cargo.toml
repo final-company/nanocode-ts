@@ -65,3 +65,11 @@ opt-level = 3
 
 [profile.wasm.package.nanocode-digest]
 opt-level = 3
+
+[patch.crates-io]
+serde = { path = "../nanocodex/crates/patches/serde" }
+serde_core = { path = "../nanocodex/crates/patches/serde_core" }
+serde_derive = { path = "../nanocodex/crates/core/serde-derive" }
+serde_json = { path = "../nanocodex/crates/patches/serde_json" }
+itoa = { path = "../nanocodex/crates/core/itoa" }
+unicode-normalization = { path = "../nanocodex/crates/core/unicode-normalization" }
