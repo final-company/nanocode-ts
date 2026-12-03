@@ -8,7 +8,6 @@ use nanocode::{
         log::{
             AtRisk, Block, Codec, Dictionary, LEVEL_MIN, Level, SqlGates, Status, ThinkingRetention,
         },
-        migrate::PgLegacyMigrator,
     },
     tool_contract::ToolOutput,
     turnlog::{EffectClass, EffectGate, Effects},
@@ -151,12 +150,31 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     } else if SOLE.get() {
         Arc::new(SqlGates::sole(Arc::new(GateWorker::log())).await?)
     } else {
-        let host = Arc::new(GateWorker::log());
-        let migrator = Arc::new(PgLegacyMigrator::new(Arc::clone(&host)));
-        Arc::new(SqlGates::log(host).await?.with_legacy(migrator))
+        log_store().await?
     };
     STORE.with_borrow_mut(|cached| *cached = Some(Arc::clone(&opened)));
     Ok(opened)
+}
+
+// A Postgres session may still hold only the turn log it started on, and
+// PgLegacyMigrator reads that log through nanocode's turn log, so only the
+// full module opens one. The gates module opens sole-writer and sharded hosts.
+#[cfg(feature = "full")]
+async fn log_store() -> Result<SharedGates, StoreError> {
+    use nanocode::gates::migrate::PgLegacyMigrator;
+
+    let host = Arc::new(GateWorker::log());
+    let migrator = Arc::new(PgLegacyMigrator::new(Arc::clone(&host)));
+    Ok(Arc::new(SqlGates::log(host).await?.with_legacy(migrator)))
+}
+
+#[cfg(not(feature = "full"))]
+async fn log_store() -> Result<SharedGates, StoreError> {
+    Err(StoreError::Backend(
+        "nanocode_wasm_gates.wasm opens gate sessions only on a sole_writer or sharded host; \
+         open a Postgres gate session with nanocode_wasm.wasm, which migrates its turn log"
+            .to_owned(),
+    ))
 }
 
 fn unkept(what: &str) -> StoreError {

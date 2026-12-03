@@ -2238,6 +2238,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
 }
 
+#[cfg(feature = "full")]
 async fn migrate_onelog(session_id: String) -> Result<Value, String> {
     use nanocode::gates::{
         GateConfig, GateFacts, Messages, Policy, Window,
@@ -2372,6 +2373,17 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
             "statuses": verified_statuses,
         },
     }))
+}
+
+// The migration reads the session's turn log, which only the full module
+// links; a gates module refuses the session rather than open it without its
+// history, and the full module migrates it on its next open.
+#[cfg(not(feature = "full"))]
+async fn migrate_onelog(session_id: String) -> Result<Value, String> {
+    Err(format!(
+        "session {session_id} still holds a turn log (nanocode_log) with no gate log; \
+         nanocode_wasm_gates.wasm does not migrate it, so open it once with nanocode_wasm.wasm"
+    ))
 }
 
 async fn init(config: Value) -> Result<Value, String> {

@@ -1603,7 +1603,10 @@ async function create(
               ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
               ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'"],
             ], 'read')
-            if (checked[0]?.length && !checked[1]?.length) {
+            const held = checked[0]?.length && !checked[1]?.length
+              ? (await sql.transaction('log', 'migrate_rows', [['SELECT 1 FROM nanocode_log LIMIT 1']], 'read'))[0]?.length
+              : 0
+            if (held) {
               const result = await internal.send('migrate_one_log', {
                 session_id: cold?.config?.session_id ?? '',
               }) as Record<string, unknown>
