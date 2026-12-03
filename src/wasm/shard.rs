@@ -40,7 +40,6 @@ impl From<Mark> for Head {
             epoch: mark.epoch,
             last: mark.last,
             root: mark.root,
-            deferred_base: 0,
         }
     }
 }
