@@ -2809,7 +2809,7 @@ impl MigrationHistory {
 // The migration reads the session's turn log, which only the full module
 // links; a gates module refuses the session rather than open it without its
 // history, and the full module migrates it on its next open.
-#[cfg(not(feature = "full"))]
+#[cfg(all(not(feature = "full"), not(nanocode_gates_only)))]
 async fn migrate_onelog(
     _scope: Option<String>,
     session_id: String,
