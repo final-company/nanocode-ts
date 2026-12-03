@@ -7,8 +7,6 @@ import {
   type HostTool,
   waitUntil,
 } from 'durable-harness'
-import * as AgentRuntime from '../AgentRuntime.ts'
-import * as Subagents from '../client/Subagents.ts'
 import * as Hands from './Hands.ts'
 import * as Harness from './Harness.ts'
 import * as Journal from './Journal.ts'
@@ -451,38 +449,15 @@ export function create(options: create.Options) {
     if (refused) return refused
     const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
-    if ((state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined)?.gates)
+    if (!(state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined)?.gates)
       return Response.json(
-        { agents: await nanocode.agents(state) },
-        { headers: { 'cache-control': 'no-store' } },
+        { error: 'the session is not on the gate log yet, so its next drive migrates it' },
+        { status: 409 },
       )
-    const journal = Journal.read(state, replicas)
-    const runtime = await AgentRuntime.instantiate(
-      await Wasm.load(),
-      {
-        transaction: (_kind, _operation, statements, access) => journal.sql.run(statements, access),
-      },
-      { published: () => {} },
+    return Response.json(
+      { agents: await nanocode.agents(state) },
+      { headers: { 'cache-control': 'no-store' } },
     )
-    try {
-      const updates: Subagents.Update[] = []
-      for (let after = 0; ; ) {
-        const page = await runtime.page(Harness.scope, after, 512)
-        for (const event of page.events) {
-          const update = Subagents.update(event)
-          if (update) updates.push(update)
-        }
-        if (!page.has_more || page.next_cursor <= after) break
-        after = page.next_cursor
-      }
-      return Response.json(
-        { agents: Subagents.entries(updates) },
-        { headers: { 'cache-control': 'no-store' } },
-      )
-    } finally {
-      await runtime.dispose().catch(() => undefined)
-      journal.close()
-    }
   }
 
   const control = async (request: Request, body: Body): Promise<Response> => {
