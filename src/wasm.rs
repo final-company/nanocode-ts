@@ -1295,9 +1295,7 @@ async fn gate_log(scope: &str, session_id: &str) -> Result<Arc<Log>, String> {
     if let Some(log) = LOGS.with_borrow(|logs| logs.get(scope).cloned()) {
         return Ok(log);
     }
-    let resend = RETAIN_FINISHED
-        .get()
-        .ok_or("a gate log session takes log_retained_turns as its resend window")?;
+    let resend = RETAIN_FINISHED.get().unwrap_or(16);
     let gates = gates::Gates::new(session_id, u64::try_from(resend).map_err(text)?)
         .await
         .map_err(text)?;
@@ -1821,7 +1819,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     let log = if GATE_LOG.get() {
         #[cfg(feature = "full")]
-        let gated = matches!(config.provider, Provider::Claude | Provider::Codex);
+        let gated = matches!(
+            config.provider,
+            Provider::Claude | Provider::Codex | Provider::Antigravity
+        );
         #[cfg(not(feature = "full"))]
         let gated = matches!(config.provider, Provider::Claude);
         if !gated {
@@ -2076,7 +2077,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         #[cfg(feature = "full")]
         let own = matches!(
             (family, config.provider),
-            (Provider::Claude, Provider::Claude) | (Provider::Codex, Provider::Codex)
+            (Provider::Claude, Provider::Claude)
+                | (Provider::Codex, Provider::Codex)
+                | (Provider::Antigravity, Provider::Antigravity)
         );
         #[cfg(not(feature = "full"))]
         let own = matches!((family, config.provider), (Provider::Claude, Provider::Claude));
@@ -2116,12 +2119,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     #[cfg(feature = "full")]
     if let Some(harness) = antigravity {
-        builder = builder.google(harness).tools(gated(
+        let tools = gated(
             selected(Provider::Antigravity)?,
             nanocode::tool_contract::ToolSettings::DEFAULT,
             Provider::Antigravity,
-            &|_| None,
-        )?);
+            &|names| nanocode::RuntimeBackend::gate_extract(&harness, names),
+        )?;
+        builder = builder.google(harness).tools(tools);
     }
     if let Some((harness, _)) = claude {
         builder = builder.claude(harness.tools(gated(
