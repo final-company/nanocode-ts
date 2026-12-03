@@ -54,6 +54,13 @@ export function open(path: string, options: Options = {}): Host {
     db.exec('PRAGMA busy_timeout = ' + busyTimeoutMs)
     if (path !== ':memory:' && path !== '') wal(db, busyTimeoutMs)
     db.exec('PRAGMA synchronous = NORMAL')
+    // The nanocode WASM calls set_config (a PostgreSQL session-variable function) in migration
+    // SQL. Cloudflare workerd provides it natively; node:sqlite needs it registered.
+    if (typeof (db as any).function === 'function') {
+      ;(db as any).function('set_config', { deterministic: true }, (name: unknown, value: unknown, isLocal: unknown) => {
+        return typeof value === 'string' ? value : String(value ?? '')
+      })
+    }
   } catch (error) {
     db.close()
     throw error

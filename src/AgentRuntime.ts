@@ -1646,28 +1646,81 @@ async function create(
                   )[0]?.length
                 : 0
             if (held) {
-              const result = (await internal.send('migrate_one_log', {
-                scope: cold?.config?.scope ?? opening?.scope,
-                session_id: cold?.config?.session_id ?? opening?.session_id ?? '',
-                provider: cold?.config?.provider ?? opening?.provider,
-                placement: opening?.placement ?? false,
-                workspace: opening?.workspace,
-                unfinished: hostOptions.log_migrate_unfinished === true,
-              })) as Record<string, unknown>
-              if (result.verified) {
+              // Repair: check for the split-brain case where nanocode_log has data AND
+              // mws_gate already has data from a bce3756-era gate_log session whose
+              // unscoped migration found "no facts". In this case skip migrate_one_log
+              // (which would PK-conflict with existing mws_gate rows) and preserve
+              // both datasets: the gate log keeps the bce3756-era turns, and
+              // nanocode_log rows are backed up to nanocode_log_repair.
+              const gateExists = (
                 await sql.transaction(
                   'log',
-                  'migrate_marker',
+                  'repair_check',
                   [
+                    ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate'"],
+                  ],
+                  'read',
+                )
+              )[0]?.length
+              const gateHeld = gateExists
+                ? (
+                    await sql.transaction(
+                      'log',
+                      'repair_gate_rows',
+                      [['SELECT 1 FROM mws_gate LIMIT 1']],
+                      'read',
+                    )
+                  )[0]?.length
+                : 0
+
+              if (gateHeld) {
+                // Split-brain: both nanocode_log and mws_gate have data.
+                // Back up nanocode_log to nanocode_log_repair (idempotent),
+                // keep the existing gate log intact, and mark as migrated.
+                await sql.transaction(
+                  'log',
+                  'repair_backup',
+                  [
+                    [
+                      'CREATE TABLE IF NOT EXISTS nanocode_log_repair AS SELECT * FROM nanocode_log WHERE 0',
+                    ],
+                    [
+                      'INSERT OR IGNORE INTO nanocode_log_repair SELECT * FROM nanocode_log',
+                    ],
                     [
                       'CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)',
                     ],
                     [
-                      "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
+                      "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES ('repaired:' || datetime('now'))",
                     ],
                   ],
                   'write',
                 )
+              } else {
+                // Normal migration: no existing gate data, safe to run migrate_one_log.
+                const result = (await internal.send('migrate_one_log', {
+                  scope: cold?.config?.scope ?? opening?.scope,
+                  session_id: cold?.config?.session_id ?? opening?.session_id ?? '',
+                  provider: cold?.config?.provider ?? opening?.provider,
+                  placement: opening?.placement ?? false,
+                  workspace: opening?.workspace,
+                  unfinished: hostOptions.log_migrate_unfinished === true,
+                })) as Record<string, unknown>
+                if (result.verified) {
+                  await sql.transaction(
+                    'log',
+                    'migrate_marker',
+                    [
+                      [
+                        'CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)',
+                      ],
+                      [
+                        "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
+                      ],
+                    ],
+                    'write',
+                  )
+                }
               }
             }
           }
