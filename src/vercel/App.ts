@@ -218,6 +218,7 @@ export function create(options: create.Options) {
       retainedTurns: gateLog?.retainedTurns ?? Harness.defaultRetainedTurns,
       rotate: {
         events: gateLog?.rotate?.events ?? Harness.defaultRotateEvents,
+        growth: gateLog?.rotate?.growth,
         sessions: () => agent.sessions,
       },
     },
@@ -689,7 +690,10 @@ export declare namespace create {
     directDriveMs?: number
     drive?: 'route' | 'queue'
     durability?: 'on' | 'strict'
-    gateLog?: { retainedTurns: number; rotate?: { events: number } | undefined }
+    gateLog?: {
+      retainedTurns: number
+      rotate?: { events: number; growth?: number | undefined } | undefined
+    }
     harnesses: SelectionHarness[]
     marks?: boolean
     payerHarnesses?: Partial<Record<Contracts.Payer, SelectionHarness[]>>

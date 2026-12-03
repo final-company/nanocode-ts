@@ -150,10 +150,11 @@ export type Session = {
 
 export type Rotate = {
   events: number
+  growth?: number | undefined
   sessions(): Pick<DurableSessions, 'inspect' | 'send' | 'start'>
 }
 
-type Rotated = { from: string; session: Session }
+type Rotated = { from: string; prior?: number | undefined; session: Session }
 
 export type Thinking = Contracts.Thinking
 
@@ -825,7 +826,9 @@ export function create(options: create.Options = {}): create.ReturnType {
           due: () =>
             rotation !== undefined &&
             layout.gates !== undefined &&
-            ctx.state().eventCount >= rotation.events,
+            ctx.state().eventCount >= rotation.events &&
+            (rotation.growth === undefined ||
+              ctx.state().eventCount * rotation.growth >= (rotated?.prior ?? 0)),
         }
         ran = true
         const settled = async () => {
@@ -1095,8 +1098,10 @@ async function rotate(
     async () => {
       if (!session) throw new Error(`nanocode: ${ctx.runId} has no session to rotate`)
       const thinking = effort(ctx.state(), { before: '', initial: session.thinking })
+      const prior = (ctx.config as { rotated?: Rotated } | undefined)?.rotated?.prior ?? 0
       const next: Rotated = {
         from: ctx.runId,
+        prior: prior + ctx.state().eventCount,
         session: { ...session, ...(thinking ? { thinking } : {}) },
       }
       const started = await sessions.start({
