@@ -8,7 +8,9 @@ export type LocalSql = {
   bytes(): number
   close(): void
   digest(): string
+  pruneRetiredGates(): number
   replay(transactions: Journal.Transaction[], n: number): void
+  replayBatches(batches: readonly { n: number; transactions: Journal.Transaction[] }[]): void
   run(statements: Contracts.Statement[], access?: Contracts.SqlAccess): Contracts.SqlValue[][][]
   snapshot(): Journal.Transaction[]
   version(): string
@@ -32,20 +34,21 @@ export function create(batches: Journal.Transaction[][]): LocalSql {
     return statement
   }
 
+  const execute = (list: Contracts.Statement[], access: Contracts.SqlAccess) =>
+    list.map((statement) => {
+      const [query, ...values] = statement
+      const prepared = access === 'schema' ? db.prepare(query) : prepare(query)
+      if (access === 'schema') prepared.setReturnArrays(true)
+      return prepared.all(
+        ...values.map((value) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value)),
+      ) as unknown as Contracts.SqlValue[][]
+    })
+
   const run = (list: Contracts.Statement[], access: Contracts.SqlAccess = 'write') => {
-    const all = () =>
-      list.map((statement) => {
-        const [query, ...values] = statement
-        const prepared = access === 'schema' ? db.prepare(query) : prepare(query)
-        if (access === 'schema') prepared.setReturnArrays(true)
-        return prepared.all(
-          ...values.map((value) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value)),
-        ) as unknown as Contracts.SqlValue[][]
-      })
-    if (access === 'read') return all()
+    if (access === 'read') return execute(list, access)
     db.exec('BEGIN IMMEDIATE')
     try {
-      const rows = all()
+      const rows = execute(list, access)
       db.exec('COMMIT')
       return rows
     } catch (error) {
@@ -64,6 +67,86 @@ export function create(batches: Journal.Transaction[][]): LocalSql {
         )
       }
     }
+  }
+
+  const replayBatches = (items: readonly { n: number; transactions: Journal.Transaction[] }[]) => {
+    let open = false
+    let current = 0
+    const commit = () => {
+      if (!open) return
+      db.exec('COMMIT')
+      open = false
+    }
+    try {
+      for (const batch of items) {
+        current = batch.n
+        for (const transaction of batch.transactions) {
+          const access = transaction.access ?? 'write'
+          if (access === 'schema') {
+            commit()
+            run(transaction.statements, 'schema')
+            continue
+          }
+          if (access === 'read') {
+            execute(transaction.statements, 'read')
+            continue
+          }
+          if (!open) {
+            db.exec('BEGIN IMMEDIATE')
+            open = true
+          }
+          execute(transaction.statements, access)
+        }
+      }
+      commit()
+    } catch (error) {
+      if (open) {
+        try {
+          db.exec('ROLLBACK')
+        } catch {}
+      }
+      throw new Fatal(
+        `nanocode: SQL batch ${current} of the session's log does not replay: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  const hasTable = (name: string) =>
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").all(name).length > 0
+
+  const pruneRetiredGates = () => {
+    if (!hasTable('mws_root') || !hasTable('mws_gate')) return 0
+    const roots = db
+      .prepare(
+        'SELECT CAST(slot AS TEXT) AS slot, CAST(root AS TEXT) AS root FROM mws_root WHERE root > 1',
+      )
+      .all() as { root: string; slot: string }[]
+    if (roots.length === 0) return 0
+    const deleteSpill = hasTable('mws_spill')
+      ? db.prepare(
+          'DELETE FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER)',
+        )
+      : undefined
+    const deleteGate = db.prepare(
+      'DELETE FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER)',
+    )
+    let removed = 0
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const row of roots) {
+        const base = BigInt(row.slot) * 4294967296n
+        const cutoff = base + BigInt(row.root)
+        const lo = base.toString()
+        const hi = cutoff.toString()
+        deleteSpill?.run(lo, hi)
+        removed += Number(deleteGate.run(lo, hi).changes)
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+    return removed
   }
 
   const tables = (): Table[] =>
@@ -134,7 +217,9 @@ export function create(batches: Journal.Transaction[][]): LocalSql {
       for (const index of indexes) hash.update(`${index.sql}\u0000`)
       return hash.digest('hex')
     },
+    pruneRetiredGates,
     replay,
+    replayBatches,
     run,
     snapshot() {
       const listed = tables()

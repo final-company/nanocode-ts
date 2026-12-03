@@ -71,7 +71,9 @@ export type DriveReport = {
 type Bound = {
   counts: Counts
   ctx: DriveContext
+  flushLive(): void
   journal: Journal.Journal
+  live(event: unknown): void
   publish: (events: Contracts.LoggedEvent[]) => void
 }
 
@@ -92,6 +94,69 @@ type Layout = { gates: Gates; migrating: boolean }
 const turnLogTables = ['nanocode_checkpoint', 'nanocode_log']
 
 const gateWrite = (transaction: Journal.Transaction) => transaction.operation === 'mws_gate'
+
+const setupOperations = new Set(['format', 'mws_claim', 'mws_put_record', 'mws_put_template'])
+
+const setupWrite = (transaction: Journal.Transaction) =>
+  transaction.kind === 'log' && setupOperations.has(transaction.operation)
+
+const handoffBytes = 64 * 1024 * 1024
+
+const successors = new WeakMap<object, Map<string, string>>()
+
+type WaitingCache = {
+  checkedEffects: number
+  checkedSubmissions: number
+  openEffects: Map<number, SessionState['effectOrder'][number]>
+  pending: Submission[]
+  resolved: Set<string>
+}
+
+const waitingCaches = new WeakMap<SessionState, WaitingCache>()
+
+type EffortCache = {
+  changes: { id: string; thinking: Contracts.Thinking }[]
+  checked: number
+  pending: Set<string>
+}
+
+const effortCaches = new WeakMap<SessionState, EffortCache>()
+
+type LiveCoalescer = {
+  emit(event: unknown): void
+  flush(): void
+}
+
+const immediateLiveTypes = new Set(['effort', 'error', 'idle', 'steered', 'subagent_control'])
+
+function liveCoalescer(ctx: DriveContext, coalesceMs: number): LiveCoalescer {
+  const pending: unknown[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const flush = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    if (pending.length === 0) return
+    const batch = pending.splice(0)
+    for (const event of batch) ctx.live(event)
+  }
+
+  return {
+    emit(event) {
+      const type = (event as { type?: unknown } | undefined)?.type
+      if (coalesceMs <= 0 || (typeof type === 'string' && immediateLiveTypes.has(type))) {
+        pending.push(event)
+        flush()
+        return
+      }
+      pending.push(event)
+      if (timer === undefined) timer = setTimeout(flush, coalesceMs)
+    },
+    flush,
+  }
+}
 
 type Warm = Journal.Retained & {
   bound: Bound
@@ -220,6 +285,7 @@ export function create(options: create.Options = {}): create.ReturnType {
   const gateway = options.endpoint ? options.gateway : 'vercel'
   const gateLog = options.gateLog ?? { retainedTurns: defaultRetainedTurns }
   const owner = Symbol(options.name ?? 'nanocode')
+  const handoffs = Journal.replicas({ bytes: handoffBytes })
 
   async function run(
     ctx: DriveContext,
@@ -227,6 +293,7 @@ export function create(options: create.Options = {}): create.ReturnType {
     session: Session,
     layout: Layout,
     counts: Counts,
+    live: LiveCoalescer,
     arrived: Promise<void> | undefined,
     warm: Warm | undefined,
     settled: () => Promise<void>,
@@ -274,8 +341,22 @@ export function create(options: create.Options = {}): create.ReturnType {
     const retains = !handed && !plan && !wallet
     if (warm && !retains) warm.dispose()
     const reused = retains ? warm : undefined
-    const bound: Bound = reused?.bound ?? { counts, ctx, journal, publish: () => undefined }
-    Object.assign(bound, { counts, ctx, journal, publish: publisher(ctx) })
+    const bound: Bound = reused?.bound ?? {
+      counts,
+      ctx,
+      flushLive: () => undefined,
+      journal,
+      live: () => undefined,
+      publish: () => undefined,
+    }
+    Object.assign(bound, {
+      counts,
+      ctx,
+      flushLive: live.flush,
+      journal,
+      live: live.emit,
+      publish: publisher(live.emit),
+    })
     const gates = { retained_turns: options.gateLog?.retainedTurns ?? layout.gates.retained_turns }
     const sql: Contracts.SqlHost = {
       sole_writer: true,
@@ -305,7 +386,7 @@ export function create(options: create.Options = {}): create.ReturnType {
               const call = modelCall(logged)
               if (!call) continue
               bound.counts.models.push(call)
-              bound.ctx.live({ type: 'usage', ...call } as never)
+              bound.live({ type: 'usage', ...call })
             }
             bound.publish(events)
           },
@@ -739,6 +820,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         return { gates: { retained_turns: gateLog.retainedTurns }, migrating: true }
       })()
       const journal = Journal.create(ctx, {
+        coalesce: setupWrite,
         fold: true,
         places: gateWrite,
         ...(layout.migrating ? { deferred: true } : {}),
@@ -773,9 +855,9 @@ export function create(options: create.Options = {}): create.ReturnType {
               }
             : {}),
         })
-      const settle = async () => {
+      const settle = async (mark = true) => {
         await journal.settle()
-        if (!holdClosed(ctx.state()))
+        if (mark && !holdClosed(ctx.state()))
           await ctx.effect(
             settledKey(journal.batches),
             { name: 'nanocode.settled', replay: 'safe', input: {} },
@@ -785,6 +867,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       let kept: Warm | undefined
       let ran = false
       let moved = false
+      const live = liveCoalescer(ctx, options.eventCoalesceMs ?? defaultEventCoalesceMs)
       try {
         const derived =
           ctx.isMemoized(sessionKey) || rotated ? undefined : runSessionUuid(ctx.runId)
@@ -821,7 +904,8 @@ export function create(options: create.Options = {}): create.ReturnType {
         })
         if (derived) recorded.catch((error: unknown) => ctx.halt?.(error))
         const session = derived ? chosenSession : await recorded
-        if (rotated && !(await adopt(ctx, journal, rotation, rotated))) return
+        if (rotated && !(await adopt(ctx, journal, rotation, rotated, handoffs, options.replicas)))
+          return
         const rotating: Rotating = {
           due: () =>
             rotation !== undefined &&
@@ -832,10 +916,11 @@ export function create(options: create.Options = {}): create.ReturnType {
         }
         ran = true
         const settled = async () => {
-          await settle()
-          ctx.live({ type: 'idle' })
+          await settle(!rotating.due())
+          live.emit({ type: 'idle' })
           report('settled')
           served = true
+          journal.resetStats()
           counts.model_requests = 0
           counts.models.length = 0
           counts.open_ms = 0
@@ -849,6 +934,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           session,
           layout,
           counts,
+          live,
           arrived,
           reusable,
           settled,
@@ -861,19 +947,26 @@ export function create(options: create.Options = {}): create.ReturnType {
         }
         if (rotation && rotating.hold) {
           moved = true
+          const handoff = journal.takeReplica()
+          if (handoff) {
+            handoff.retained?.dispose()
+            handoff.retained = undefined
+            handoffs.keep(handoff)
+          }
           await rotate(ctx, rotation, session, rotating.hold)
           return
         }
         if (served && waiting(ctx.state()).length === 0 && journal.idle) return
         await settle()
         if (arrived && ctx.state().submissions.length === 0) return
-        ctx.live({ type: 'idle' })
+        live.emit({ type: 'idle' })
         outcome = 'settled'
       } catch (error) {
         if (outcome !== 'stopped') outcome = 'failed'
         failure = error
         throw error
       } finally {
+        live.flush()
         const owned = ran ? kept : reusable
         const retain = !moved && (outcome === 'settled' || outcome === 'idle') ? owned : undefined
         journal.close({ retain })
@@ -958,13 +1051,37 @@ export function effort(
   state: SessionState,
   options: effort.Options,
 ): Contracts.Thinking | undefined {
+  let cache = effortCaches.get(state)
+  if (!cache || cache.checked > state.submissions.length) {
+    cache = { changes: [], checked: 0, pending: new Set() }
+    effortCaches.set(state, cache)
+  }
+  for (const id of cache.pending) {
+    const record = state.effects.get(`nanocode.place:${id}`)
+    if (!record || record.status === 'running' || record.status === 'pending') continue
+    cache.pending.delete(id)
+    const output = record.output as { thinking?: Contracts.Thinking } | undefined
+    if (output?.thinking) cache.changes.push({ id, thinking: output.thinking })
+  }
+  for (; cache.checked < state.submissions.length; cache.checked++) {
+    const submission = state.submissions[cache.checked]!
+    if (submission.kind !== 'prompt' || !effortCommand.test(submission.text ?? '')) continue
+    const record = state.effects.get(`nanocode.place:${submission.id}`)
+    const output = record?.output as { thinking?: Contracts.Thinking } | undefined
+    if (output?.thinking) cache.changes.push({ id: submission.id, thinking: output.thinking })
+    else if (!record || record.status === 'running' || record.status === 'pending')
+      cache.pending.add(submission.id)
+  }
+  if (cache.changes.length === 0) return options.initial
   let current = options.initial
-  for (const submission of state.submissions) {
-    if (submission.id === options.before) break
-    const placed = state.effects.get(`nanocode.place:${submission.id}`)?.output as
-      | { thinking?: Contracts.Thinking }
-      | undefined
-    if (placed?.thinking) current = placed.thinking
+  for (const change of cache.changes) {
+    if (change.id === options.before) break
+    if (options.before) {
+      const at = state.submissions.findIndex((submission) => submission.id === change.id)
+      const stop = state.submissions.findIndex((submission) => submission.id === options.before)
+      if (stop >= 0 && at >= stop) break
+    }
+    current = change.thinking
   }
   return current
 }
@@ -1013,13 +1130,24 @@ export function isIdle(state: SessionState, options: isIdle.Options): boolean {
 }
 
 export async function head(world: DriveContext['world'], sessionId: string): Promise<string> {
+  let known = successors.get(world)
+  if (!known) {
+    known = new Map()
+    successors.set(world, known)
+  }
   for (let id = sessionId; ; ) {
+    const cached = known.get(id)
+    if (cached !== undefined) {
+      id = cached
+      continue
+    }
     const run = await world.runs.get(id, { resolveData: 'all' })
     const next =
       run.status === 'completed'
         ? (run as { output?: { successor?: unknown } }).output?.successor
         : undefined
     if (typeof next !== 'string') return id
+    known.set(id, next)
     id = next
   }
 }
@@ -1029,6 +1157,8 @@ async function adopt(
   journal: Journal.Journal,
   rotation: Rotate | undefined,
   rotated: Rotated,
+  handoffs: Journal.Replicas,
+  replicas: Journal.Replicas | undefined,
 ): Promise<boolean> {
   const seeding = journal.batches === 0
   if (!seeding && ctx.isMemoized(adoptedKey)) return true
@@ -1043,23 +1173,27 @@ async function adopt(
   if (named?.status !== 'completed' || named.output !== ctx.runId) return false
 
   if (seeding) {
-    const { replica } = Journal.open(previous)
+    const { replica } = Journal.open(previous, {
+      keep: (kept) => {
+        if (replicas) replicas.keep(kept)
+        else {
+          kept.sql.close()
+          kept.retained?.dispose()
+        }
+      },
+      take: (id) => handoffs.take(id) ?? replicas?.take(id),
+    })
     const transactions = (() => {
       try {
+        replica.sql.pruneRetiredGates()
         return replica.sql.snapshot()
       } finally {
         replica.sql.close()
       }
     })()
-    await Promise.all(
-      transactions.map((transaction) =>
-        journal.transaction(
-          transaction.kind,
-          transaction.operation,
-          transaction.statements,
-          transaction.access,
-        ),
-      ),
+    await journal.seed(
+      transactions,
+      rotated.session.gates ? { base: { gates: rotated.session.gates } } : {},
     )
   }
 
@@ -1163,21 +1297,56 @@ export declare namespace isIdle {
 }
 
 export function waiting(state: SessionState): Submission[] {
-  const resolved = new Set<string>()
-  for (const record of state.effectOrder)
-    if (
-      record.status === 'completed' ||
-      record.status === 'failed' ||
-      record.name === Journal.heldStep
-    )
-      for (const id of record.placed) resolved.add(id)
-  return state.submissions.filter(
-    (submission) =>
-      submission.kind !== 'chaos' &&
-      submission.kind !== 'withdraw' &&
-      !state.withdrawn.has(submission.id) &&
-      !resolved.has(submission.id),
-  )
+  let cache = waitingCaches.get(state)
+  if (
+    !cache ||
+    cache.checkedEffects > state.effectOrder.length ||
+    cache.checkedSubmissions > state.submissions.length
+  ) {
+    cache = {
+      checkedEffects: 0,
+      checkedSubmissions: 0,
+      openEffects: new Map(),
+      pending: [],
+      resolved: new Set(),
+    }
+    waitingCaches.set(state, cache)
+  }
+  const resolves = (record: SessionState['effectOrder'][number]) =>
+    record.status === 'completed' || record.status === 'failed' || record.name === Journal.heldStep
+  for (const [index, previous] of cache.openEffects) {
+    const current = state.effectOrder[index]
+    if (!current) {
+      cache.openEffects.delete(index)
+      continue
+    }
+    if (current !== previous) cache.openEffects.set(index, current)
+    if (resolves(current)) {
+      for (const id of current.placed) cache.resolved.add(id)
+      cache.openEffects.delete(index)
+    }
+  }
+  for (; cache.checkedEffects < state.effectOrder.length; cache.checkedEffects++) {
+    const record = state.effectOrder[cache.checkedEffects]!
+    if (resolves(record)) {
+      for (const id of record.placed) cache.resolved.add(id)
+    } else if (record.placed.length > 0) {
+      cache.openEffects.set(cache.checkedEffects, record)
+    }
+  }
+  for (; cache.checkedSubmissions < state.submissions.length; cache.checkedSubmissions++) {
+    const submission = state.submissions[cache.checkedSubmissions]!
+    if (submission.kind !== 'chaos' && submission.kind !== 'withdraw')
+      cache.pending.push(submission)
+  }
+  if (cache.pending.length === 0) return []
+  const remaining: Submission[] = []
+  for (const submission of cache.pending) {
+    if (!state.withdrawn.has(submission.id) && !cache.resolved.has(submission.id))
+      remaining.push(submission)
+  }
+  cache.pending = remaining
+  return [...remaining]
 }
 
 async function place(
@@ -1582,7 +1751,7 @@ function cancels(submission: Submission): boolean {
   return submission.kind === 'steer' && submission.text === cancelText
 }
 
-function publisher(ctx: DriveContext): (events: Contracts.LoggedEvent[]) => void {
+function publisher(emit: (event: unknown) => void): (events: Contracts.LoggedEvent[]) => void {
   const calls = new Map<string, number>()
   const quiet = new Set<string>()
   return (events) => {
@@ -1624,13 +1793,13 @@ function publisher(ctx: DriveContext): (events: Contracts.LoggedEvent[]) => void
         const skipped = (calls.get(id) ?? 0) - streamedWasmCalls
         calls.delete(id)
         if (skipped > 0)
-          ctx.live({
+          emit({
             type: 'tool_output',
             call_id: id,
             text: skipped + ' more wasm calls in this cell were not streamed',
-          } as never)
+          })
       }
-      ctx.live(live as never)
+      emit(live)
     }
   }
 }
