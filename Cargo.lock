@@ -1274,6 +1274,7 @@ dependencies = [
  "nanocode-partitions",
  "nanocode-platform",
  "nanocode-sync",
+ "nanocode-tool-host",
  "nanocode-turnlog",
  "serde",
  "serde_json",

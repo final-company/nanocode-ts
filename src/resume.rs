@@ -15,8 +15,8 @@ use nanocode::{
             ThinkingRetention,
         },
     },
-    turnlog::{EffectClass, Effects},
 };
+use nanocode_turnlog::{EffectClass, Effects};
 use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
     StoreFuture,

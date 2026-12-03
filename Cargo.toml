@@ -33,6 +33,7 @@ nanocode-platform = { path = "../nanocodex/crates/core/platform" }
 nanocode-sync = { path = "../nanocodex/crates/core/sync", optional = true }
 nanocode-http = { path = "../nanocodex/crates/core/http", optional = true }
 nanocode-turnlog = { path = "../nanocodex/crates/core/turnlog" }
+nanocode-tool-host = { path = "../nanocodex/crates/runtime/tool-host" }
 blake3 = { version = "1.8.7", default-features = false, features = ["wasm32_simd"], optional = true }
 futures-channel = "0.3.31"
 futures-executor = "0.3.31"
@@ -73,3 +74,6 @@ serde_derive = { path = "../nanocodex/crates/core/serde-derive" }
 serde_json = { path = "../nanocodex/crates/patches/serde_json" }
 itoa = { path = "../nanocodex/crates/core/itoa" }
 unicode-normalization = { path = "../nanocodex/crates/core/unicode-normalization" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nanocode_gates_only)'] }

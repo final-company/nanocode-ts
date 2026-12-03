@@ -1,9 +1,7 @@
 use std::cell::Cell;
 
-use nanocode::{
-    CodeModeExecutors,
-    session_host::{InboxHost, LoggedEvent},
-};
+use nanocode_code_mode::remote::CodeModeExecutors;
+use nanocode::session_host::{InboxHost, LoggedEvent};
 use nanocode_code_mode::embedded::HostFuture;
 use serde::Serialize;
 use serde_json::{Map, Value, json};

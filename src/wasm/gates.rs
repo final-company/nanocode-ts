@@ -10,8 +10,9 @@ use nanocode::{
         },
     },
     tool_contract::ToolOutput,
-    turnlog::{EffectClass, EffectGate, Effects},
 };
+use nanocode_tool_host::effects::EffectGate;
+use nanocode_turnlog::{EffectClass, Effects};
 use nanocode_sync::Atom;
 use serde_json::value::RawValue;
 

@@ -3,9 +3,9 @@ use std::sync::Arc;
 use nanocode::{
     FunctionHandler, FunctionTool,
     tool_contract::{Tool, ToolContext},
-    turnlog::EffectClass,
 };
 use nanocode_code_mode::embedded::HostFuture;
+use nanocode_turnlog::EffectClass;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

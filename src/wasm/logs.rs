@@ -8,9 +8,10 @@ use nanocode::{
         Dispatch, EventLog, Guarded, ImportedTurn, LogEntry, LogPage, LoggedEvent, Recording, Replaced,
         Started, Submission, Submitted, TurnLog, TurnRecord, TurnState,
     },
-    turnlog::{EffectClass, EffectGate},
 };
 use nanocode_code_mode::{code_mode::CellJournals, embedded::HostFuture};
+use nanocode_tool_host::effects::EffectGate;
+use nanocode_turnlog::EffectClass;
 use serde_json::{Map, Value, value::RawValue};
 
 use super::gates::Gates;

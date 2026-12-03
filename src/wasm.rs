@@ -16,6 +16,7 @@ mod mcp;
 mod remote;
 mod shard;
 mod store;
+#[cfg(not(nanocode_gates_only))]
 mod threads;
 mod tools;
 mod transport;
@@ -34,10 +35,14 @@ use std::{
 
 #[cfg(feature = "full")]
 use nanocode::antigravity::GoogleBuilder;
+use nanocode_code_mode::embedded::CodeModeHost;
+use nanocode_code_mode::remote::CodeModeExecutors;
+#[cfg(not(nanocode_gates_only))]
+use nanocode::{AgentId, SubagentControl};
 use nanocode::{
-    AgentId, ClaudeClient, ClaudeHarness, ClaudeModel, CodeModeExecutors, CodeModeHost,
+    ClaudeClient, ClaudeHarness, ClaudeModel,
     HarnessFamily, ModelInfo, ModelSelection, ModelTransport, Nanocode, NanocodeError,
-    PromptRejection, ServiceTier, SubagentControl, Thinking, Tools,
+    PromptRejection, ServiceTier, Thinking, Tools,
     agent::input::UserInput,
     backend::Prompt,
     claude::ClaudeEnvironment,
@@ -659,6 +664,7 @@ enum Command {
     },
     #[cfg(feature = "full")]
     HandClosed {},
+    #[cfg(not(nanocode_gates_only))]
     MigrateOneLog {
         session_id: String,
     },
@@ -797,47 +803,58 @@ enum Command {
         #[serde(default)]
         into: Option<String>,
     },
+    #[cfg(not(nanocode_gates_only))]
     Agents {},
+    #[cfg(not(nanocode_gates_only))]
     AgentsPage {
         #[serde(default)]
         after_agent_id: Option<u64>,
         limit: std::num::NonZeroUsize,
     },
+    #[cfg(not(nanocode_gates_only))]
     SendUserMessage {
         agent_id: u64,
         message: String,
         #[serde(default)]
         priority: nanocode::subagents::MessagePriority,
     },
+    #[cfg(not(nanocode_gates_only))]
     Interrupt {
         agent_id: u64,
     },
+    #[cfg(not(nanocode_gates_only))]
     Close {
         agent_id: u64,
     },
+    #[cfg(not(nanocode_gates_only))]
     SideQuestion {
         #[serde(default)]
         agent_id: Option<u64>,
         question: String,
     },
+    #[cfg(not(nanocode_gates_only))]
     SetBudget {
         agent_id: u64,
         #[serde(default)]
         budget_usd: Option<f64>,
     },
+    #[cfg(not(nanocode_gates_only))]
     ChildEvents {
         session_id: String,
         events: Vec<ChildEvent>,
     },
+    #[cfg(not(nanocode_gates_only))]
     ChildSubagent {
         session_id: String,
     },
+    #[cfg(not(nanocode_gates_only))]
     ChildTool {
         session_id: String,
         name: String,
         input: Box<RawValue>,
         context: ChildToolContext,
     },
+    #[cfg(not(nanocode_gates_only))]
     CompletionOrigin {
         request_id: String,
     },
@@ -903,9 +920,11 @@ struct Session {
     inbox: TurnInbox<Log>,
     mcp_unavailable: Vec<String>,
     model: ModelSelection,
+    #[cfg(not(nanocode_gates_only))]
     remote_children: Option<Arc<nanocode::RemoteChildren>>,
     scope: String,
     store: SessionStore,
+    #[cfg(not(nanocode_gates_only))]
     subagents: Option<SubagentControl>,
 }
 
@@ -956,6 +975,7 @@ struct Modules {
     remote: remote::Saved,
     resume: crate::resume::Saved,
     store: store::Saved,
+    #[cfg(not(nanocode_gates_only))]
     threads: threads::Saved,
 }
 
@@ -969,6 +989,7 @@ fn save_modules() -> Modules {
         remote: remote::save(),
         resume: crate::resume::save(),
         store: store::save(),
+        #[cfg(not(nanocode_gates_only))]
         threads: threads::save(),
     }
 }
@@ -980,6 +1001,7 @@ fn restore_modules(m: Modules) {
     remote::restore(m.remote);
     crate::resume::restore(m.resume);
     store::restore(m.store);
+    #[cfg(not(nanocode_gates_only))]
     threads::restore(m.threads);
 }
 
@@ -1291,19 +1313,24 @@ async fn subagent(session_id: &str) -> Option<Value> {
             .ok()
             .filter(|value| !value.is_null());
     }
-    let subagents = current()?.subagents.clone()?;
-    let lineage = subagents.lineage(session_id).await;
-    let budgets = subagents.budgets(session_id).await;
-    Some(json!({
-        "id": lineage.first()?,
-        "parent": lineage.get(1),
-        "tree": lineage.last()?,
-        "lineage": lineage,
-        "budgets": budgets
-            .iter()
-            .map(|(id, usd)| json!({"id": id, "usd": usd.as_f64()}))
-            .collect::<Vec<_>>(),
-    }))
+    #[cfg(not(nanocode_gates_only))]
+    {
+        let subagents = current()?.subagents.clone()?;
+        let lineage = subagents.lineage(session_id).await;
+        let budgets = subagents.budgets(session_id).await;
+        return Some(json!({
+            "id": lineage.first()?,
+            "parent": lineage.get(1),
+            "tree": lineage.last()?,
+            "lineage": lineage,
+            "budgets": budgets
+                .iter()
+                .map(|(id, usd)| json!({"id": id, "usd": usd.as_f64()}))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    #[cfg(nanocode_gates_only)]
+    None
 }
 
 fn described(record: &TurnRecord) -> Result<Value, String> {
@@ -2156,14 +2183,19 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let runtime = builder
         .build()
         .map_err(|error| configuration(format!("build runtime: {error}")))?;
+    #[cfg(not(nanocode_gates_only))]
     let subagents = runtime.subagents().cloned();
+    #[cfg(not(nanocode_gates_only))]
     let remote_children = runtime.remote_children().cloned();
-    if let (Some(limit), Some(subagents)) = (config.max_resident_subagents, &subagents) {
-        subagents.set_max_resident(limit);
-    }
-    if let (Some(limit), Some(subagents)) = (config.max_concurrent_subagents, &subagents) {
-        subagents.set_max_concurrency(limit);
-        subagents.set_queued_spawns(true);
+    #[cfg(not(nanocode_gates_only))]
+    {
+        if let (Some(limit), Some(subagents)) = (config.max_resident_subagents, &subagents) {
+            subagents.set_max_resident(limit);
+        }
+        if let (Some(limit), Some(subagents)) = (config.max_concurrent_subagents, &subagents) {
+            subagents.set_max_concurrency(limit);
+            subagents.set_queued_spawns(true);
+        }
     }
     nanocode_code_mode::code_mode::set_snapshot_store(Some(Arc::new(bridge::HostSnapshots)));
     if let Some(checks) = config.cell_interrupt_checks {
@@ -2172,13 +2204,16 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if let Some(bytes) = config.cell_memory_bytes {
         nanocode_code_mode::code_mode::set_cell_memory(bytes);
     }
-    if config.subagent_budgets
-        && let Some(subagents) = &subagents
+    #[cfg(not(nanocode_gates_only))]
     {
-        subagents.update_spawn_policy(|policy| policy.budgets = true);
-    }
-    if let (Some(models), Some(subagents)) = (subagent_models, &subagents) {
-        subagents.update_spawn_policy(|policy| policy.models = Some(models.clone()));
+        if config.subagent_budgets
+            && let Some(subagents) = &subagents
+        {
+            subagents.update_spawn_policy(|policy| policy.budgets = true);
+        }
+        if let (Some(models), Some(subagents)) = (subagent_models, &subagents) {
+            subagents.update_spawn_policy(|policy| policy.models = Some(models.clone()));
+        }
     }
     let host = Arc::new(events::WorkerInbox::new(
         config.runtime_id,
@@ -2223,8 +2258,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 mcp_unavailable: mcp.unavailable,
                 model,
                 scope: config.scope,
+                #[cfg(not(nanocode_gates_only))]
                 remote_children,
                 store,
+                #[cfg(not(nanocode_gates_only))]
                 subagents,
             })
         }
@@ -2492,12 +2529,14 @@ impl Session {
         Value::Null
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn remote_children(&self) -> Result<Arc<nanocode::RemoteChildren>, String> {
         self.remote_children
             .clone()
             .ok_or_else(|| "the session has no remote children".into())
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn subagents(&self) -> Result<&SubagentControl, String> {
         self.subagents
             .as_ref()
@@ -2891,6 +2930,7 @@ fn execute(command: Command) -> Executed {
         Command::HandFrame { text } => executed(async move { hand::receive(&text) }),
         #[cfg(feature = "full")]
         Command::HandClosed {} => executed(hand::closed()),
+        #[cfg(not(nanocode_gates_only))]
         Command::MigrateOneLog { session_id } => executed(migrate_onelog(session_id)),
         Command::Configure {
             at_risk,
@@ -3076,6 +3116,7 @@ fn execute(command: Command) -> Executed {
                 .map_err(text)?;
             Ok(Value::Bool(steered))
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::Agents {} => executed(async move {
             let session = ready()?;
             session
@@ -3084,6 +3125,7 @@ fn execute(command: Command) -> Executed {
                 .await
                 .map_err(text)
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::AgentsPage {
             after_agent_id,
             limit,
@@ -3100,6 +3142,7 @@ fn execute(command: Command) -> Executed {
                 .map_err(text)?;
             Ok(json!({"agents": agents, "next_after_agent_id": next}))
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::SendUserMessage {
             agent_id,
             message,
@@ -3117,6 +3160,7 @@ fn execute(command: Command) -> Executed {
                 .await
                 .map_err(text)
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::Interrupt { agent_id } => executed(async move {
             let session = ready()?;
             session
@@ -3125,6 +3169,7 @@ fn execute(command: Command) -> Executed {
                 .await
                 .map_err(text)
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::Close { agent_id } => executed(async move {
             let session = ready()?;
             session
@@ -3133,6 +3178,7 @@ fn execute(command: Command) -> Executed {
                 .await
                 .map_err(text)
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::SideQuestion { agent_id, question } => executed(async move {
             let session = ready()?;
             let answer = match agent_id {
@@ -3150,6 +3196,7 @@ fn execute(command: Command) -> Executed {
             };
             Ok(json!({"text": answer.text(), "usage": answer.usage()}))
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::SetBudget {
             agent_id,
             budget_usd,
@@ -3173,6 +3220,7 @@ fn execute(command: Command) -> Executed {
                 .map_err(text)?;
             serde_json::to_value(summary).map_err(text)
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::ChildEvents { session_id, events } => executed(async move {
             let remote = ready()?.remote_children()?;
             let published = events
@@ -3181,10 +3229,12 @@ fn execute(command: Command) -> Executed {
                 .count();
             Ok(json!(published))
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::ChildSubagent { session_id } => executed(async move {
             ready()?;
             Ok(subagent(&session_id).await.unwrap_or(Value::Null))
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::ChildTool {
             session_id,
             name,
@@ -3209,6 +3259,7 @@ fn execute(command: Command) -> Executed {
                 .map_err(text)?;
             serde_json::to_value(output.into_wire().map_err(text)?).map_err(text)
         }),
+        #[cfg(not(nanocode_gates_only))]
         Command::CompletionOrigin { request_id } => executed(async move {
             let origin = match &ready()?.subagents {
                 Some(subagents) => subagents.completion_origin(&request_id).await,
