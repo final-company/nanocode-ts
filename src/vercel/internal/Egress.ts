@@ -1,6 +1,6 @@
 import * as dns from 'node:dns'
 import * as dnsPromises from 'node:dns/promises'
-import { Agent, fetch as undiciFetch } from 'undici'
+import type * as Undici from 'undici'
 import * as Egress from '../../internal/Egress.ts'
 
 type Callback = (
@@ -9,18 +9,22 @@ type Callback = (
   family?: number,
 ) => void
 
-let agent: Agent | undefined
+let undici: Promise<{ agent: Undici.Agent; fetch: typeof Undici.fetch }> | undefined
 
 export function guard(fetcher?: typeof fetch): typeof fetch {
   return Egress.guard(fetcher ?? pinned, { resolve })
 }
 
-export const pinned: typeof fetch = (input, init) => {
-  agent ??= new Agent({ connect: { lookup } as never })
+export const pinned: typeof fetch = async (input, init) => {
+  undici ??= import('undici').then((module) => ({
+    agent: new module.Agent({ connect: { lookup } as never }),
+    fetch: module.fetch,
+  }))
+  const loaded = await undici
   const url = input instanceof Request ? input.url : String(input)
-  return undiciFetch(url, {
+  return loaded.fetch(url, {
     ...(init as object),
-    dispatcher: agent,
+    dispatcher: loaded.agent,
   } as never) as unknown as Promise<Response>
 }
 

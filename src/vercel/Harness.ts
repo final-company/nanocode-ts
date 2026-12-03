@@ -17,12 +17,9 @@ import * as Remote from '../Remote.ts'
 import * as Gateway from './Gateway.ts'
 import * as Journal from './Journal.ts'
 import * as Wasm from './Wasm.ts'
-import * as Bash from '../bash/Bash.ts'
 import type * as FileSystem from '../bash/FileSystem.ts'
 import * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
-import * as Sources from '../bash/Sources.ts'
-import * as SqlFileSystem from '../bash/SqlFileSystem.ts'
 import * as Files from '../internal/Files.ts'
 import * as HandStreams from './Hands.ts'
 import * as Attachments from './internal/Attachments.ts'
@@ -269,21 +266,27 @@ export function create(options: create.Options = {}): Harness {
     const cellFetch = GitHub.wrap(Egress.guard(configuredFetch), {
       token: githubToken ? () => githubToken(ctx.runId) : undefined,
     })
+    const workspace =
+      reused || options.workspace === false
+        ? undefined
+        : await Promise.all([
+            import('../bash/Bash.ts'),
+            import('../bash/Sources.ts'),
+            import('../bash/SqlFileSystem.ts'),
+          ])
     const files = reused
       ? reused.files
-      : options.workspace === false
-        ? undefined
-        : SqlFileSystem.create(sql, {
-            scope,
-            sources: Sources.create({
-              fetch: Egress.guard(),
-              ...(githubToken ? { token: () => githubToken(ctx.runId) } : {}),
-            }),
-          })
+      : workspace?.[2].create(sql, {
+          scope,
+          sources: workspace[1].create({
+            fetch: Egress.guard(),
+            ...(githubToken ? { token: () => githubToken(ctx.runId) } : {}),
+          }),
+        })
     const shell =
-      reused || !files || options.workspace === false
+      !workspace || !files || options.workspace === false
         ? undefined
-        : await Bash.create({
+        : await workspace[0].create({
             fs: files,
             cwd: options.workspace?.cwd ?? '/workspace',
             python: options.workspace?.python ?? {},
