@@ -207,38 +207,10 @@ type ModelHead = {
   abort: AbortController
   chained: boolean
   digest: Promise<string>
-  flight?: Flight
   id: string
   key: string
   length: number
   response: Promise<Response>
-}
-
-type Flight = {
-  body: Uint8Array<ArrayBuffer> | undefined
-  chunks: Uint8Array[]
-  claimed: boolean
-  closed: boolean
-  consumed: Promise<Handoff.Receipt>
-  dispatch: ModelDispatch
-  failure: Error | undefined
-  header: string
-  id: string
-  pulled: (() => void) | undefined
-  reject: (error: Error) => void
-  resolve: (response: Response) => void
-  response: Promise<Response>
-  row: string
-  scope: string
-  settle: (receipt: Handoff.Receipt) => void
-  state: Handoff.State
-  stored: Handoff.Stored
-}
-
-type Sleep = {
-  milliseconds: number
-  resolve: () => void
-  timer: ReturnType<typeof setTimeout> | undefined
 }
 
 type ModelChain = { body: Uint8Array<ArrayBuffer>; delta: number; id: string; next: number | null }
@@ -664,7 +636,6 @@ type HandCheck = {
   expires: number
 }
 const ownerScope = 'owner'
-const handoffRow = 'handoff'
 const unfinishedStatuses = new Set(['queued', 'running'])
 const parentSubmit = 'parent__submit_result'
 const interruptedNote = 'Agent execution interrupted; recovery scheduled'
@@ -872,10 +843,9 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     private readonly modelChainsSlotted = new Set<string>()
     private readonly modelHeads = new Map<string, ModelHead[]>()
     private readonly modelHeadsLive = new Map<string, number>()
-    private readonly flights = new Map<string, Flight>()
+    private readonly handoff: Handoff.Host | undefined
     private readonly wakers = new Set<() => void>()
-    private readonly sleeps = new Set<Sleep>()
-    private dozing = false
+    private readonly begun = new Set<string>()
     private remoteCalls = 0
     private readonly timings = new Map<string, Timing.Timings>()
     private readonly turnTimings = new Map<string, TurnTiming>()
@@ -883,12 +853,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     private readonly counts = {
       runtime_initializations: 0,
       model_dispatches: 0,
-      model_handoff_claims: 0,
-      model_handoff_deliveries: 0,
-      model_handoff_drops: 0,
-      model_handoff_resends: 0,
-      model_handoff_restarts: 0,
-      model_handoff_sends: 0,
       model_head_aborts: 0,
       model_head_claims: 0,
       model_head_prefetches: 0,
@@ -955,6 +919,27 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           ctx.storage.sql.exec('ALTER TABLE hand_sockets ADD COLUMN descriptor TEXT')
       }
       this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
+      this.handoff =
+        env.MODEL_HANDOFF === undefined
+          ? undefined
+          : Handoff.host({
+              awake: () => this.ctx.waitUntil(this.awake()),
+              deadlineMs: () =>
+                policy(this.env.MODEL_HANDOFF_DEADLINE_MS ?? '', 'MODEL_HANDOFF_DEADLINE_MS'),
+              idle: () => this.nap(),
+              key: (dispatch) => modelHeadKey(dispatch as ModelDispatch),
+              object: () => this.ctx.id.toString(),
+              producer: () => this.env.MODEL_HANDOFF!,
+              start: () => {
+                if (!this.pumping) this.ctx.waitUntil(this.held(this.pump(true)))
+              },
+              storage: {
+                getAlarm: () => this.ctx.storage.getAlarm(),
+                setAlarm: (at) => this.ctx.storage.setAlarm(at),
+              },
+              watched: () =>
+                this.ctx.getWebSockets(watchTag).length > 0 || this.eventHub.listening(),
+            })
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
       this.restoreHands()
       this.restoreHandRequests()
@@ -1172,6 +1157,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         if (request.method === 'GET' && parts[2] === 'metrics')
           return json({
             ...this.counts,
+            model_handoff: this.handoff?.counts ?? null,
             object_id: this.ctx.id.toString(),
             alarm_at: await this.ctx.storage.getAlarm(),
             database_bytes: this.ctx.storage.sql.databaseSize,
@@ -2081,7 +2067,11 @@ ${input.request_id}`
       if (this.deleted) return
       this.counts.alarms++
       if (this.metadata.get('child_notices')) void this.childNotify()
-      if (await this.handoffDeferred()) return
+      if (
+        this.handoff &&
+        (await this.handoff.expire({ running: this.pumping })).kind === 'deferred'
+      )
+        return
       await this.held(this.pump())
     }
 
@@ -2313,10 +2303,8 @@ ${input.request_id}`
         const background = this.metadata.first('background:')
         if (!unfinished && !background) {
           this.releaseIdle()
-          const stale = new Set<string>()
-          for (const flight of this.flights.values()) if (!flight.claimed) stale.add(flight.scope)
-          for (const scope of stale) this.dropModelHeads(scope)
-          this.doze()
+          for (const scope of new Set(this.handoff?.unclaimed())) this.handoff?.drop(scope)
+          this.handoff?.doze()
         }
         this.pumping = false
         this.wake()
@@ -3124,7 +3112,7 @@ ${input.request_id}`
                     : modelBody(request)
                 const responding =
                   body instanceof Uint8Array && headable
-                    ? this.headed(scope, dispatch, body, signal, () => created.flush())
+                    ? this.headed(scope, dispatch, body, signal, () => this.flush(scope, created))
                     : egress(this.env).fetch(
                         new Request('https://egress.internal/model', {
                           method: 'POST',
@@ -3152,14 +3140,15 @@ ${input.request_id}`
                 return response
               },
               finishing: (id) => {
+                this.begun.delete(id)
                 this.dropModelHeads(scope)
                 return this.finishing(id, created)
               },
-              ...(this.env.MODEL_HANDOFF === undefined
+              ...(this.handoff === undefined
                 ? {}
                 : {
                     sleep: (milliseconds: number, sleepSignal: AbortSignal) =>
-                      this.sleep(milliseconds, sleepSignal),
+                      this.handoff!.sleep(milliseconds, sleepSignal),
                   }),
               socket: {
                 open: async (request, signal, timing) => {
@@ -4854,57 +4843,13 @@ ${input.request_id}`
           scope: row.scope,
         })
       const chains = new Map<string, Map<string, ModelChainNode>>()
-      const recorded = this.ctx.storage.sql
+      const live = this.ctx.storage.sql
         .exec<{
           scope: string
           id: string
           dispatch: string
-          length: number
-        }>('SELECT scope, id, dispatch, length FROM model_head_chain WHERE dispatch IS NOT NULL')
+        }>('SELECT scope, id, dispatch FROM model_head_chain WHERE dispatch IS NOT NULL')
         .toArray()
-      const live: typeof recorded = []
-      for (const head of recorded) {
-        const parsed = JSON.parse(head.dispatch) as ModelDispatch & { handoff?: unknown }
-        const stored = Handoff.stored(parsed)
-        if (!stored) {
-          live.push(head)
-          continue
-        }
-        if (this.env.MODEL_HANDOFF === undefined) {
-          this.ctx.storage.sql.exec(
-            'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
-            head.scope,
-            head.id,
-          )
-          continue
-        }
-        const { handoff: _, ...dispatch } = parsed
-        const flight = this.flight({
-          body: undefined,
-          dispatch,
-          header: headerJson(dispatch),
-          row: head.id,
-          scope: head.scope,
-          state: { phase: 'sent', at: stored.at, attempt: stored.attempt },
-          stored,
-        })
-        const abort = new AbortController()
-        abort.signal.addEventListener('abort', () => this.settleFlight(flight, 'dropped'), {
-          once: true,
-        })
-        let heads = this.modelHeads.get(head.scope)
-        if (!heads) this.modelHeads.set(head.scope, (heads = []))
-        heads.push({
-          abort,
-          chained: true,
-          digest: Promise.resolve(stored.digest),
-          flight,
-          id: head.id,
-          key: modelHeadKey(dispatch),
-          length: head.length,
-          response: flight.response,
-        })
-      }
       for (const head of live) {
         if (chains.has(head.scope)) continue
         const nodes = new Map<string, ModelChainNode>()
@@ -4994,7 +4939,7 @@ ${input.request_id}`
     private dropModelHeads(scope: string): void {
       for (const head of this.modelHeads.get(scope) ?? []) {
         head.abort.abort()
-        if (!head.flight) this.releaseModelHead(scope, head.id, head.chained)
+        this.releaseModelHead(scope, head.id, head.chained)
         this.counts.model_head_aborts++
       }
       this.modelHeads.delete(scope)
@@ -5064,42 +5009,37 @@ ${input.request_id}`
       dispatch: ModelDispatch,
       body: Uint8Array<ArrayBuffer>,
       signal: AbortSignal,
-      flush?: () => Promise<void>,
+      flush: () => Promise<void>,
     ): Promise<Response> {
       const header = headerJson(dispatch)
+      if (this.handoff && dispatch.provider === 'claude') {
+        this.dropModelHeads(scope)
+        return this.handoff.dispatch({
+          body,
+          flush,
+          header,
+          key: modelHeadKey(dispatch),
+          scope,
+          signal,
+        })
+      }
       const key = modelHeadKey(dispatch)
       const matching = (head: ModelHead) => head.key === key && head.length === body.byteLength
       const candidates = (this.modelHeads.get(scope) ?? []).filter(matching)
-      const handoff = this.env.MODEL_HANDOFF !== undefined && dispatch.provider === 'claude'
-      const digest = candidates.length || handoff ? await bodyDigest(body) : undefined
+      const digest = candidates.length ? await bodyDigest(body) : undefined
       const digests = new Map<ModelHead, string>()
       for (const head of candidates) digests.set(head, await head.digest)
       const heads = this.modelHeads.get(scope) ?? []
       const index = heads.findIndex((head) => matching(head) && digests.get(head) === digest)
       const claimed = index < 0 ? undefined : heads.splice(index, 1)[0]
       if (!claimed) this.dropModelHeads(scope)
-      const stored: Handoff.Stored | undefined =
-        handoff && !claimed && digest !== undefined
-          ? { at: Date.now(), attempt: 1, digest, id: crypto.randomUUID() }
-          : undefined
-      const id =
-        claimed?.id ??
-        (stored
-          ? this.recordHandoff(scope, headerJson({ ...dispatch, handoff: stored }), body.byteLength)
-          : this.writeModelHead(scope, header, body))
+      const id = claimed?.id ?? this.writeModelHead(scope, header, body)
       const written = id !== undefined
       if (claimed) this.counts.model_head_claims++
       else if (written) this.counts.model_head_writes++
       else this.counts.model_head_skips++
-      const flight =
-        claimed?.flight ??
-        (stored && id !== undefined
-          ? this.flight({ body, dispatch, header, row: id, scope, stored })
-          : undefined)
-      if (flight) flight.body = body
-      let held = written && !flight
-      const release = (receipt: Handoff.Receipt) => {
-        if (flight) this.settleFlight(flight, receipt)
+      let held = written
+      const release = () => {
         if (!held || id === undefined) return
         held = false
         this.releaseModelHead(scope, id, claimed?.chained ?? true)
@@ -5107,39 +5047,28 @@ ${input.request_id}`
       const abort = claimed?.abort ?? new AbortController()
       if (signal.aborted) abort.abort()
       else signal.addEventListener('abort', () => abort.abort(), { once: true })
-      abort.signal.addEventListener('abort', () => release('dropped'), { once: true })
+      abort.signal.addEventListener('abort', release, { once: true })
       let response: Response
       try {
-        if (flight) {
-          flight.claimed = true
-          if (claimed) this.counts.model_handoff_claims++
-          if (flight.state.phase === 'recorded') {
-            await flush?.()
-            await this.handoffSend(flight)
-          } else if (this.handoffDue(flight) <= Date.now()) await this.handoffResend(flight)
-          if (flight.state.phase === 'sent') this.nap()
-        }
-        response = flight
-          ? await raced(flight.response, abort.signal)
-          : claimed
-            ? await claimed.response
-            : await egress(this.env).fetch(
-                new Request('https://egress.internal/model', {
-                  method: 'POST',
-                  signal: abort.signal,
-                  headers: {
-                    'content-type': 'application/octet-stream',
-                    'x-nanocode-model': header,
-                  },
-                  body,
-                }),
-              )
+        response = claimed
+          ? await claimed.response
+          : await egress(this.env).fetch(
+              new Request('https://egress.internal/model', {
+                method: 'POST',
+                signal: abort.signal,
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'x-nanocode-model': header,
+                },
+                body,
+              }),
+            )
       } catch (error) {
-        release('dropped')
+        release()
         throw error
       }
       if (!response.body) {
-        release('applied')
+        release()
         return response
       }
       const reader = response.body.getReader()
@@ -5149,16 +5078,16 @@ ${input.request_id}`
             try {
               const chunk = await reader.read()
               if (chunk.done) {
-                release('applied')
+                release()
                 controller.close()
               } else controller.enqueue(chunk.value)
             } catch (error) {
-              release('dropped')
+              release()
               controller.error(error)
             }
           },
           cancel(reason) {
-            release('dropped')
+            release()
             return reader.cancel(reason)
           },
         }),
@@ -5166,181 +5095,23 @@ ${input.request_id}`
       )
     }
 
-    private flight(options: {
-      body: Uint8Array<ArrayBuffer> | undefined
-      dispatch: ModelDispatch
-      header: string
-      row: string
-      scope: string
-      state?: Handoff.State
-      stored: Handoff.Stored
-    }): Flight {
-      let resolve!: (response: Response) => void
-      let reject!: (error: Error) => void
-      let settle!: (receipt: Handoff.Receipt) => void
-      const response = new Promise<Response>((resolved, rejected) => {
-        resolve = resolved
-        reject = rejected
-      })
-      response.catch(() => undefined)
-      const flight: Flight = {
-        body: options.body,
-        chunks: [],
-        claimed: false,
-        closed: false,
-        consumed: new Promise<Handoff.Receipt>((resolved) => {
-          settle = resolved
-        }),
-        dispatch: options.dispatch,
-        failure: undefined,
-        header: options.header,
-        id: options.stored.id,
-        pulled: undefined,
-        reject,
-        resolve,
-        response,
-        row: options.row,
-        scope: options.scope,
-        settle,
-        state: options.state ?? { phase: 'recorded', attempt: options.stored.attempt },
-        stored: options.stored,
-      }
-      this.flights.set(flight.id, flight)
-      return flight
-    }
-
-    private settleFlight(flight: Flight, receipt: Handoff.Receipt): void {
-      if (flight.state.phase === 'applied' || flight.state.phase === 'abandoned') return
-      flight.state = receipt === 'applied' ? { phase: 'applied' } : { phase: 'abandoned' }
-      if (this.flights.get(flight.id) === flight) this.flights.delete(flight.id)
-      if (flight.row !== handoffRow)
-        this.ctx.storage.sql.exec(
-          'DELETE FROM model_head_chain WHERE scope = ? AND id = ?',
-          flight.scope,
-          flight.row,
-        )
-      flight.reject(new Error('model handoff ' + flight.id + ' was abandoned'))
-      flight.closed = true
-      flight.pulled?.()
-      flight.pulled = undefined
-      flight.body = undefined
-      flight.settle(receipt)
-    }
-
-    private handoffDue(flight: Flight): number {
-      const deadline = policy(this.env.MODEL_HANDOFF_DEADLINE_MS ?? '', 'MODEL_HANDOFF_DEADLINE_MS')
-      const state = flight.state
-      if (state.phase === 'sent' || state.phase === 'delivering') return state.at + deadline
-      if (state.phase === 'recorded') return flight.stored.at + deadline
-      return Infinity
-    }
-
-    private async handoffSend(flight: Flight): Promise<void> {
-      const producer = this.env.MODEL_HANDOFF
-      if (!producer) throw new Error('MODEL_HANDOFF is not bound')
-      const body = flight.body
-      if (!body) throw new Error('model handoff ' + flight.id + ' has no request body to send')
-      const object = this.ctx.id.toString()
-      const attempt =
-        flight.state.phase === 'recorded' ? flight.state.attempt : flight.stored.attempt
-      await producer.send(
-        {
-          attempt,
-          body: Handoff.inline({ body, dispatch: flight.id, header: flight.header, object })
-            ? body
-            : null,
-          dispatch: flight.id,
-          header: flight.header,
-          object,
-          watched: this.ctx.getWebSockets(watchTag).length > 0 || this.eventHub.listening(),
-        },
-        { contentType: 'v8' },
-      )
-      this.counts.model_handoff_sends++
-      if (flight.state.phase === 'recorded')
-        flight.state = { phase: 'sent', at: Date.now(), attempt }
-      const due = this.handoffDue(flight)
-      const armed = await this.ctx.storage.getAlarm()
-      if (armed === null || armed > due) await this.ctx.storage.setAlarm(due)
-    }
-
-    private async handoffResend(flight: Flight): Promise<void> {
-      if (flight.state.phase !== 'sent') return
-      const stored = { ...flight.stored, at: Date.now(), attempt: flight.state.attempt + 1 }
-      this.ctx.storage.sql.exec(
-        'UPDATE model_head_chain SET dispatch = ? WHERE scope = ? AND id = ? AND dispatch IS NOT NULL',
-        headerJson({ ...flight.dispatch, handoff: stored }),
-        flight.scope,
-        flight.row,
-      )
-      flight.stored = stored
-      flight.state = { phase: 'recorded', attempt: stored.attempt }
-      this.counts.model_handoff_resends++
-      await this.handoffSend(flight)
-    }
-
-    private async handoffDeferred(): Promise<boolean> {
-      if (!this.flights.size || !this.pumping) return false
-      if ([...this.flights.values()].some((flight) => !flight.claimed)) return false
-      const now = Date.now()
-      let earliest = Infinity
-      for (const flight of [...this.flights.values()]) {
-        const due = this.handoffDue(flight)
-        if (due > now) {
-          earliest = Math.min(earliest, due)
-          continue
-        }
-        if (flight.state.phase === 'sent') {
-          await this.handoffResend(flight)
-          earliest = Math.min(earliest, this.handoffDue(flight))
-          continue
-        }
-        flight.failure = new Error('model handoff ' + flight.id + ' stopped delivering')
-        flight.closed = true
-        flight.pulled?.()
-        flight.pulled = undefined
-      }
-      if (earliest !== Infinity) await this.ctx.storage.setAlarm(earliest)
-      return true
-    }
-
     private held(work: Promise<unknown>): Promise<unknown> {
-      if (this.env.MODEL_HANDOFF === undefined) return work
-      this.rouse()
+      if (!this.handoff) return work
+      this.handoff.rouse()
       return Promise.race([work, this.awake()])
     }
 
-    private sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
-      this.rouse()
-      return new Promise<void>((resolve) => {
-        const entry: Sleep = {
-          milliseconds,
-          resolve: () => {
-            this.sleeps.delete(entry)
-            if (entry.timer !== undefined) clearTimeout(entry.timer)
-            resolve()
-          },
-          timer: undefined,
-        }
-        this.sleeps.add(entry)
-        if (signal.aborted) entry.resolve()
-        else signal.addEventListener('abort', entry.resolve, { once: true })
-        if (this.sleeps.has(entry)) entry.timer = setTimeout(entry.resolve, milliseconds)
-      })
-    }
-
-    private doze(): void {
-      this.dozing = true
-      for (const entry of this.sleeps) {
-        if (entry.timer !== undefined) clearTimeout(entry.timer)
-        entry.timer = undefined
+    private async flush(scope: string, runtime: AgentRuntime.AgentRuntime): Promise<void> {
+      const active = this.driving.get(scope)
+      if (
+        active !== undefined &&
+        !this.turnTimings.get(active)?.recovered &&
+        !this.begun.has(active)
+      ) {
+        this.begun.add(active)
+        return
       }
-    }
-
-    private rouse(): void {
-      if (!this.dozing) return
-      this.dozing = false
-      for (const entry of this.sleeps) entry.timer ??= setTimeout(entry.resolve, entry.milliseconds)
+      await runtime.flush()
     }
 
     private awake(): Promise<void> {
@@ -5349,7 +5120,7 @@ ${input.request_id}`
 
     private nap(): void {
       if (this.remoteCalls) return
-      this.doze()
+      this.handoff?.doze()
       this.wake()
     }
 
@@ -5358,104 +5129,14 @@ ${input.request_id}`
       this.wakers.clear()
     }
 
-    private recordHandoff(scope: string, dispatch: string, length: number): string {
-      const shared = [...this.flights.values()].some(
-        (flight) => flight.scope === scope && flight.row === handoffRow,
-      )
-      const row = shared ? handoffRow + ':' + crypto.randomUUID() : handoffRow
-      this.ctx.storage.sql.exec(
-        'INSERT INTO model_head_chain VALUES (?, ?, ?, NULL, 0, 0, ?, ?) ON CONFLICT (scope, id) DO UPDATE SET dispatch = excluded.dispatch, base = NULL, prefix = 0, suffix = 0, length = excluded.length, bytes = excluded.bytes',
-        scope,
-        row,
-        dispatch,
-        length,
-        new Uint8Array(0),
-      )
-      return row
-    }
-
     async handoffBody(dispatch: string): Promise<Uint8Array | null> {
-      const flight = this.flights.get(dispatch)
-      if (!flight || this.deleted) return null
-      return flight.body ?? null
+      if (this.deleted) return null
+      return this.handoff?.body(dispatch) ?? null
     }
 
     async handoffDeliver(part: Handoff.Part): Promise<Handoff.Receipt> {
-      const flight = this.flights.get(part.dispatch)
-      if (!flight || this.deleted) {
-        this.counts.model_handoff_drops++
-        return 'dropped'
-      }
-      const admission = Handoff.admit(flight.state, { part })
-      if (admission.kind === 'drop') {
-        this.counts.model_handoff_drops++
-        return 'dropped'
-      }
-      if (admission.kind === 'restart') {
-        this.counts.model_handoff_restarts++
-        return 'restart'
-      }
-      if (admission.kind === 'duplicate')
-        return flight.state.phase === 'delivered' ? await flight.consumed : 'accepted'
-      this.counts.model_handoff_deliveries++
-      this.ctx.waitUntil(this.awake())
-      this.rouse()
-      if (admission.start && part.failure !== null) {
-        const failure = new Error(part.failure)
-        flight.reject(failure)
-        flight.state = { phase: 'delivered', attempt: part.attempt }
-      } else if (admission.start) {
-        const head = part.head!
-        flight.state = { phase: 'delivering', at: Date.now(), attempt: part.attempt, delivered: 0 }
-        const nap = () => this.nap()
-        flight.resolve(
-          new Response(
-            new ReadableStream<Uint8Array>(
-              {
-                async pull(controller) {
-                  for (;;) {
-                    const chunk = flight.chunks.shift()
-                    if (chunk) {
-                      controller.enqueue(chunk)
-                      return
-                    }
-                    if (flight.failure) {
-                      controller.error(flight.failure)
-                      return
-                    }
-                    if (flight.closed) {
-                      controller.close()
-                      return
-                    }
-                    await new Promise<void>((resolve) => {
-                      flight.pulled = resolve
-                      nap()
-                    })
-                  }
-                },
-              },
-              { highWaterMark: 0 },
-            ),
-            { headers: head.headers, status: head.status, statusText: head.statusText },
-          ),
-        )
-      }
-      if (flight.state.phase === 'delivering') {
-        if (admission.bytes.byteLength) flight.chunks.push(admission.bytes)
-        flight.state = {
-          ...flight.state,
-          at: Date.now(),
-          delivered: flight.state.delivered + admission.bytes.byteLength,
-        }
-        if (admission.final) {
-          flight.closed = true
-          flight.state = { phase: 'delivered', attempt: part.attempt }
-        }
-        flight.pulled?.()
-        flight.pulled = undefined
-      }
-      if (!flight.claimed && !this.pumping) this.ctx.waitUntil(this.held(this.pump(true)))
-      return admission.final ? await flight.consumed : 'accepted'
+      if (!this.handoff || this.deleted) return 'dropped'
+      return this.handoff.deliver(part)
     }
 
     private dispatchBlocked(scope: string): boolean {

@@ -1753,3 +1753,38 @@ Measured on a hosted Hand (x86_64, 4 CPUs, Node 24.22.3, workerd 1.20261120.1) a
 ## 2026-12-03: `HostOptions.log_at_risk` bounds the gate log's un-gated model output
 
 `log_at_risk` reaches the `configure` command as `at_risk` and sets the gate writer's `AtRisk { max }` for gate-log sessions; the value is saved and restored with the other gate-log thread locals when the module switches objects. 0 gates every model output, so a turn's progress is durable before the next model call; unset keeps `max: None`, the gate log as before. The `flush` command now does nothing on a gate-log session, whose session store keeps no turn rows to flush; on OneLog it still flushes. Why: a host that hands model calls off lets the object be evicted during every long call, and without these gates the resumed runtime restarted the turn from its admission (next entry).
+
+## 2026-12-03: the handoff host is a module, its record rides the Queue message, and the gate log gates model output for it
+
+What changed, and why:
+
+- `Handoff.host(options)` holds the Durable Object side of the handoff (dispatch, deliver, body, expire, parked sleeps). App delegates to it, and any Durable Object host that drives AgentRuntime can use it: the gate-log measurements below use a bare host that drives AgentRuntime directly, because App cannot run the gate log (it admits a turn before the session opens, and a gate-log thread refuses log access until then: "thread owner keeps a gate log, which opens with its session").
+- No handoff row. The Queue message carries a ticket (`at`, `digest`, `key`, `length`, `note`, `scope`) and the Worker returns it on the first part of each delivery, so an evicted object rebuilds the flight from the delivery itself. A delivery whose digest matches a request the resumed runtime already re-dispatched is adopted by that request, and the second delivery of the same request is dropped, so one response is applied per request. The cost: an evicted object that something else wakes before the delivery (a turn admitted mid-wait, an alarm) re-dispatches the in-flight request, which is a second provider call. A durable record per model call would avoid it, at two rows a turn, about $88K per million agent-months at $1 per million rows; that pays off only if more than one turn in roughly 5,000 to 50,000 is woken mid-wait after an eviction (at $0.01 to $0.10 per model call), so the record is left out. `note` is the host's own string: the bare host stores the turn's prompt and request id there, to resubmit a turn whose admission the gate log did not keep.
+- Request bodies are copied when they are handed off. The bridge hands a whole body as a view into a buffer it reuses, so a body kept for `handoffBody` or a resend changed under the flight, and v8-serializing the view into an inline Queue message failed (`Unknown Internal Error (15000)` from `send`, first seen on the request after a compaction).
+- The first model call of a fresh turn skips the flush (nothing is fused yet, and the admission is durable on OneLog). An alarm is set only when none is armed, so the turn watchdog doubles as the deadline.
+- `HostOptions.log_at_risk` sets the gate writer's `AtRisk { max }`; 0 gates every model output. Without it, an eviction mid-turn lost the turn's progress (the gate log keeps model output only at gates), the resumed runtime re-rendered the turn's first request, the claim missed, and with every call longer than the 10 s eviction window the turn re-dispatched its first request forever (seen in the harness). The Flush command does nothing on the gate log, whose session store keeps nothing to flush. Calling `GateFactLog::ack` from Flush instead made the next model output fail (`retry`, then the runtime closed).
+- `resume: true` is not used with the handoff: after an eviction during a turn's second call the host resubmits the turn, the resume path renders the turn's first request, sends it, and the runtime then asks for the second, so every such recovery cost one wasted provider call (6 in 6 recoveries).
+
+Measured on a hosted Hand (x86_64, 4 CPUs, shared), workerd 1.20261120.1, SQLite on local disk, with `node output/handoff/run.ts` (ignored `output/handoff/`): history built with an instant mock model, then 10 timed turns in memory, 10 cold turns (the object evicted with `workerd:unsafe` before every delivery) and 3 turns with 12 s model calls and no forced eviction (workerd hibernated the object 10 s into every wait). Two model calls and one effect-free tool per turn; the mock answers the compaction prompt, and compaction runs about every 550 turns of this workload. One run per lane, p50 per turn; this commit's module built against nanocode 961ef420f.
+
+| gate log, bare host | base | handoff in memory | handoff cold | handoff, 12 s calls |
+| --- | --- | --- | --- | --- |
+| DO active ms, 200 turns | 109 | 45 | 121 | 165 of a 24.4 s turn |
+| DO active ms, 1,000 turns | 66 | 48 | 218 | 267 of 24.6 s |
+| DO active ms, 6,400 turns | 89 | 34 | 178 | 221 of 24.5 s |
+| rows written, every size | 1 | 3 | 3 | 3 |
+| rows read, 200 / 1,000 / 6,400 turns | 1 | 3 | 1,316 / 2,828 / 2,462 | 1,352 / 2,864 / 2,498 |
+
+The base path holds the model call: 24,308 ms active of a 24.3 s turn with 12 s calls at 200 turns. The cold open reads the session's log back to its last compaction, so its reads and time stay bounded by the compaction cycle (2,462 rows at 6,400 turns against 2,828 at 1,000) but do not reach zero: only the resume path opens with `open_resumed`, and it serves a new turn's first request, not a recovered one. Every lane applied one response per request: provider calls equal two per turn, no request body reached the provider twice, and only the effect-free tool reran after a cold recovery (one extra run per recovered turn).
+
+| OneLog, App, 200 turns | base | handoff in memory | handoff cold | handoff, 12 s calls |
+| --- | --- | --- | --- | --- |
+| DO active ms | 174 | 64 | 1,719 | 1,225 of a 25.3 s turn |
+| rows written (+ setAlarm rows) | 10 | 11 | 15 (+0.5) | 13 (+1.7) |
+| rows read | 99 | 102 | 18,102 | 12,683 |
+
+With 12 s calls the base path re-armed its watchdog alarm about three times a turn while it held the fetch: 10 rows written and 3 setAlarm rows per turn, against 13 and 1.7 with the handoff. The first design of the handoff (a `model_head_chain` row per call, a flush before every call) wrote 13 rows per turn in memory on OneLog and 5 on the gate log.
+
+Still open: rows written stay 1 per turn above the base path on OneLog in memory (the flush before a turn's second call) and 2 above on the gate log (both model outputs are gated; the reply gate already covers the last one, so gating only outputs that call tools would make it 1). The cold path is 121 to 218 ms, above 100 ms, because the cold open reads the log back to the last compaction; a resumed open for a recovered turn would remove those reads. Neither is in this package: both are in nanocode.
+
+Checks: `npm run check:types`, `npm run build:ts`, the main module built against nanocode a990e00a8 (sha256 134e755f), `node scripts/drill.ts` on it (7 of 7: charge, waiting, failure, handoff-crash, handoff-restart, handoff-double and handoff-worker-dies each ran one charge and completed the turn) and `scripts/measure-reopen.ts` (reopen growth 1.02x, turn max 23.3 MiB of 32.0).
