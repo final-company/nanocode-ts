@@ -32,6 +32,26 @@ thread_local! {
     static VALUE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+pub(crate) type Saved = (Option<Migrated>, Option<usize>, Option<RegionWrite>, std::collections::HashMap<usize, u32>);
+
+pub(crate) fn save() -> Saved {
+    let saved = (
+        MIGRATED.with(|v| v.borrow_mut().take()),
+        VALUE_LIMIT.get(),
+        REGION.with(|v| v.borrow_mut().take()),
+        SENT.with(|v| std::mem::take(&mut *v.borrow_mut())),
+    );
+    VALUE_LIMIT.set(None);
+    saved
+}
+
+pub(crate) fn restore(saved: Saved) {
+    MIGRATED.with(|v| *v.borrow_mut() = saved.0);
+    VALUE_LIMIT.set(saved.1);
+    REGION.with(|v| *v.borrow_mut() = saved.2);
+    SENT.with(|v| *v.borrow_mut() = saved.3);
+}
+
 pub fn configure_value_limit(limit: Option<usize>) {
     VALUE_LIMIT.set(limit);
 }
@@ -65,7 +85,7 @@ struct RegionHead<'a> {
     session_id: &'a str,
 }
 
-struct RegionWrite {
+pub(crate) struct RegionWrite {
     bytes: Option<Vec<u8>>,
     session: String,
 }

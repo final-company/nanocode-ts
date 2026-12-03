@@ -22,7 +22,23 @@ use super::bridge::{call, spawn};
 thread_local! {
     static ACTIVITY: RefCell<Vec<RemoteActivity>> = const { RefCell::new(Vec::new()) };
     static ANSWERED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
-    static CATALOGS: RemoteCatalogs = RemoteCatalogs::default();
+    static CATALOGS: RefCell<RemoteCatalogs> = RefCell::new(RemoteCatalogs::default());
+}
+
+pub(crate) type Saved = (Vec<RemoteActivity>, BTreeSet<String>, RemoteCatalogs);
+
+pub(crate) fn save() -> Saved {
+    (
+        ACTIVITY.with(|v| std::mem::take(&mut *v.borrow_mut())),
+        ANSWERED.with(|v| std::mem::take(&mut *v.borrow_mut())),
+        CATALOGS.with(|v| std::mem::take(&mut *v.borrow_mut())),
+    )
+}
+
+pub(crate) fn restore(saved: Saved) {
+    ACTIVITY.with(|v| *v.borrow_mut() = saved.0);
+    ANSWERED.with(|v| *v.borrow_mut() = saved.1);
+    CATALOGS.with(|v| *v.borrow_mut() = saved.2);
 }
 
 fn decode_catalog(
@@ -30,7 +46,7 @@ fn decode_catalog(
     max_frame_bytes: usize,
 ) -> Result<(RemoteCatalog, CatalogLease), String> {
     CATALOGS
-        .with(|catalogs| catalogs.decode(text, max_frame_bytes, None))
+        .with_borrow(|catalogs| catalogs.decode(text, max_frame_bytes, None))
         .map_err(|e| e.to_string())
 }
 

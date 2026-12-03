@@ -18,6 +18,18 @@ thread_local! {
     static PUBLISHED: Cell<bool> = const { Cell::new(true) };
 }
 
+pub(crate) fn save() -> (bool, bool) {
+    let saved = (LIVE.get(), PUBLISHED.get());
+    LIVE.set(true);
+    PUBLISHED.set(true);
+    saved
+}
+
+pub(crate) fn restore(saved: (bool, bool)) {
+    LIVE.set(saved.0);
+    PUBLISHED.set(saved.1);
+}
+
 pub fn configure(live: bool, published: bool) {
     LIVE.set(live);
     PUBLISHED.set(published);

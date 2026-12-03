@@ -106,6 +106,25 @@ thread_local! {
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(crate) type Saved = (bool, bool, Option<SharedGates>);
+
+pub(crate) fn save() -> Saved {
+    let saved = (
+        SHARDED.get(),
+        SOLE.get(),
+        STORE.with(|v| v.borrow_mut().take()),
+    );
+    SHARDED.set(false);
+    SOLE.set(false);
+    saved
+}
+
+pub(crate) fn restore(saved: Saved) {
+    SHARDED.set(saved.0);
+    SOLE.set(saved.1);
+    STORE.with(|v| *v.borrow_mut() = saved.2);
+}
+
 pub fn configure_shard(sharded: bool) {
     SHARDED.set(sharded);
 }

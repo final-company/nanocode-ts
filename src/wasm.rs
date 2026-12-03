@@ -920,6 +920,116 @@ thread_local! {
     static CHILD: Cell<bool> = const { Cell::new(false) };
     static HEDGING: RefCell<Option<(HedgePolicy, Arc<Hedging>)>> = const { RefCell::new(None) };
     static WEBSOCKET_MESSAGE_BYTES_MAX: Cell<Option<u64>> = const { Cell::new(None) };
+    static OBJECTS: RefCell<HashMap<String, ObjectContext>> = RefCell::new(HashMap::new());
+    static ACTIVE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+use futures_executor::LocalPool;
+
+struct ObjectContext {
+    phase: Phase,
+    logs: HashMap<String, Arc<Log>>,
+    blob_threshold: Option<usize>,
+    gate_log: bool,
+    restarts: Option<u64>,
+    retain_finished: Option<usize>,
+    memory_budget: Option<nanocode_sync::Budget>,
+    child: bool,
+    hedging: Option<(HedgePolicy, Arc<Hedging>)>,
+    websocket_message_bytes_max: Option<u64>,
+    pool: LocalPool,
+    modules: Modules,
+}
+
+struct Modules {
+    branch: branch::Saved,
+    events: (bool, bool),
+    gates: gates::Saved,
+    remote: remote::Saved,
+    store: store::Saved,
+    threads: threads::Saved,
+}
+
+
+
+fn save_modules() -> Modules {
+    Modules {
+        branch: branch::save(),
+        events: events::save(),
+        gates: gates::save(),
+        remote: remote::save(),
+        store: store::save(),
+        threads: threads::save(),
+    }
+}
+
+fn restore_modules(m: Modules) {
+    branch::restore(m.branch);
+    events::restore(m.events);
+    gates::restore(m.gates);
+    remote::restore(m.remote);
+    store::restore(m.store);
+    threads::restore(m.threads);
+}
+
+fn save_context() -> ObjectContext {
+    ObjectContext {
+        phase: PHASE.with(|v| std::mem::replace(&mut *v.borrow_mut(), Phase::Empty)),
+        logs: LOGS.with(|v| std::mem::take(&mut *v.borrow_mut())),
+        blob_threshold: BLOB_THRESHOLD.get(),
+        gate_log: GATE_LOG.get(),
+        restarts: RESTARTS.get(),
+        retain_finished: RETAIN_FINISHED.get(),
+        memory_budget: MEMORY_BUDGET.with(|v| v.borrow_mut().take()),
+        child: CHILD.get(),
+        hedging: HEDGING.with(|v| v.borrow_mut().take()),
+        websocket_message_bytes_max: WEBSOCKET_MESSAGE_BYTES_MAX.get(),
+        pool: bridge::save_pool(),
+        modules: save_modules(),
+    }
+}
+
+fn restore_context(ctx: ObjectContext) {
+    PHASE.set(ctx.phase);
+    LOGS.with(|v| *v.borrow_mut() = ctx.logs);
+    BLOB_THRESHOLD.set(ctx.blob_threshold);
+    GATE_LOG.set(ctx.gate_log);
+    RESTARTS.set(ctx.restarts);
+    RETAIN_FINISHED.set(ctx.retain_finished);
+    MEMORY_BUDGET.with(|v| *v.borrow_mut() = ctx.memory_budget);
+    CHILD.set(ctx.child);
+    HEDGING.with(|v| *v.borrow_mut() = ctx.hedging);
+    WEBSOCKET_MESSAGE_BYTES_MAX.set(ctx.websocket_message_bytes_max);
+    bridge::restore_pool(ctx.pool);
+    restore_modules(ctx.modules);
+}
+
+fn activate_object(scope: &str) {
+    let previous = ACTIVE.with(|v| v.borrow_mut().replace(scope.to_owned()));
+    if previous.as_deref() == Some(scope) {
+        return;
+    }
+    if let Some(prev_scope) = previous {
+        let saved = save_context();
+        OBJECTS.with_borrow_mut(|objects| objects.insert(prev_scope, saved));
+    }
+    if let Some(ctx) = OBJECTS.with_borrow_mut(|objects| objects.remove(scope)) {
+        restore_context(ctx);
+    }
+}
+
+fn deactivate_object() {
+    if let Some(scope) = ACTIVE.with(|v| v.borrow_mut().take()) {
+        let saved = save_context();
+        OBJECTS.with_borrow_mut(|objects| objects.insert(scope, saved));
+    }
+}
+
+fn drop_object(scope: &str) {
+    OBJECTS.with_borrow_mut(|objects| objects.remove(scope));
+    if ACTIVE.with_borrow(|a| a.as_deref() == Some(scope)) {
+        ACTIVE.with(|v| *v.borrow_mut() = None);
+    }
 }
 
 #[derive(Deserialize)]
@@ -2129,7 +2239,7 @@ async fn init(config: Value) -> Result<Value, String> {
         }
     };
     let admitted = PHASE.with_borrow_mut(|phase| {
-        matches!(phase, Phase::Empty) && {
+        matches!(phase, Phase::Empty | Phase::Closed) && {
             *phase = Phase::Starting;
             true
         }
@@ -2435,9 +2545,11 @@ async fn dispose() -> Result<Value, String> {
         PHASE.set(Phase::Closed);
         return Ok(Value::Null);
     };
+    let scope = session.scope.clone();
     let shutdown = session.inbox.shutdown().await.map_err(text);
     drop(session);
     PHASE.set(Phase::Closed);
+    drop_object(&scope);
     shutdown.map(|()| Value::Null)
 }
 
@@ -2996,4 +3108,16 @@ pub unsafe extern "C" fn command(id: u32, pointer: *mut u8, length: usize) {
             },
         );
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn activate(pointer: *mut u8, length: usize) {
+    let bytes = unsafe { bridge::take_bytes(pointer, length) };
+    let scope = std::str::from_utf8(&bytes).expect("activate scope is not UTF-8");
+    activate_object(scope);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn deactivate() {
+    deactivate_object();
 }

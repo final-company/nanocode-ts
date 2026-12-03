@@ -21,6 +21,16 @@ thread_local! {
     static THREADS: RefCell<Option<Arc<ThreadLogs>>> = const { RefCell::new(None) };
 }
 
+pub(crate) type Saved = Option<Arc<ThreadLogs>>;
+
+pub(crate) fn save() -> Saved {
+    THREADS.with(|v| v.borrow_mut().take())
+}
+
+pub(crate) fn restore(saved: Saved) {
+    THREADS.with(|v| *v.borrow_mut() = saved);
+}
+
 pub async fn threads() -> Result<Arc<ThreadLogs>, StoreError> {
     if let Some(threads) = THREADS.with_borrow(Clone::clone) {
         return Ok(threads);

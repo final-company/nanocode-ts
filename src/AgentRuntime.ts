@@ -2570,6 +2570,8 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     output_length(): number
     poll(): void
     resume(pointer: number, length: number): number
+    activate(pointer: number, length: number): void
+    deactivate(): void
   } & Record<Contracts.EngineCall, (id: number, pointer: number, length: number) => void>
 
   let active: {
@@ -2579,8 +2581,17 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     reply: Uint8Array
   }
 
+  let nextId = 0
+
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(wasm.memory.buffer, pointer, length)
+
+  function setObject(id: string) {
+    const encoded = new TextEncoder().encode(id)
+    const pointer = wasm.allocate(encoded.byteLength)
+    new Uint8Array(wasm.memory.buffer, pointer, encoded.byteLength).set(encoded)
+    wasm.activate(pointer, encoded.byteLength)
+  }
 
   const imports = {
     dispatch: (id: number, pointer: number, length: number) =>
@@ -2627,12 +2638,14 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   return async (_module: WebAssembly.Module, host: Contracts.EngineHost): Promise<Contracts.Engine> => {
     if (!wasm) wasm = (await instance).exports as unknown as Exports
     const stored = new Map<bigint, Uint8Array>()
+    const objectId = String(nextId++)
     return {
       get memoryBytes() {
         return wasm.memory.buffer.byteLength
       },
       enter(call, id, length, fill) {
         active = { host, stored, sql: undefined, reply: new Uint8Array(0) }
+        setObject(objectId)
         if (call && fill) {
           const pointer = wasm.allocate(length)
           fill(new Uint8Array(wasm.memory.buffer, pointer, length))
@@ -2642,6 +2655,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
       },
       resume(input, read) {
         active = { host, stored, sql: read, reply: new Uint8Array(0) }
+        setObject(objectId)
         try {
           const pointer = wasm.allocate(input.byteLength)
           new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)

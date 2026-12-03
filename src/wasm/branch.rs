@@ -19,6 +19,16 @@ thread_local! {
     static IMPORTS: RefCell<HashMap<String, (BranchExport, BranchImport)>> = RefCell::new(HashMap::new());
 }
 
+pub(crate) type Saved = HashMap<String, (BranchExport, BranchImport)>;
+
+pub(crate) fn save() -> Saved {
+    IMPORTS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+pub(crate) fn restore(saved: Saved) {
+    IMPORTS.with(|v| *v.borrow_mut() = saved);
+}
+
 fn sessions() -> Result<SessionStore, String> {
     Ok(ready()?.store.clone())
 }
