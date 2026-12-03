@@ -300,7 +300,7 @@ export function create(options: create.Options = {}): Harness {
       options.mcp?.fetch?.(ctx.runId) ??
       ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init))
     const stop = () => void runtime.dispose().catch(() => undefined)
-    let held: hold.ReturnType | undefined
+    let held: Journal.Hold | undefined
     let unhint: (() => void) | undefined
     let kept: Warm | undefined
     ctx.signal.addEventListener('abort', stop, { once: true })
@@ -350,7 +350,10 @@ export function create(options: create.Options = {}): Harness {
             },
             {
               ...(shell ? { workspace: shell.workspace() } : {}),
-              fetch: cellFetch,
+              fetch: async (input, init) => {
+                await bound.journal.cover()
+                return cellFetch(input, init)
+              },
               ...(options.mcp?.store || options.mcp?.failureMs !== undefined
                 ? {
                     mcp: {
@@ -366,6 +369,7 @@ export function create(options: create.Options = {}): Harness {
                     remote: {
                       failed: () => executor.failure !== undefined,
                       execute: async (request: { op: string; durable?: boolean }, id: number) => {
+                        await bound.journal.cover()
                         if (request.op === 'remote_send' && request.durable !== false)
                           await bound.journal.durable()
                         return executor.execute(
@@ -379,6 +383,7 @@ export function create(options: create.Options = {}): Harness {
                   }
                 : {}),
               dispatch: async (request, signal) => {
+                await bound.journal.cover()
                 const body =
                   request.body instanceof Uint8Array
                     ? request.body
@@ -401,10 +406,24 @@ export function create(options: create.Options = {}): Harness {
                     ? wallet(whole, signal)
                     : dispatch(whole, signal)
               },
-              ...(plan?.socket ? { socket: plan.socket } : {}),
+              ...(plan?.socket
+                ? {
+                    socket: {
+                      open: async (request, signal, timing) => {
+                        await bound.journal.cover()
+                        return plan.socket!.open(request, signal, timing)
+                      },
+                      admit: (origin, subagent) => plan.socket!.admit(origin, subagent),
+                      ...(plan.socket.release
+                        ? { release: (spare) => plan.socket!.release!(spare) }
+                        : {}),
+                    },
+                  }
+                : {}),
               tools: {
-                call: (name, input, signal, { call_id }) => {
+                call: async (name, input, signal, { call_id }) => {
                   bound.counts.tool_calls++
+                  await bound.journal.cover()
                   return callTool(bound.ctx, bound.journal, tools, name, input, signal, {
                     callId: call_id,
                     gates: gates !== undefined,
@@ -435,7 +454,7 @@ export function create(options: create.Options = {}): Harness {
       unhint = ctx.onHint?.((hint) => {
         if (hint.eventType === 'hook_received') hinted++
       })
-      held = hold(ctx)
+      held = journal.hold()
       for (;;) {
         if (read) read = false
         else if (!unhint || hinted !== seen) {
@@ -466,7 +485,7 @@ export function create(options: create.Options = {}): Harness {
             if (options.lingerMs && ctx.onHint && !ctx.signal.aborted) {
               await held.end()
               await settled()
-              held = hold(ctx)
+              held = journal.hold()
               if (await lingered(ctx, options.lingerMs)) {
                 read = true
                 continue
@@ -492,7 +511,7 @@ export function create(options: create.Options = {}): Harness {
           await runtime.setThinking(wanted)
           applied = wanted
         }
-        await held.begin()
+        await held.arm()
         const driving = runtime.drive(next.report.request_id)
         const steering = steer(
           ctx,
@@ -591,7 +610,7 @@ export function create(options: create.Options = {}): Harness {
       const journal = Journal.create(ctx, {
         batchMs: options.batchMs,
         durability: gates ? 'strict' : durability,
-        ...(gates ? { markSettled: false } : {}),
+        ...(gates ? { fold: true, markSettled: false } : {}),
         replicas: options.replicas,
       })
       const replay_ms = performance.now() - started
@@ -830,7 +849,10 @@ export function isIdle(state: SessionState, options: isIdle.Options): boolean {
 
 function holdClosed(state: SessionState): boolean {
   for (let n = state.effectOrder.length - 1; n >= 0; n--)
-    if (state.effectOrder[n]!.name === 'nanocode.hold')
+    if (
+      state.effectOrder[n]!.name === Journal.holdStep ||
+      state.effectOrder[n]!.name === Journal.heldStep
+    )
       return state.effectOrder[n]!.status === 'completed'
   return true
 }
@@ -844,7 +866,11 @@ export declare namespace isIdle {
 export function waiting(state: SessionState): Submission[] {
   const resolved = new Set<string>()
   for (const record of state.effectOrder)
-    if (record.status === 'completed' || record.status === 'failed')
+    if (
+      record.status === 'completed' ||
+      record.status === 'failed' ||
+      record.name === Journal.heldStep
+    )
       for (const id of record.placed) resolved.add(id)
   return state.submissions.filter(
     (submission) =>
@@ -1116,46 +1142,6 @@ async function callTool(
       )
     ctx.halt?.(error)
     throw error
-  }
-}
-
-function hold(ctx: DriveContext): hold.ReturnType {
-  let begun: Promise<void> | undefined
-  let effect: Promise<void> | undefined
-  let release = () => {}
-  const released = new Promise<void>((resolve) => {
-    release = resolve
-  })
-
-  return {
-    begin() {
-      begun ??= new Promise<void>((resolve, reject) => {
-        effect = ctx.effect(
-          `nanocode.hold:${crypto.randomUUID()}`,
-          { name: 'nanocode.hold', replay: 'safe', input: {} },
-          (io) => {
-            resolve()
-            return new Promise<void>((done) => {
-              void released.then(done)
-              io.signal.addEventListener('abort', () => done(), { once: true })
-            })
-          },
-        )
-        effect.catch(reject)
-      })
-      return begun
-    },
-    async end() {
-      release()
-      await effect?.catch((error: unknown) => ctx.halt?.(error))
-    },
-  }
-}
-
-declare namespace hold {
-  type ReturnType = {
-    begin(): Promise<void>
-    end(): Promise<void>
   }
 }
 

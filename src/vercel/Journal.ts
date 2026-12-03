@@ -6,6 +6,10 @@ import * as LocalSql from './internal/LocalSql.ts'
 
 export const sqlStep = 'nanocode.sql'
 
+export const heldStep = 'nanocode.sql.held'
+
+export const holdStep = 'nanocode.hold'
+
 export type Transaction = {
   kind: Contracts.SqlKind
   access?: Contracts.SqlAccess | undefined
@@ -77,10 +81,18 @@ export type Stats = {
   batch_wait_ms: number
 }
 
+export type Hold = {
+  arm(): Promise<void>
+  begin(): Promise<void>
+  end(): Promise<void>
+}
+
 export type Journal = Contracts.SqlHost & {
   readonly batches: number
   close(options?: { retain?: Retained | undefined }): void
+  cover(): Promise<void>
   durable(): Promise<void>
+  hold(): Hold
   readonly idle: boolean
   place(ids: readonly string[]): void
   readonly retained: Retained | undefined
@@ -239,7 +251,7 @@ function inputs(state: SessionState): Batch[] {
   const batches: Batch[] = []
   for (
     let record = state.effects.get(batchKey(0));
-    record?.status === 'completed';
+    record?.status === 'completed' || record?.name === heldStep;
     record = state.effects.get(batchKey(batches.length))
   )
     batches.push(record.input as Batch)
@@ -412,6 +424,38 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
   let queued = 0
   let committedTransactions = 0
   let enqueuedTransactions = 0
+  let armed: Holding | undefined
+  let current: Holding | undefined
+
+  type Holding = {
+    effect?: Promise<unknown>
+    opened?: Promise<void>
+    released: Promise<void>
+  }
+
+  const holding = (holder: Holding, run: (opened: () => void) => Promise<unknown>) => {
+    holder.opened = new Promise<void>((resolve, reject) => {
+      holder.effect = run(resolve)
+      holder.effect.then(() => resolve(), reject)
+    })
+    return holder.opened
+  }
+
+  const plain = (holder: Holding) =>
+    holder.opened ??
+    holding(holder, (opened) =>
+      ctx.effect(
+        `${holdStep}:${crypto.randomUUID()}`,
+        { name: holdStep, replay: 'safe', input: {} },
+        (io) => {
+          opened()
+          return new Promise<void>((done) => {
+            void holder.released.then(done)
+            io.signal.addEventListener('abort', () => done(), { once: true })
+          })
+        },
+      ),
+    )
 
   const enqueue = (transaction: Transaction | undefined, settle = false): Promise<void> => {
     if (failure) return Promise.reject(failure.error)
@@ -461,16 +505,31 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
     const n = replica.batches
     const started = performance.now()
     const packed = pack(transactions)
-    const output = await ctx.effect(
-      batchKey(n),
-      {
-        name: sqlStep,
-        replay: 'safe',
-        ...(placed.length ? { placed } : {}),
-        input: { base91: encode91(packed), ...(settled ? { settled } : {}) } satisfies Batch,
-      },
-      async (): Promise<Committed> => writer,
-    )
+    const input = { base91: encode91(packed), ...(settled ? { settled } : {}) } satisfies Batch
+    const holder = armed && !armed.opened ? armed : undefined
+    const output = holder
+      ? await new Promise<unknown>((resolve, reject) => {
+          void holding(holder, (opened) =>
+            ctx.effect(
+              batchKey(n),
+              { name: heldStep, replay: 'safe', ...(placed.length ? { placed } : {}), input },
+              (io): Promise<Committed> => {
+                opened()
+                resolve(writer)
+                return new Promise((done) => {
+                  void holder.released.then(() => done(writer))
+                  io.signal.addEventListener('abort', () => done(writer), { once: true })
+                })
+              },
+            ),
+          ).catch(reject)
+          void holder.effect!.then(resolve, reject)
+        })
+      : await ctx.effect(
+          batchKey(n),
+          { name: sqlStep, replay: 'safe', ...(placed.length ? { placed } : {}), input },
+          async (): Promise<Committed> => writer,
+        )
     stats.batch_wait_ms += performance.now() - started
 
     if (output !== writer) throw new Restart(`SQL batch ${n} was committed by another drive`)
@@ -551,7 +610,44 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       closing.retain?.dispose()
       sql.close()
     },
+    cover() {
+      const holder = current
+      if (!holder) return Promise.resolve()
+      if (holder.opened || armed !== holder) return plain(holder)
+      setImmediate(() => {
+        if (armed === holder && !holder.opened && !flushing && queue.length === 0)
+          void plain(holder).catch(() => undefined)
+      })
+      return Promise.resolve()
+    },
     durable: () => enqueue(undefined),
+    hold() {
+      let release = () => {}
+      const holder: Holding = {
+        released: new Promise<void>((resolve) => {
+          release = resolve
+        }),
+      }
+
+      return {
+        arm() {
+          current = holder
+          if (!options.fold) return plain(holder)
+          armed = holder
+          return Promise.resolve()
+        },
+        begin() {
+          current = holder
+          return plain(holder)
+        },
+        async end() {
+          if (armed === holder) armed = undefined
+          if (current === holder) current = undefined
+          release()
+          await holder.effect?.catch((error: unknown) => ctx.halt?.(error))
+        },
+      }
+    },
     get idle() {
       return !flushing && queue.length === 0 && placements.length === 0
     },
@@ -607,6 +703,7 @@ export declare namespace create {
   type Options = {
     batchMs?: number | undefined
     durability?: Durability | undefined
+    fold?: boolean | undefined
     markSettled?: boolean | undefined
     replicas?: Replicas | undefined
   }
