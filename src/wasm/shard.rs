@@ -2,7 +2,7 @@ use nanocode::{
     durability::StoreError,
     gates::log::{
         ChunkKey, ChunkSink, Encoded, GateError, GateStore, Hash, Head, Kind, LiveSink, Session,
-        Tip, pack_chunks,
+        Tip, cells_key, pack_chunks,
     },
 };
 use nanocode_durability_core::StoreFuture;
@@ -14,6 +14,8 @@ use super::bridge::{bytes_with, call, call_bytes_with, call_framed, call_with_bo
 const KEY_BYTES: usize = size_of::<u64>();
 
 const LENGTH_BYTES: usize = size_of::<u32>();
+
+const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
 pub struct HostShards;
 
@@ -74,6 +76,14 @@ fn routed(digest: &Hash) -> String {
     u64::from_le_bytes(key).to_string()
 }
 
+fn snapshot_key(session: &Session) -> Vec<u8> {
+    let id = session.id().as_bytes();
+    let mut key = Vec::with_capacity(SNAPSHOT_PREFIX.len() + id.len());
+    key.extend_from_slice(SNAPSHOT_PREFIX);
+    key.extend_from_slice(id);
+    key
+}
+
 fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError> {
     serde_json::from_value(value).map_err(backend)
 }
@@ -95,6 +105,92 @@ fn prefixed<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8], StoreError>
 }
 
 impl GateStore for HostShards {
+    fn keeps_snapshots(&self) -> bool {
+        true
+    }
+
+    fn put_snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let key = snapshot_key(session);
+            let mut bytes = Vec::with_capacity(key.len() + body.len());
+            bytes.extend_from_slice(&key);
+            bytes.extend_from_slice(body);
+            call_with_body(
+                json!({
+                    "digest": key.len(),
+                    "key": session.key().to_string(),
+                    "op": "gate_put_template",
+                }),
+                bytes,
+            )
+            .await
+            .map(drop)
+            .map_err(backend)
+        })
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            let key = snapshot_key(session);
+            bytes_with(
+                json!({"key": session.key().to_string(), "op": "gate_template"}),
+                &key,
+            )
+            .await
+            .map_err(backend)
+        })
+    }
+
+    fn keeps_cells(&self) -> bool {
+        true
+    }
+
+    fn put_cells<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let key = cells_key(session);
+            let mut bytes = Vec::with_capacity(key.len() + body.len());
+            bytes.extend_from_slice(&key);
+            bytes.extend_from_slice(body);
+            call_with_body(
+                json!({
+                    "digest": key.len(),
+                    "key": session.key().to_string(),
+                    "op": "gate_put_template",
+                }),
+                bytes,
+            )
+            .await
+            .map(drop)
+            .map_err(backend)
+        })
+    }
+
+    fn cells<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            let key = cells_key(session);
+            bytes_with(
+                json!({"key": session.key().to_string(), "op": "gate_template"}),
+                &key,
+            )
+            .await
+            .map_err(backend)
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             let reply = call(json!({"op": "gate_claim", "session": named(session)}))

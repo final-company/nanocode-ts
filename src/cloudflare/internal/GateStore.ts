@@ -1,0 +1,620 @@
+import { DurableObject } from 'cloudflare:workers'
+import type * as Contracts from '../../Contracts.ts'
+import * as Sql from '../Sql.ts'
+
+const cellsPrefix = new TextEncoder().encode('\0nanocode-cells\0')
+
+const checkBytes = 8
+
+const decoder = new TextDecoder()
+
+const hashBytes = 32
+
+const i64TextMax = '-9223372036854775808'.length
+
+const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
+
+const varintLow = 0x7f
+
+const varintMore = 0x80
+
+const coreSchema = [
+  'CREATE TABLE IF NOT EXISTS mws_head (session INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, last INTEGER NOT NULL, root INTEGER NOT NULL, check_word INTEGER, id TEXT NOT NULL, snapshot BLOB) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS mws_gate (session INTEGER NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, chunks BLOB, PRIMARY KEY (session, seq)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID',
+] as const
+
+const spillSchema =
+  'CREATE TABLE IF NOT EXISTS mws_spill (session INTEGER NOT NULL, seq INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (session, seq, piece)) WITHOUT ROWID'
+
+const sqlText = {
+  bumpEpoch:
+    'UPDATE mws_head SET epoch = epoch + 1 WHERE session = CAST(?1 AS INTEGER) RETURNING CAST(epoch AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT)',
+  chunked:
+    'SELECT CAST(seq AS TEXT), chunks FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND chunks IS NOT NULL ORDER BY seq',
+  counts:
+    'SELECT (SELECT count(*) FROM mws_head), (SELECT count(*) FROM mws_gate), (SELECT count(*) FROM mws_head WHERE snapshot IS NOT NULL), (SELECT count(*) FROM mws_template)',
+  insertGate:
+    'INSERT INTO mws_gate (session, seq, body, chunks) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), ?3, ?4)',
+  insertHead:
+    'INSERT INTO mws_head (session, epoch, last, root, check_word, id, snapshot) VALUES (CAST(?1 AS INTEGER), 1, 0, 0, NULL, ?2, NULL)',
+  insertSpill:
+    'INSERT INTO mws_spill (session, seq, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)',
+  liveAfter:
+    'SELECT CAST(seq AS TEXT), body FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq >= CAST(?2 AS INTEGER) AND seq <= CAST(?3 AS INTEGER) ORDER BY seq',
+  putSnapshot: 'UPDATE mws_head SET snapshot = ?2 WHERE session = CAST(?1 AS INTEGER)',
+  putSnapshotById: 'UPDATE mws_head SET snapshot = ?2 WHERE id = ?1',
+  putTemplate:
+    'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
+  readHead:
+    'SELECT CAST(epoch AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT), CAST(check_word AS TEXT), id FROM mws_head WHERE session = CAST(?1 AS INTEGER)',
+  readSnapshot: 'SELECT id, snapshot FROM mws_head WHERE session = CAST(?1 AS INTEGER)',
+  readSnapshotById: 'SELECT snapshot FROM mws_head WHERE id = ?1 LIMIT 1',
+  readSpill:
+    'SELECT CAST(seq AS TEXT), body FROM mws_spill WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) ORDER BY seq, piece',
+  readTables:
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('mws_head', 'mws_spill')",
+  readTemplate: 'SELECT body FROM mws_template WHERE digest = ?1',
+  updateHead:
+    'UPDATE mws_head SET last = CAST(?2 AS INTEGER), root = CAST(?3 AS INTEGER), check_word = CAST(?4 AS INTEGER) WHERE session = CAST(?1 AS INTEGER)',
+  upsertTemplate:
+    'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body',
+} as const
+
+export type LiveAfter = {
+  after: number
+  session: Contracts.GateSession
+}
+
+export type PutSnapshot = {
+  body: Uint8Array
+  epoch?: number | undefined
+  session: Contracts.GateSession
+}
+
+export type Stats = {
+  awake_ms: number
+  database_bytes: number
+  gates: number
+  heads: number
+  rpc_calls: number
+  snapshots: number
+  templates: number
+}
+
+export type Client = Contracts.GateShard & {
+  destroy(): void | Promise<void>
+  liveAfter(request: LiveAfter): Contracts.GateLive | Promise<Contracts.GateLive>
+  putSnapshot(request: PutSnapshot): boolean | Promise<boolean>
+  snapshot(session: Contracts.GateSession): Uint8Array | null | Promise<Uint8Array | null>
+  stats(): Stats | Promise<Stats>
+}
+
+export type Store = DurableObject<unknown> & Client
+
+type HeadRow = {
+  check: bigint | null
+  epoch: number
+  id: string
+  last: number
+  root: number
+}
+
+type Offset = { offset: number }
+
+function signed(value: bigint): string {
+  return BigInt.asIntN(64, value).toString()
+}
+
+function unsigned(value: unknown): bigint {
+  if (typeof value !== 'string') throw new Error('a gate store check holds no integer text')
+  return BigInt.asUintN(64, BigInt(value))
+}
+
+function integer(value: unknown): number {
+  if (typeof value !== 'string') throw new Error('a gate store row holds no integer text')
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) throw new Error(`a gate store integer ${value} is not exact`)
+  return parsed
+}
+
+function bytes(value: unknown): Uint8Array {
+  if (!(value instanceof ArrayBuffer)) throw new Error('a gate store row holds no blob')
+  return new Uint8Array(value)
+}
+
+function blob(value: Uint8Array): ArrayBuffer {
+  if (value.byteOffset === 0 && value.byteLength === value.buffer.byteLength)
+    return value.buffer as ArrayBuffer
+  return value.slice().buffer
+}
+
+function checked(session: Contracts.GateSession): bigint {
+  if (session.id === '') throw new Error('a gate session id cannot be empty')
+  return BigInt.asUintN(64, session.key)
+}
+
+function collides(session: Contracts.GateSession): Error {
+  return new Error(`session ${session.id} collides on key ${session.key}`)
+}
+
+function hasPrefix(value: Uint8Array, prefix: Uint8Array): boolean {
+  if (value.length < prefix.length) return false
+  for (let index = 0; index < prefix.length; index++)
+    if (value[index] !== prefix[index]) return false
+  return true
+}
+
+function equal(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) if (left[index] !== right[index]) return false
+  return true
+}
+
+function takeVar(source: Uint8Array, at: Offset): number | undefined {
+  let value = 0
+  let scale = 1
+  for (;;) {
+    const byte = source[at.offset]
+    if (byte === undefined) return undefined
+    at.offset++
+    value += (byte & varintLow) * scale
+    if (!Number.isSafeInteger(value)) return undefined
+    if ((byte & varintMore) === 0) return value
+    scale *= varintMore
+  }
+}
+
+function gateCheck(gate: Uint8Array): bigint {
+  if (gate.length < checkBytes) throw new Error('a gate is shorter than its check')
+  const view = new DataView(gate.buffer, gate.byteOffset + gate.length - checkBytes, checkBytes)
+  return view.getBigUint64(0, true)
+}
+
+function unpackChunks(packed: Uint8Array): [Uint8Array, Uint8Array][] {
+  const rows: [Uint8Array, Uint8Array][] = []
+  const at = { offset: 0 }
+  while (at.offset < packed.length) {
+    const hash = packed.subarray(at.offset, at.offset + hashBytes)
+    at.offset += hashBytes
+    const length = takeVar(packed, at)
+    if (hash.length !== hashBytes || length === undefined || at.offset + length > packed.length)
+      throw new Error('a packed chunk row is truncated')
+    rows.push([hash, packed.subarray(at.offset, at.offset + length)])
+    at.offset += length
+  }
+  return rows
+}
+
+function concat(parts: readonly Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.length, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
+function positive(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new Error(`${name} must be a positive integer`)
+  return value
+}
+
+function parseHead(row: readonly unknown[]): HeadRow {
+  const id = row[4]
+  if (typeof id !== 'string') throw new Error('a gate store head holds no session id')
+  return {
+    check: row[3] === null ? null : unsigned(row[3]),
+    epoch: integer(row[0]),
+    id,
+    last: integer(row[1]),
+    root: integer(row[2]),
+  }
+}
+
+function gateHead(row: HeadRow): Contracts.GateHead {
+  return { epoch: row.epoch, last: row.last, root: row.root }
+}
+
+export function create(options: create.Options = {}): create.ReturnType {
+  const valueLimit = positive(options.valueLimit ?? Sql.valueLimitBytes, 'valueLimit')
+
+  class GateStore extends DurableObject<unknown> implements Client {
+    #awakeMs = 0
+    #hasSpill: boolean | undefined
+    #initialized: boolean | undefined
+    #rpcCalls = 0
+
+    constructor(ctx: DurableObjectState, env: unknown) {
+      super(ctx, env)
+    }
+
+    async append(request: Contracts.GateAppend): Promise<Contracts.GateAppended> {
+      return this.#metered(() => {
+        const key = checked(request.session)
+        if (!this.#ready(false)) throw new Error('the session was never claimed')
+
+        const check = gateCheck(request.gate)
+        const fixed = i64TextMax * 2
+        if (fixed + request.gate.length > valueLimit)
+          throw new Error(
+            `a gate of ${request.gate.length} bytes exceeds the host's ${valueLimit}-byte row limit`,
+          )
+
+        const spilled =
+          request.chunks.length > 0 &&
+          fixed + request.gate.length + request.chunks.length > valueLimit
+
+        return this.ctx.storage.transactionSync((): Contracts.GateAppended => {
+          const current = this.#head(key)
+          if (!current) throw new Error('the session was never claimed')
+          if (current.id !== request.session.id) throw collides(request.session)
+
+          if (
+            request.epoch !== current.epoch ||
+            request.head.epoch !== current.epoch ||
+            request.head.last !== current.last ||
+            request.seq !== current.last + 1
+          )
+            return { head: gateHead(current), status: 'fenced' }
+
+          const nextRoot = request.compaction ? request.seq : current.root
+          const inlineChunks = request.chunks.length === 0 || spilled ? null : blob(request.chunks)
+          this.ctx.storage.sql.exec(
+            sqlText.insertGate,
+            signed(key),
+            String(request.seq),
+            blob(request.gate),
+            inlineChunks,
+          )
+          if (spilled) {
+            if (!this.#hasSpill) {
+              this.ctx.storage.sql.exec(spillSchema)
+              this.#hasSpill = true
+            }
+            const room = valueLimit - i64TextMax * 3
+            if (room <= 0)
+              throw new Error(
+                `the host's ${valueLimit}-byte row limit leaves no room for a chunk piece`,
+              )
+            for (let piece = 0; piece * room < request.chunks.length; piece++) {
+              const slice = request.chunks.subarray(piece * room, (piece + 1) * room)
+              this.ctx.storage.sql.exec(
+                sqlText.insertSpill,
+                signed(key),
+                String(request.seq),
+                String(piece),
+                blob(slice),
+              )
+            }
+          }
+          this.ctx.storage.sql.exec(
+            sqlText.updateHead,
+            signed(key),
+            String(request.seq),
+            String(nextRoot),
+            signed(check),
+          )
+          return {
+            head: { epoch: current.epoch, last: request.seq, root: nextRoot },
+            status: 'committed',
+          }
+        })
+      })
+    }
+
+    chunks(request: Contracts.GateChunks): Uint8Array[] {
+      return this.#metered(() => {
+        if (request.keys.length === 0) return []
+        if (!this.#ready(false)) throw new Error('a chunk row is missing')
+
+        const key = checked(request.session)
+        const current = this.#head(key)
+        if (!current) throw new Error('a chunk row is missing')
+        if (current.id !== request.session.id) throw collides(request.session)
+
+        const seqs = [...new Set(request.keys.map((chunk) => chunk.seq))].sort((a, b) => a - b)
+        const wanted = `[${seqs.join(',')}]`
+        const packed = new Map<number, Uint8Array[]>()
+        for (const columns of this.ctx.storage.sql
+          .exec(sqlText.chunked, signed(key), wanted)
+          .raw()) {
+          const seq = integer(columns[0])
+          const list = packed.get(seq) ?? []
+          list.push(bytes(columns[1]))
+          packed.set(seq, list)
+        }
+        if (this.#hasSpill) {
+          for (const columns of this.ctx.storage.sql
+            .exec(sqlText.readSpill, signed(key), wanted)
+            .raw()) {
+            const seq = integer(columns[0])
+            const list = packed.get(seq) ?? []
+            list.push(bytes(columns[1]))
+            packed.set(seq, list)
+          }
+        }
+
+        const framed = new Map<number, [Uint8Array, Uint8Array][]>()
+        for (const [seq, parts] of packed) framed.set(seq, unpackChunks(concat(parts)))
+
+        return request.keys.map((chunk) => {
+          const found = framed.get(chunk.seq)?.[chunk.ord]
+          if (!found) throw new Error('a chunk row is missing')
+          if (!equal(found[0], chunk.hash)) throw new Error('a chunk row holds another hash')
+          return found[1].slice()
+        })
+      })
+    }
+
+    claim(session: Contracts.GateSession): Contracts.GateHead {
+      return this.#metered(() => {
+        const key = checked(session)
+        return this.ctx.storage.transactionSync((): Contracts.GateHead => {
+          this.#ensureCore()
+          const current = this.#head(key)
+          if (!current) {
+            this.ctx.storage.sql.exec(sqlText.insertHead, signed(key), session.id)
+            return { epoch: 1, last: 0, root: 0 }
+          }
+          if (current.id !== session.id) throw collides(session)
+
+          const bumped = this.ctx.storage.sql.exec(sqlText.bumpEpoch, signed(key)).raw().next()
+          if (bumped.done) throw new Error('claiming a session head returned no row')
+          return {
+            epoch: integer(bumped.value[0]),
+            last: integer(bumped.value[1]),
+            root: integer(bumped.value[2]),
+          }
+        })
+      })
+    }
+
+    async destroy(): Promise<void> {
+      this.#initialized = false
+      this.#hasSpill = false
+      this.#rpcCalls = 0
+      this.#awakeMs = 0
+      await this.ctx.storage.deleteAll()
+    }
+
+    live(session: Contracts.GateSession): Contracts.GateLive {
+      return this.liveAfter({ after: 0, session })
+    }
+
+    liveAfter(request: LiveAfter): Contracts.GateLive {
+      return this.#metered(() => {
+        const key = checked(request.session)
+        if (!this.#ready(false)) throw new Error('the session was never claimed')
+
+        const current = this.#head(key)
+        if (!current) throw new Error('the session was never claimed')
+        if (current.id !== request.session.id) throw collides(request.session)
+
+        const head = gateHead(current)
+        if (head.last === 0) return { gates: [], head }
+
+        const start = Math.max(head.root === 0 ? 1 : head.root, request.after + 1)
+        if (start > head.last) return { gates: [], head }
+
+        const gates: Uint8Array[] = []
+        let expected = start
+        for (const columns of this.ctx.storage.sql
+          .exec(sqlText.liveAfter, signed(key), String(start), String(head.last))
+          .raw()) {
+          const seq = integer(columns[0])
+          if (seq !== expected) throw new Error(`the live gates skip from ${expected} to ${seq}`)
+          gates.push(bytes(columns[1]))
+          expected++
+        }
+        if (expected !== head.last + 1)
+          throw new Error(`the live gates end at ${expected - 1} below the head's ${head.last}`)
+        return { gates, head }
+      })
+    }
+
+    putSnapshot(request: PutSnapshot): boolean {
+      return this.#metered(() => {
+        const key = checked(request.session)
+        if (!this.#ready(false)) return false
+
+        return this.ctx.storage.transactionSync(() => {
+          const current = this.#head(key)
+          if (!current) return false
+          if (current.id !== request.session.id) throw collides(request.session)
+          if (request.epoch !== undefined && current.epoch !== request.epoch) return false
+
+          this.ctx.storage.sql.exec(sqlText.putSnapshot, signed(key), blob(request.body))
+          return true
+        })
+      })
+    }
+
+    putTemplate(request: Contracts.GateTemplate): void {
+      this.#metered(() => {
+        this.ctx.storage.transactionSync(() => {
+          this.#ensureCore()
+          if (hasPrefix(request.digest, snapshotPrefix)) {
+            const id = decoder.decode(request.digest.subarray(snapshotPrefix.length))
+            const cursor = this.ctx.storage.sql.exec(
+              sqlText.putSnapshotById,
+              id,
+              blob(request.body),
+            )
+            if (cursor.rowsWritten > 0) return
+            this.ctx.storage.sql.exec(
+              sqlText.upsertTemplate,
+              blob(request.digest),
+              blob(request.body),
+            )
+            return
+          }
+          const statement = hasPrefix(request.digest, cellsPrefix)
+            ? sqlText.upsertTemplate
+            : sqlText.putTemplate
+          this.ctx.storage.sql.exec(statement, blob(request.digest), blob(request.body))
+        })
+      })
+    }
+
+    snapshot(session: Contracts.GateSession): Uint8Array | null {
+      return this.#metered(() => {
+        const key = checked(session)
+        if (!this.#ready(false)) return null
+
+        const found = this.ctx.storage.sql.exec(sqlText.readSnapshot, signed(key)).raw().next()
+        if (found.done) return null
+        if (found.value[0] !== session.id) throw collides(session)
+        return found.value[1] === null ? null : bytes(found.value[1])
+      })
+    }
+
+    stats(): Stats {
+      const initialized = this.#ready(false)
+      if (!initialized) {
+        return {
+          awake_ms: Math.round(this.#awakeMs * 1000) / 1000,
+          database_bytes: this.ctx.storage.sql.databaseSize,
+          gates: 0,
+          heads: 0,
+          rpc_calls: this.#rpcCalls,
+          snapshots: 0,
+          templates: 0,
+        }
+      }
+      const row = this.ctx.storage.sql.exec(sqlText.counts).raw().next().value
+      return {
+        awake_ms: Math.round(this.#awakeMs * 1000) / 1000,
+        database_bytes: this.ctx.storage.sql.databaseSize,
+        gates: Number(row?.[1] ?? 0),
+        heads: Number(row?.[0] ?? 0),
+        rpc_calls: this.#rpcCalls,
+        snapshots: Number(row?.[2] ?? 0),
+        templates: Number(row?.[3] ?? 0),
+      }
+    }
+
+    template(digest: Uint8Array): Uint8Array | null {
+      return this.#metered(() => {
+        if (!this.#ready(false)) return null
+
+        if (hasPrefix(digest, snapshotPrefix)) {
+          const id = decoder.decode(digest.subarray(snapshotPrefix.length))
+          const row = this.ctx.storage.sql.exec(sqlText.readSnapshotById, id).raw().next()
+          if (!row.done && row.value[0] !== null) return bytes(row.value[0])
+        }
+
+        const rows = [...this.ctx.storage.sql.exec(sqlText.readTemplate, blob(digest)).raw()]
+        if (rows.length > 1) throw new Error('mws_template answered more than one row')
+        return rows[0] ? bytes(rows[0][0]) : null
+      })
+    }
+
+    tip(session: Contracts.GateSession): Contracts.GateTip | null {
+      return this.#metered(() => {
+        const key = checked(session)
+        if (!this.#ready(false)) return null
+
+        const current = this.#head(key)
+        if (!current) return null
+        if (current.id !== session.id) throw collides(session)
+        return { check: current.check, head: gateHead(current) }
+      })
+    }
+
+    #ensureCore(): void {
+      if (this.#initialized) return
+      for (const statement of coreSchema) this.ctx.storage.sql.exec(statement)
+      this.#initialized = true
+      this.#hasSpill ??= false
+    }
+
+    #head(key: bigint): HeadRow | undefined {
+      const found = this.ctx.storage.sql.exec(sqlText.readHead, signed(key)).raw().next()
+      if (found.done) return undefined
+      return parseHead(found.value)
+    }
+
+    #metered<T>(operation: () => T): T {
+      const started = performance.now()
+      this.#rpcCalls++
+      try {
+        return operation()
+      } finally {
+        this.#awakeMs += performance.now() - started
+      }
+    }
+
+    #ready(write: boolean): boolean {
+      if (this.#initialized) return true
+      const tables = new Set(
+        [...this.ctx.storage.sql.exec(sqlText.readTables).raw()].map((row) => String(row[0])),
+      )
+      if (tables.has('mws_head')) {
+        this.#initialized = true
+        this.#hasSpill = tables.has('mws_spill')
+        return true
+      }
+      if (!write) return false
+      this.ctx.storage.transactionSync(() => this.#ensureCore())
+      return true
+    }
+  }
+
+  return { GateStore }
+}
+
+export declare namespace create {
+  type Options = {
+    valueLimit?: number | undefined
+  }
+
+  type ReturnType = {
+    GateStore: new (ctx: DurableObjectState, env: unknown) => Store
+  }
+}
+
+export function shardHost(store: Contracts.GateShard): Contracts.GateShardHost {
+  return {
+    namespace: {
+      getByName() {
+        return store
+      },
+    },
+    shards: 1,
+  }
+}
+
+export function connect(
+  binding: DurableObjectNamespace<Store>,
+  options: connect.Options = {},
+): connect.ReturnType {
+  const shards = options.shards === undefined ? undefined : positive(options.shards, 'shards')
+  return {
+    get(sessionKey: string) {
+      if (shards === undefined) return binding.get(binding.idFromName(sessionKey))
+      let hash = 2166136261
+      for (let index = 0; index < sessionKey.length; index++) {
+        hash ^= sessionKey.charCodeAt(index)
+        hash = Math.imul(hash, 16777619)
+      }
+      const shard = (hash >>> 0) % shards
+      return binding.get(binding.idFromName(`shard:${shard}`))
+    },
+    shards,
+  }
+}
+
+export declare namespace connect {
+  type Options = {
+    shards?: number | undefined
+  }
+
+  type ReturnType = {
+    get(sessionKey: string): DurableObjectStub<Store>
+    readonly shards: number | undefined
+  }
+}

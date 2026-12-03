@@ -2,6 +2,8 @@ import { DurableObject } from 'cloudflare:workers'
 import type * as Contracts from '../Contracts.ts'
 import * as Sql from './Sql.ts'
 
+const cellsPrefix = new TextEncoder().encode('\u0000nanocode-cells\u0000')
+
 const checkBytes = 8
 
 const component = 'gatelog_shard'
@@ -17,6 +19,8 @@ const moreFragments = 1
 const epoch = 1
 
 const hashBytes = 32
+
+const snapshotPrefix = new TextEncoder().encode('\u0000nanocode-snapshot\u0000')
 
 const i64TextMax = '-9223372036854775808'.length
 
@@ -59,8 +63,12 @@ const statements = {
     'SELECT CAST(first AS TEXT), CAST(last AS TEXT), name, CAST(at AS TEXT), CAST(length AS TEXT) FROM mws_shard_pack WHERE first <= CAST(?1 AS INTEGER) ORDER BY first DESC LIMIT 1',
   packed: 'UPDATE mws_shard_segment SET state = 1 WHERE seg = CAST(?1 AS INTEGER) AND state = 0',
   packsOf: 'SELECT name FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER) ORDER BY first',
+  hasFormats:
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'nanocode_formats' LIMIT 1",
   putTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
+  upsertTemplate:
+    'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body',
   readFormat: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
   segments:
     'SELECT CAST(seg AS TEXT), CAST(first AS TEXT), CAST(opened AS TEXT), CAST(state AS TEXT) FROM mws_shard_segment ORDER BY seg',
@@ -322,6 +330,13 @@ function equal(left: Uint8Array, right: Uint8Array): boolean {
   return true
 }
 
+function hasPrefix(value: Uint8Array, prefix: Uint8Array): boolean {
+  if (value.length < prefix.length) return false
+  for (let index = 0; index < prefix.length; index++)
+    if (value[index] !== prefix[index]) return false
+  return true
+}
+
 function gateCheck(gate: Uint8Array): bigint {
   const check = takeWord(gate, { offset: gate.length - checkBytes })
   if (check === undefined) throw new Error('a gate is shorter than its check')
@@ -494,14 +509,17 @@ function write(storage: DurableObjectStorage, options: { built: Built; policy: P
 }
 
 function migrate(storage: DurableObjectStorage) {
-  storage.sql.exec(statements.createFormats)
-  const stored = storage.sql.exec(statements.readFormat, component).raw().next()
-  const current = stored.done ? 0 : integer(stored.value[0])
-  if (current > version)
-    throw new Error(`${component} is stored at format ${current}, after the known ${version}`)
-  if (current === version) return
+  const hasFormats = !storage.sql.exec(statements.hasFormats).raw().next().done
+  if (hasFormats) {
+    const stored = storage.sql.exec(statements.readFormat, component).raw().next()
+    const current = stored.done ? 0 : integer(stored.value[0])
+    if (current > version)
+      throw new Error(`${component} is stored at format ${current}, after the known ${version}`)
+    if (current === version) return
+  }
 
   storage.transactionSync(() => {
+    storage.sql.exec(statements.createFormats)
     for (const statement of schema) storage.sql.exec(statement)
     storage.sql.exec(statements.firstSegment, String(Date.now()))
     storage.sql.exec(statements.writeFormat, component, String(version))
@@ -1306,7 +1324,11 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     putTemplate(request: Contracts.GateTemplate): void {
-      this.ctx.storage.sql.exec(statements.putTemplate, blob(request.digest), blob(request.body))
+      const statement =
+        hasPrefix(request.digest, snapshotPrefix) || hasPrefix(request.digest, cellsPrefix)
+          ? statements.upsertTemplate
+          : statements.putTemplate
+      this.ctx.storage.sql.exec(statement, blob(request.digest), blob(request.body))
     }
 
     template(digest: Uint8Array): Uint8Array | null {
