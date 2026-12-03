@@ -2362,6 +2362,27 @@ impl nanocode::gates::Extract for MigrationExtract {
 }
 
 #[cfg(feature = "full")]
+const CLEARED: &str = "[Old tool result content cleared]";
+
+#[cfg(feature = "full")]
+fn uncleared(decision: &serde_json::Value) -> Option<serde_json::Value> {
+    let splice = &decision["splice"];
+    let messages = splice["messages"].as_array()?;
+    let from = splice["from"].as_u64()?;
+    let to = splice["to"].as_u64()?;
+    let last = messages.iter().rposition(|message| {
+        message["content"].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block["type"] == "tool_result" && block["content"] == CLEARED)
+        })
+    })?;
+    let start = from + u64::try_from(last).ok()? + 1;
+    (start <= to)
+        .then(|| json!({"splice": {"from": start, "to": to, "messages": messages[last + 1..]}}))
+}
+
+#[cfg(feature = "full")]
 fn harnessed(
     facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
     kept: &[&str],
@@ -2396,6 +2417,10 @@ fn harnessed(
             harnessed.push((seq, fact));
             continue;
         }
+        let body = match uncleared(&decision) {
+            Some(splice) => raw(&splice)?,
+            None => body.clone(),
+        };
         let item = (!context)
             .then(|| {
                 decision["splice"]["items"].as_array()?.iter().find(|item| {
@@ -2409,7 +2434,7 @@ fn harnessed(
             Fact::Input(Input {
                 turn: turn.clone(),
                 kind: InputKind::Harness,
-                value: Value::Inline(body.clone()),
+                value: Value::Inline(body),
                 metadata: Value::Inline(raw(&serde_json::Value::Null)?),
                 hand: None,
                 first: None,
