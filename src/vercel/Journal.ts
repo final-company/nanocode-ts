@@ -158,6 +158,32 @@ export function batchKey(n: number): string {
   return `sql:${n}`
 }
 
+const attemptKey = (key: string, n: number) => (n === 0 ? key : `${key}:${n}`)
+
+export function attempt(state: SessionState, options: attempt.Options): string {
+  let n = 0
+  while (state.effects.has(attemptKey(options.key, n + 1))) n++
+  return attemptKey(options.key, n)
+}
+
+export declare namespace attempt {
+  type Options = { key: string }
+}
+
+export function writable(state: SessionState, options: writable.Options): string {
+  const at = attempt(state, options)
+  const record = state.effects.get(at)
+  if (record?.status !== 'running' || (record.startedEpoch ?? 0) >= state.epoch) return at
+
+  let n = 0
+  while (state.effects.has(attemptKey(options.key, n))) n++
+  return attemptKey(options.key, n)
+}
+
+export declare namespace writable {
+  type Options = { key: string }
+}
+
 function weight(transaction: Transaction | undefined): number {
   let bytes = 0
   for (const statement of transaction?.statements ?? [])
@@ -766,7 +792,7 @@ function release(replica: Replica): void {
 }
 
 function batchAt(state: SessionState, n: number): Batch | undefined {
-  const record = state.effects.get(batchKey(n))
+  const record = state.effects.get(attempt(state, { key: batchKey(n) }))
   return record?.status === 'completed' || record?.name === heldStep
     ? (record.input as Batch)
     : undefined
@@ -1076,7 +1102,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       ? await new Promise<unknown>((resolve, reject) => {
           void holding(holder, (opened) =>
             ctx.effect(
-              batchKey(n),
+              writable(ctx.state(), { key: batchKey(n) }),
               { name: heldStep, replay: 'safe', ...(placed.length ? { placed } : {}), input },
               (io): Promise<Committed> => {
                 opened()
@@ -1091,7 +1117,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
           void holder.effect!.then(resolve, reject)
         })
       : await ctx.effect(
-          batchKey(n),
+          writable(ctx.state(), { key: batchKey(n) }),
           { name: sqlStep, replay: 'safe', ...(placed.length ? { placed } : {}), input },
           async (): Promise<Committed> => writer,
         )

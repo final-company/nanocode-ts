@@ -12,7 +12,7 @@ export type Reader = {
 }
 
 export async function open(state: SessionState, options: open.Options = {}): Promise<Reader> {
-  const session = state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined
+  const session = Harness.recordedSession(state)
   if (!session?.gates)
     throw new Error('the session is not on the gate log yet, so its next drive migrates it')
 

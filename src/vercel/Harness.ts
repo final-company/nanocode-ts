@@ -707,7 +707,7 @@ export function create(options: create.Options = {}): create.ReturnType {
     name: options.name ?? 'nanocode',
     modelCalls: 'self',
     async agents(state) {
-      const session = state.effects.get(sessionKey)?.output as Session | undefined
+      const session = recordedSession(state)
       if (!session?.gates)
         throw new Error('only a gate log session lists its subagents from its runtime')
 
@@ -768,7 +768,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       const warm =
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
       const arrived = warm ? arrival(ctx, warm) : undefined
-      const rotateAt = await rotationKey(ctx)
+      const rotateAt = Journal.writable(ctx.state(), { key: rotateKey })
       const rotating = ctx.state().effects.get(rotateAt)?.status
       if (rotating === 'completed' && gateLog.rotate)
         await rotate(ctx, {
@@ -825,9 +825,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       const max_tokens = chosen?.provider ? chosen.max_tokens : undefined
       const service_tier = chosen?.provider ? chosen.service_tier : undefined
       const payer = chosen?.provider ? chosen.payer : undefined
-      const recorded = ctx.isMemoized(sessionKey)
-        ? (ctx.state().effects.get(sessionKey)?.output as Session | undefined)
-        : undefined
+      const recorded = recordedSession(ctx.state())
       const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
       const rotation = gateLog.rotate
       const layout = ((): Layout => {
@@ -880,7 +878,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         await journal.settle()
         if (mark && !holdClosed(ctx.state()))
           await ctx.effect(
-            settledKey(journal.batches),
+            Journal.writable(ctx.state(), { key: settledKey(journal.batches) }),
             { name: 'nanocode.settled', replay: 'safe', input: {} },
             async () => true,
           )
@@ -891,7 +889,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       const live = liveCoalescer(ctx, options.eventCoalesceMs ?? defaultEventCoalesceMs)
       try {
         const derived =
-          ctx.isMemoized(sessionKey) || rotated ? undefined : runSessionUuid(ctx.runId)
+          recordedSession(ctx.state()) || rotated ? undefined : runSessionUuid(ctx.runId)
         const chosenSession: Session = rotated?.session ?? {
           session_id: derived ?? Contracts.sessionUuid(),
           provider,
@@ -903,7 +901,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           gates: layout.gates,
         }
         const recording = ctx.effect(
-          sessionKey,
+          Journal.writable(ctx.state(), { key: sessionKey }),
           {
             name: sessionKey,
             replay: 'safe',
@@ -1139,14 +1137,19 @@ export declare namespace exceeds {
   }
 }
 
+export function recordedSession(state: SessionState): Session | undefined {
+  const record = state.effects.get(Journal.attempt(state, { key: sessionKey }))
+  return record?.status === 'completed' ? (record.output as Session) : undefined
+}
+
 export function isIdle(state: SessionState, options: isIdle.Options): boolean {
   const { batches } = options
   return (
     waiting(state).length === 0 &&
     (batches === 0 ||
-      state.effects.get(settledKey(batches))?.status === 'completed' ||
-      (((state.effects.get(sessionKey)?.output as Session | undefined)?.gates !== undefined ||
-        Journal.base(state) !== undefined) &&
+      state.effects.get(Journal.attempt(state, { key: settledKey(batches) }))?.status ===
+        'completed' ||
+      ((recordedSession(state)?.gates !== undefined || Journal.base(state) !== undefined) &&
         holdClosed(state)))
   )
 }
@@ -1183,7 +1186,7 @@ async function adopt(
   replicas: Journal.Replicas | undefined,
 ): Promise<boolean> {
   const seeding = journal.batches === 0
-  if (!seeding && ctx.isMemoized(adoptedKey)) return true
+  if (!seeding && adopted(ctx.state())) return true
   if (!rotation)
     throw new Error(
       `nanocode: ${ctx.runId} continues ${rotated.from}, and this harness has no gateLog.rotate to read it`,
@@ -1191,10 +1194,8 @@ async function adopt(
 
   const sessions = rotation.sessions()
   const previous = await sessions.inspect(rotated.from)
-  if (
-    !rotations(previous).some((named) => named.status === 'completed' && named.output === ctx.runId)
-  )
-    return false
+  const named = previous.effects.get(Journal.attempt(previous, { key: rotateKey }))
+  if (named?.status !== 'completed' || named.output !== ctx.runId) return false
 
   if (seeding) {
     await Journal.load(ctx.world, previous)
@@ -1222,10 +1223,14 @@ async function adopt(
     })
   }
 
-  if (ctx.isMemoized(adoptedKey)) return true
+  if (adopted(ctx.state())) return true
   await forward(sessions, previous, ctx.runId)
   if (previous.status === 'completed')
-    await ctx.effect(adoptedKey, { name: adoptedKey, replay: 'safe', input: {} }, async () => true)
+    await ctx.effect(
+      Journal.writable(ctx.state(), { key: adoptedKey }),
+      { name: adoptedKey, replay: 'safe', input: {} },
+      async () => true,
+    )
   await ctx.refresh()
   return true
 }
@@ -1301,26 +1306,8 @@ declare namespace rotate {
   }
 }
 
-const rotationAttempt = (n: number) => (n === 0 ? rotateKey : `${rotateKey}:${n}`)
-
-function rotations(state: SessionState): SessionState['effectOrder'] {
-  const found: SessionState['effectOrder'][number][] = []
-  for (let n = 0; state.effects.has(rotationAttempt(n)); n++)
-    found.push(state.effects.get(rotationAttempt(n))!)
-  return found
-}
-
-async function rotationKey(ctx: DriveContext): Promise<string> {
-  const state = ctx.state()
-  const attempts = rotations(state)
-  const last = attempts.at(-1)
-  const key = rotationAttempt(Math.max(0, attempts.length - 1))
-  if (last?.status !== 'running' || (last.startedEpoch ?? 0) >= state.epoch) return key
-
-  const step = await ctx.world.steps.get(ctx.runId, last.stepId, { resolveData: 'none' })
-  return step.status === 'completed' || step.status === 'failed'
-    ? rotationAttempt(attempts.length)
-    : key
+function adopted(state: SessionState): boolean {
+  return state.effects.get(Journal.attempt(state, { key: adoptedKey }))?.status === 'completed'
 }
 
 function rotatedAway(state: SessionState, key: string): boolean {

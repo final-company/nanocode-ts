@@ -452,7 +452,7 @@ export function create(options: create.Options) {
     const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
     await Journal.load(await getWorld(), state)
-    if (!(state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined)?.gates)
+    if (!Harness.recordedSession(state)?.gates)
       return Response.json(
         { error: 'the session is not on the gate log yet, so its next drive migrates it' },
         { status: 409 },
