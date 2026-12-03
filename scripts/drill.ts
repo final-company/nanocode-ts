@@ -18,7 +18,6 @@ const scope = 's'
 const sessionId = '5e55104e-0800-4320-8000-00000000d211'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Durable Object sessions open on the gate log for every provider a session can name.
 const gateLogOpens = {
   claude: { endpoint: 'https://api.anthropic.com/v1/messages', model: 'claude-sonnet-4-6', provider: 'claude' },
   codex: { endpoint: 'https://api.openai.com/v1', model: 'gpt-5.2', provider: 'codex' },
@@ -29,7 +28,6 @@ const gateLogOpens = {
     model: '@cf/openai/gpt-oss-120b',
     provider: 'codex',
   },
-  antigravity: { endpoint: 'https://generativelanguage.googleapis.com', model: 'gemini-3-pro-preview', provider: 'antigravity' },
 }
 
 const scenarios = {
@@ -684,7 +682,7 @@ if (isMainThread) {
     )
     try {
       await runtime.open(
-        { scope: 's', session_id: '5e55104e-0800-4320-8000-0000000000a1', subscription: false, tools: [], ...workerData.open },
+        { scope: 's', session_id: '019ae2c0-0000-7000-8000-0000000000a1', subscription: false, tools: [], ...workerData.open },
         {
           dispatch: async () => {
             throw new Error('the gatelog-open drill sends no model request')
@@ -778,7 +776,7 @@ if (isMainThread) {
       Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
       {
         blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
-        gate_log: gate_log || undefined,
+        gate_log,
         live() {},
         log_retained_turns: gate_log ? 10 : undefined,
         memory_budget: budget,
@@ -798,6 +796,7 @@ if (isMainThread) {
         tools: [
           {
             description: 'Charges the user an amount in US dollars, with a memo.',
+            effect: 'external',
             name: 'charge',
             parameters: {
               additionalProperties: false,
