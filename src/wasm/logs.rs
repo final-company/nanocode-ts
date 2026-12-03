@@ -147,7 +147,7 @@ impl Log {
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
         match self {
-            Self::Gates(_) => Err(Gates::refused("interruption notes")),
+            Self::Gates(gates) => gates.turns()?.interrupted(request_id, note).await,
             #[cfg(feature = "full")]
             Self::One(log) => log.interrupted(request_id, note).await,
         }
