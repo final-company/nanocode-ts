@@ -42,47 +42,6 @@ const binaryOpNames: Record<number, string> = {
 const okReply: { ok: unknown } = { ok: null }
 const errorReply: { error: unknown } = { error: null }
 
-class CancelToken {
-  aborted = false
-  reason: unknown = undefined
-  _listener: ((this: AbortSignal, ev: Event) => void) | null = null
-  addEventListener(_type: string, fn: (this: AbortSignal, ev: Event) => void) {
-    this._listener = fn
-  }
-  removeEventListener() {
-    this._listener = null
-  }
-  throwIfAborted() {
-    if (this.aborted) throw this.reason
-  }
-  abort(reason?: unknown) {
-    if (this.aborted) return
-    this.aborted = true
-    this.reason = reason ?? new DOMException('The operation was aborted', 'AbortError')
-    this._listener?.call(this as unknown as AbortSignal, new Event('abort'))
-    this._listener = null
-  }
-  reset() {
-    this.aborted = false
-    this.reason = undefined
-    this._listener = null
-  }
-}
-
-const tokenPool: CancelToken[] = []
-const tokenPoolLimit = 32
-
-function acquireToken(): CancelToken {
-  return tokenPool.pop() ?? new CancelToken()
-}
-
-function releaseToken(token: CancelToken) {
-  if (tokenPool.length < tokenPoolLimit) {
-    token.reset()
-    tokenPool.push(token)
-  }
-}
-
 type Socket = {
   socket: Contracts.MessageSocket
   spare: Contracts.SpareSocket
@@ -855,36 +814,28 @@ async function create(
         }
         case 'child_tool': {
           if (!state.options.childTool) throw new Error('child tools are not configured')
-          const token = acquireToken()
-          internal.onCancel(id, () => token.abort())
-          try {
-            return await state.options.childTool(
-              request.name,
-              request.input,
-              request.context,
-              token as unknown as AbortSignal,
-            )
-          } finally {
-            releaseToken(token)
-          }
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          return await state.options.childTool(
+            request.name,
+            request.input,
+            request.context,
+            controller.signal,
+          )
         }
         case 'tool_call': {
           if (!state.options.tools) throw new Error('host tools are not configured')
           state.counters.tool_calls++
-          const token = acquireToken()
-          internal.onCancel(id, () => token.abort())
-          try {
-            return (
-              (await state.options.tools.call(
-                request.name,
-                request.input,
-                token as unknown as AbortSignal,
-                request.context,
-              )) ?? null
-            )
-          } finally {
-            releaseToken(token)
-          }
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          return (
+            (await state.options.tools.call(
+              request.name,
+              request.input,
+              controller.signal,
+              request.context,
+            )) ?? null
+          )
         }
         case 'file_read':
           return await internal.workspace().read(request.path)
@@ -901,37 +852,29 @@ async function create(
         case 'file_remove':
           return (await internal.workspace().remove(request.path)) ?? null
         case 'shell_run': {
-          const token = acquireToken()
-          internal.onCancel(id, () => token.abort())
-          try {
-            return await internal.workspace().run(
-              {
-                command: request.command,
-                cwd: request.cwd,
-                timeout_ms: request.timeout_ms ?? null,
-                ...(typeof request.stdin === 'string' ? { stdin: request.stdin } : {}),
-              },
-              token as unknown as AbortSignal,
-            )
-          } finally {
-            releaseToken(token)
-          }
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          return await internal.workspace().run(
+            {
+              command: request.command,
+              cwd: request.cwd,
+              timeout_ms: request.timeout_ms ?? null,
+              ...(typeof request.stdin === 'string' ? { stdin: request.stdin } : {}),
+            },
+            controller.signal,
+          )
         }
         case 'cell_wasm': {
           const workspace = internal.workspace()
           if (!workspace.wasm) throw new Error('self workspace does not run WebAssembly')
-          const token = acquireToken()
-          internal.onCancel(id, () => token.abort())
-          try {
-            return await workspace.wasm(
-              request.body instanceof Uint8Array
-                ? { ...request.request, module_bytes: request.body }
-                : request.request,
-              token as unknown as AbortSignal,
-            )
-          } finally {
-            releaseToken(token)
-          }
+          const controller = new AbortController()
+          internal.onCancel(id, () => controller.abort())
+          return await workspace.wasm(
+            request.body instanceof Uint8Array
+              ? { ...request.request, module_bytes: request.body }
+              : request.request,
+            controller.signal,
+          )
         }
         case 'cell_fetch': {
           const input = request.request as {
