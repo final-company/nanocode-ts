@@ -255,16 +255,15 @@ impl Gates {
 
     pub async fn open(&self, session_id: &str) -> Result<(), StoreError> {
         let turns = match crate::resume::take_resumed() {
-            Some((resumable, recovered)) => {
+            Some((resumable, true)) => {
+                GateLog::open_recovered(Arc::clone(&self.log), session_id, resumable).await?
+            }
+            Some((resumable, false)) => {
                 self.log
                     .task_resumable(resumable)
                     .await
                     .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
-                if recovered {
-                    GateLog::open(Arc::clone(&self.log), session_id).await?
-                } else {
-                    GateLog::open_resumed(Arc::clone(&self.log), session_id)?
-                }
+                GateLog::open_resumed(Arc::clone(&self.log), session_id)?
             }
             None => GateLog::open(Arc::clone(&self.log), session_id).await?,
         };

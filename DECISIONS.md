@@ -1813,3 +1813,29 @@ The base path on the gate log writes 1 row a turn and holds the call (24,308 ms 
 Where a cold delivery goes: with 5 turns of history a cold turn took 45 ms (two deliveries), on nanocode_wasm.wasm and on nanocode_wasm_gates.wasm alike (85 and 89 ms at 200 turns), so the module's size is not the cost once the isolate holds it. The rest grows with the rows the open reads: the live window since the last compaction, about 0.05 ms a row here, bounded by the compaction cycle (about 550 turns of this workload), which is why 6,400 turns read fewer rows than 1,000. Rendering the suspended request first with `recovered()` matched the handed-off request's digest on 20 of 20 cold deliveries, but `GateLog::open` still visits the facts, so the cold turn read more (1,327 and 2,839 rows at 200 and 1,000 turns) and took longer (106 and 236 ms); the handoff host does not use it. A cold open that reads nothing needs a gate log that builds its turn state from the Resumable.
 
 Checks: `npm run check:types`, `npm run build:ts`, the main module built against nanocode 43ac6fc54 (sha256 900452b1), `node scripts/drill.ts` on it (7 of 7, each one charge and a completed turn), `scripts/measure-reopen.ts` (reopen growth 1.03x, turn max 23.9 MiB of 32.0).
+
+## 2026-12-03: pin nanocode 61e11f9dc: the resume render reads the live window once, and a recovered running turn opens with GateLog::open_recovered
+
+`sdk-revision.json` moves from 43ac6fc54 to 61e11f9dc, which adds `GateLog::open_recovered` (the recovered running turn stays Running, the open reads no gate, chunk or template rows) and `claude::durability::recovered_session` (render from a `GateSession` already read). No `Cargo.lock` entry changes.
+
+- The resume export reads the session once. When the live context has already seen the request's prompt (`prompt_id`), the turn is a recovered running turn: `recovered_session` renders it and the whole `Resumable` is cached as recovered. Otherwise `spliced_session` renders a new turn as before, and when it declines, `recovered()` renders it with its own read and caches it as new. Before, a recovered turn read the live window twice: once for the lean path, which declined, and once more in `recovered()`.
+- `Gates::open` opens a recovered Resumable with `GateLog::open_recovered` and a new turn's with `task_resumable` and `GateLog::open_resumed`, which starts with no turns and is right only for a new turn.
+- Nothing changes for a host that does not render on resume.
+
+Measured with `node output/handoff/run.ts --lane mem --bare 1 --gates 1`, the same setup as the previous entry: the handoff host with the pin and the normal open (no render on cold delivery), this commit's module, one run per size, p50 (p95) per turn. `--compact 100` reports a full context every 100 turns, so the SDK compacts every 100 turns and the live window stays under 100 turns.
+
+| gate log + handoff + pin | 200 turns | 1,000 turns | 6,400 turns |
+| --- | --- | --- | --- |
+| cold DO active ms, compaction every 100 turns | 68 (90) | 54 (59) | 69 (95) |
+| 30 s calls, same | 107 (110) of 60.5 s | 87 (112) of 60.5 s | 56 (83) of 60.3 s |
+| rows read, cold turn, same | 327 | 327 | 327 |
+| in memory, same | 19 (36) | 12 (17) | 21 (25) |
+| cold DO active ms, compaction about every 550 turns | 89 (117) | 138 (156) | 116 (142) |
+
+Rows written are 2 a turn in every phase and size (the base path 1; base in memory at 1,000 turns: 44 ms). Provider calls are two a turn plus one per compaction (12,911 at 6,400 turns with compaction every 100), no request body was sent twice, and every timed turn completed. A rerun of the 1,000-turn default shape while drills ran beside it read the same 1,929 rows and measured 180 ms.
+
+A CPU profile of the main isolate (workerd `--inspector-addr`, `run.ts --profile cold`) over 20 cold deliveries at 30 turns of history spent 1,225 ms, of which 269 ms idle and about 135 ms in the harness's own row counting. Per delivery, about 14 ms ran in WebAssembly (the open's read and rebuild and the turn), 2.5 ms in `WebAssembly.instantiate`, 2.2 ms in `getAlarm`, 2.8 ms in garbage collection and about 6 ms in workerd's native code.
+
+Rendering on resume (`resume: true`) with a handoff resubmit is not measured here: on the bare host each cold delivery then also sent one extra provider call, from a speculative request that did not claim the delivered flight, which is still open.
+
+Checks: `npm run check:types`, `npm run build:ts`, the main module built against nanocode 61e11f9dc (sha256 52edf82b), `node scripts/drill.ts` on it (7 of 7), `scripts/measure-reopen.ts` (reopen growth 1.03x, turn max 23.9 MiB of 32.0).

@@ -7,13 +7,14 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    claude::durability::{Resumed, recovered, spliced_session},
+    claude::durability::{Resumed, recovered, recovered_session, spliced_session},
     gates::{
         GateSession, Policy, Resumable, Tools, Window,
         log::{
             AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, Session, SqlGates,
             ThinkingRetention,
         },
+        prompt_id,
     },
 };
 use nanocode_turnlog::{EffectClass, Effects};
@@ -195,59 +196,88 @@ enum Outcome {
     Rendered { body: String, headers: String },
 }
 
+enum Lean {
+    Declined,
+    Done(Resumed),
+}
+
 #[inline(never)]
-fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
+fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Lean, String> {
     let store: Arc<dyn GateStore> =
         Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
     let session = Session::new(request.session_id.clone());
     let gates = ready(GateSession::read(store, session, policy))
         .and_then(|result| result.map_err(|error| format!("{error:?}")))?;
-    let live = gates.live().map_err(|error| format!("{error:?}"))?.clone();
-    let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
-    let result = ready(spliced_session(
-        gates,
-        names,
-        &request.request_id,
-        prompt,
-    ))??;
-    if matches!(result, Resumed::Rendered { .. }) {
-        RESUMED.with_borrow_mut(|cached| {
-            *cached = Some((
-                Resumable {
-                    live,
-                    templates: Vec::new(),
-                    chunks: Vec::new(),
-                },
-                false,
-            ));
-        });
+    let live = gates.live().map_err(|error| format!("{error:?}"))?;
+    if live.seen(&prompt_id(&request.request_id)) {
+        return recovered_turn(gates, request, prompt).map(Lean::Done);
     }
-    Ok(result)
+    let live = live.clone();
+    let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
+    let result = ready(spliced_session(gates, names, &request.request_id, prompt))??;
+    if !matches!(result, Resumed::Rendered { .. }) {
+        return Ok(Lean::Declined);
+    }
+    RESUMED.with_borrow_mut(|cached| {
+        *cached = Some((
+            Resumable {
+                live,
+                templates: Vec::new(),
+                chunks: Vec::new(),
+            },
+            false,
+        ));
+    });
+    Ok(Lean::Done(result))
+}
+
+fn effects(request: &Request) -> HostTools {
+    let mut effects = Effects::builtin();
+    for tool in &request.tools {
+        if let Some(effect) = tool.effect {
+            effects.insert(tool.name.clone(), effect);
+        }
+    }
+    HostTools(effects)
 }
 
 #[inline(never)]
-fn full(request: Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
-    let store: Arc<dyn GateStore> =
-        Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+fn recovered_turn(
+    gates: GateSession,
+    request: &Request,
+    prompt: &Prompt,
+) -> Result<Resumed, String> {
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
-    let mut effects = Effects::builtin();
-    for tool in request.tools {
-        if let Some(effect) = tool.effect {
-            effects.insert(tool.name, effect);
-        }
-    }
-    let (result, resumable) = ready(recovered(
-        store,
-        Session::new(request.session_id),
-        policy,
-        None,
-        &HostTools(effects),
+    let (result, resumable) = ready(recovered_session(
+        gates,
+        &effects(request),
         names,
         &request.request_id,
         prompt,
     ))??;
     if let Some(resumable) = resumable {
         RESUMED.with_borrow_mut(|cached| *cached = Some((resumable, true)));
+    }
+    Ok(result)
+}
+
+#[inline(never)]
+fn full(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
+    let store: Arc<dyn GateStore> =
+        Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+    let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
+    let (result, resumable) = ready(recovered(
+        store,
+        Session::new(request.session_id.clone()),
+        policy,
+        None,
+        &effects(request),
+        names,
+        &request.request_id,
+        prompt,
+    ))??;
+    if let Some(resumable) = resumable {
+        RESUMED.with_borrow_mut(|cached| *cached = Some((resumable, false)));
     }
     Ok(result)
 }
@@ -265,8 +295,8 @@ fn render(request: Request) -> Result<Outcome, String> {
     };
     let prompt = Prompt::from(request.prompt.clone());
     let resumed = match lean(&request, policy, &prompt)? {
-        Resumed::Declined(_) => full(request, policy, &prompt)?,
-        rendered @ Resumed::Rendered { .. } => rendered,
+        Lean::Declined => full(&request, policy, &prompt)?,
+        Lean::Done(resumed) => resumed,
     };
     let (body, headers) = match resumed {
         Resumed::Declined(reason) => return Ok(Outcome::Declined(reason)),
