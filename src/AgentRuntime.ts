@@ -1598,6 +1598,14 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
+          if (hostOptions.gate_log && sql.sole_writer) {
+            const found = await sql.transaction('log', 'migrate_check', [
+              ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
+            ], 'read')
+            if (found[0]?.length) {
+              await internal.send('migrate_onelog', { session_id: cold?.config?.session_id ?? '' })
+            }
+          }
           if (cold) await internal.init(cold.config)
           state.cold = undefined
         } catch (error) {
