@@ -101,21 +101,24 @@ pub struct Gates {
 }
 
 thread_local! {
+    static AT_RISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (bool, bool, Option<SharedGates>);
+pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>);
 
 pub(crate) fn save() -> Saved {
     let saved = (
         SHARDED.get(),
         SOLE.get(),
         STORE.with(|v| v.borrow_mut().take()),
+        AT_RISK.get(),
     );
     SHARDED.set(false);
     SOLE.set(false);
+    AT_RISK.set(None);
     saved
 }
 
@@ -123,6 +126,11 @@ pub(crate) fn restore(saved: Saved) {
     SHARDED.set(saved.0);
     SOLE.set(saved.1);
     STORE.with(|v| *v.borrow_mut() = saved.2);
+    AT_RISK.set(saved.3);
+}
+
+pub fn configure_at_risk(max: Option<u64>) {
+    AT_RISK.set(max);
 }
 
 pub fn configure_shard(sharded: bool) {
@@ -169,7 +177,7 @@ impl Gates {
                     level,
                     dictionary: Dictionary::NONE,
                 },
-                at_risk: AtRisk { max: None },
+                at_risk: AtRisk { max: AT_RISK.get() },
                 seen: Window::Turns(resend_turns),
                 thinking: ThinkingRetention::Session,
             },

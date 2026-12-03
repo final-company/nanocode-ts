@@ -38,6 +38,14 @@ impl Log {
         }
     }
 
+    pub const fn flushes(&self) -> bool {
+        match self {
+            Self::Gates(_) => false,
+            #[cfg(feature = "full")]
+            Self::One(_) => true,
+        }
+    }
+
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
         match self {
             Self::Gates(gates) => gates.declare(tool, class),

@@ -2409,6 +2409,7 @@ async function configure(
   if (
     sql.value_limit !== undefined ||
     options.gate_log !== undefined ||
+    options.log_at_risk !== undefined ||
     options.gate_shard !== undefined ||
     options.live === undefined ||
     options.log_restarts !== undefined ||
@@ -2420,6 +2421,7 @@ async function configure(
     options.blobs
   ) {
     await internal.send('configure', {
+      at_risk: options.log_at_risk,
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
         : undefined,

@@ -661,6 +661,8 @@ enum Command {
     HandClosed {},
     Configure {
         #[serde(default)]
+        at_risk: Option<u64>,
+        #[serde(default)]
         blob_threshold: Option<usize>,
         #[serde(default)]
         gate_log: bool,
@@ -2692,6 +2694,7 @@ fn execute(command: Command) -> Executed {
         #[cfg(feature = "full")]
         Command::HandClosed {} => executed(hand::closed()),
         Command::Configure {
+            at_risk,
             blob_threshold,
             gate_log,
             gate_shard,
@@ -2709,6 +2712,7 @@ fn execute(command: Command) -> Executed {
             }
             BLOB_THRESHOLD.set(blob_threshold);
             GATE_LOG.set(gate_log);
+            gates::configure_at_risk(at_risk);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
             events::configure(live.unwrap_or(true), published.unwrap_or(true));
@@ -2810,7 +2814,9 @@ fn execute(command: Command) -> Executed {
         Command::Settle {} => executed(async move { ready()?.inbox.settle().await.map_err(text) }),
         Command::Compact {} => executed(async move { ready()?.compact().await }),
         Command::Flush {} => executed(async move {
-            if let Some(session) = current() {
+            if let Some(session) = current()
+                && session.inbox.log().flushes()
+            {
                 session.store.flush().await.map_err(text)?;
             }
             Ok(Value::Null)
