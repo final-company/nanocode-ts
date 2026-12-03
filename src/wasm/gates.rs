@@ -158,7 +158,10 @@ impl Gates {
             StoreError::Backend("the lowest zstd level is not a level".to_owned())
         })?;
         let extract = Arc::new(HostExtract::default());
-        let tools = Arc::new(HostTools(Atom::new(Effects::builtin())));
+        let effects = CODE_MODE_TOOLS
+            .iter()
+            .fold(Effects::builtin(), |e, name| e.declare(*name, EffectClass::None));
+        let tools = Arc::new(HostTools(Atom::new(effects)));
         let facts = Arc::new(GateFacts::new(GateConfig {
             store: store().await?,
             policy: Policy {
