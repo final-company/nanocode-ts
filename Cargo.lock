@@ -324,6 +324,7 @@ dependencies = [
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-log-query-runtime",
+ "nanocode-mcp-events",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-scope",
@@ -934,6 +935,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-mcp-events"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-http",
+ "nanocode-mcp",
+ "nanocode-mcp-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-trace",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-mcp-http"
 version = "0.7.0"
 dependencies = [
@@ -960,6 +976,7 @@ dependencies = [
  "nanocode-http",
  "nanocode-io",
  "nanocode-mcp",
+ "nanocode-mcp-events",
  "nanocode-mcp-http",
  "nanocode-platform",
  "nanocode-process",
