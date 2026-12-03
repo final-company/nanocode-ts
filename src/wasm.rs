@@ -762,6 +762,7 @@ enum Command {
     },
     Settle {},
     Compact {},
+    Flush {},
     Preconnect {},
     Settings {
         #[serde(default)]
@@ -2808,6 +2809,12 @@ fn execute(command: Command) -> Executed {
         }),
         Command::Settle {} => executed(async move { ready()?.inbox.settle().await.map_err(text) }),
         Command::Compact {} => executed(async move { ready()?.compact().await }),
+        Command::Flush {} => executed(async move {
+            if let Some(session) = current() {
+                session.store.flush().await.map_err(text)?;
+            }
+            Ok(Value::Null)
+        }),
         Command::Models {} => executed(async move { Ok(models()) }),
         Command::Preconnect {} => executed(async move {
             ready()?.inbox.agent().preconnect().await.map_err(text)?;

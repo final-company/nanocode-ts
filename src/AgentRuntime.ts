@@ -474,6 +474,14 @@ async function create(
           case 10: {
             const view = new DataView(raw.buffer, raw.byteOffset + 2, 8)
             const milliseconds = view.getFloat64(0, true)
+            const sleep = state.options.sleep
+            if (sleep) {
+              const controller = new AbortController()
+              internal.onCancel(id, () => controller.abort())
+              await sleep(milliseconds, controller.signal)
+              result = null
+              break
+            }
             result = await new Promise((resolve) => {
               let timer: ReturnType<typeof setTimeout>
               const arm = (ms: number) => {
@@ -584,7 +592,13 @@ async function create(
           internal.notify()
           state.options.wake?.()
           return null
-        case 'sleep':
+        case 'sleep': {
+          const sleep = state.options.sleep
+          if (sleep) {
+            const controller = new AbortController()
+            internal.onCancel(id, () => controller.abort())
+            return sleep(request.milliseconds, controller.signal).then(() => null)
+          }
           return new Promise((resolve) => {
             let timer: ReturnType<typeof setTimeout>
             const arm = (milliseconds: number) => {
@@ -599,6 +613,7 @@ async function create(
               resolve(null)
             })
           })
+        }
         case 'http_start': {
           if (!state.options.dispatch) throw new Error('agent runtime is not open')
           state.counters.model_requests++
@@ -736,7 +751,7 @@ async function create(
             internal.closeUpload(request.upload, error)
             throw error
           }
-          await upload.writer.write(chunk)
+          await upload.writer.write(chunk.slice())
           return null
         }
         case 'http_finish': {
@@ -2201,6 +2216,10 @@ async function create(
 
     async settle(): Promise<boolean> {
       return (await internal.command('settle', {})) === true
+    },
+
+    async flush(): Promise<void> {
+      await internal.command('flush', {})
     },
 
     async compact(): Promise<Contracts.Compacted> {

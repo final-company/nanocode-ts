@@ -626,6 +626,7 @@ export type RuntimeOptions = {
     timing: RuntimeTiming,
   ): Promise<Response>
   finishing?(request_id: string): Record<string, unknown> | Promise<Record<string, unknown>>
+  sleep?(milliseconds: number, signal: AbortSignal): Promise<void>
   socket?: {
     open(
       request: {
