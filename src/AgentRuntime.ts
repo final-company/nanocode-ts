@@ -1674,28 +1674,27 @@ async function create(
                 : 0
 
               if (gateHeld) {
-                // Split-brain: both nanocode_log and mws_gate have data.
-                // Back up nanocode_log to nanocode_log_repair (idempotent),
-                // keep the existing gate log intact, and mark as migrated.
+                // Split-brain: nanocode_log has unmigrated data AND mws_gate already
+                // has rows from a bce3756-era session whose unscoped migration found
+                // "no facts". The gate log holds only post-switch turns; opening from
+                // it alone would silently drop the pre-switch turns that exist only in
+                // nanocode_log. Back up the gate data for a later merge repair, then
+                // keep this session on the turn log so every turn stays in context.
                 await sql.transaction(
                   'log',
                   'repair_backup',
                   [
                     [
-                      'CREATE TABLE IF NOT EXISTS nanocode_log_repair AS SELECT * FROM nanocode_log WHERE 0',
+                      'CREATE TABLE IF NOT EXISTS mws_gate_bce3756 AS SELECT * FROM mws_gate WHERE 0',
                     ],
-                    [
-                      'INSERT OR IGNORE INTO nanocode_log_repair SELECT * FROM nanocode_log',
-                    ],
-                    [
-                      'CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)',
-                    ],
-                    [
-                      "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES ('repaired:' || datetime('now'))",
-                    ],
+                    ['INSERT OR IGNORE INTO mws_gate_bce3756 SELECT * FROM mws_gate'],
                   ],
                   'write',
                 )
+                // Reconfigure the WASM to open on the turn log instead of the gate log.
+                // No migrated marker is written — the turn log stays the source of truth.
+                hostOptions.gate_log = false
+                await configure(internal, sql, hostOptions)
               } else {
                 // Normal migration: no existing gate data, safe to run migrate_one_log.
                 const result = (await internal.send('migrate_one_log', {
