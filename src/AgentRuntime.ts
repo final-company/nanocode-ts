@@ -261,15 +261,18 @@ async function create(
     started: performance.now(),
     timings: Timing.create(),
     checkpointTimings: Timing.create(),
-    models: Array.from({ length: Contracts.recentModelLimit }, (): Contracts.RuntimeTiming => ({
-      runtime_id: '',
-      dispatch_id: 0,
-      started_ms: 0,
-      body_read_wait_ms: 0,
-      body_reads: 0,
-      bytes: 0,
-      max_chunk_gap_ms: 0,
-    })),
+    models: Array.from(
+      { length: Contracts.recentModelLimit },
+      (): Contracts.RuntimeTiming => ({
+        runtime_id: '',
+        dispatch_id: 0,
+        started_ms: 0,
+        body_read_wait_ms: 0,
+        body_reads: 0,
+        bytes: 0,
+        max_chunk_gap_ms: 0,
+      }),
+    ),
     modelCursor: 0,
     modelCount: 0,
     engine: undefined as unknown as Contracts.Engine,
@@ -376,8 +379,8 @@ async function create(
       state.counters.bridge_request_bytes += bytes.byteLength + (body?.byteLength ?? 0)
       state.counters.host_calls++
       state.inflight.set(id, noop)
-      const tag = bytes.byteLength >= 2 ? bytes[0]! | (bytes[1]! << 8) : 0xFFFF
-      if (tag <= 0x7F) {
+      const tag = bytes.byteLength >= 2 ? bytes[0]! | (bytes[1]! << 8) : 0xffff
+      if (tag <= 0x7f) {
         state.timings.record('bridge.decode', performance.now() - received)
         void internal.dispatchBinary(id, tag, bytes, received)
         return
@@ -402,7 +405,12 @@ async function create(
       }
     },
 
-    async dispatchBinary(id: number, tag: number, raw: Uint8Array, received: number): Promise<void> {
+    async dispatchBinary(
+      id: number,
+      tag: number,
+      raw: Uint8Array,
+      received: number,
+    ): Promise<void> {
       const op = binaryOpNames[tag]
       if (!op) {
         const request = JSON.parse(state.decoder.decode(raw.subarray(2)))
@@ -452,7 +460,10 @@ async function create(
               const at = internal.elapsed() - timing.started_ms
               if (chunk.value.byteLength) timing.first_byte_ms ??= at
               if (timing.last_byte_ms !== undefined)
-                timing.max_chunk_gap_ms = Math.max(timing.max_chunk_gap_ms, at - timing.last_byte_ms)
+                timing.max_chunk_gap_ms = Math.max(
+                  timing.max_chunk_gap_ms,
+                  at - timing.last_byte_ms,
+                )
               timing.last_byte_ms = at
               timing.bytes += chunk.value.byteLength
               result = chunk.value
@@ -485,12 +496,16 @@ async function create(
             result = await new Promise((resolve) => {
               let timer: ReturnType<typeof setTimeout>
               const arm = (ms: number) => {
-                timer = ms > maxTimerMs
-                  ? setTimeout(() => arm(ms - maxTimerMs), maxTimerMs)
-                  : setTimeout(() => resolve(null), ms)
+                timer =
+                  ms > maxTimerMs
+                    ? setTimeout(() => arm(ms - maxTimerMs), maxTimerMs)
+                    : setTimeout(() => resolve(null), ms)
               }
               arm(milliseconds)
-              internal.onCancel(id, () => { clearTimeout(timer); resolve(null) })
+              internal.onCancel(id, () => {
+                clearTimeout(timer)
+                resolve(null)
+              })
             })
             break
           }
@@ -1421,8 +1436,7 @@ async function create(
         return
       }
       state.inflight.delete(id)
-      if (isFramed(result))
-        internal.enter('complete_bytes', id, ...internal.writeFramed(result))
+      if (isFramed(result)) internal.enter('complete_bytes', id, ...internal.writeFramed(result))
       else if (isEncoded(result))
         internal.enter('complete_bytes', id, ...internal.writeEncoded(result))
       else if (result instanceof Uint8Array)
@@ -1522,10 +1536,6 @@ async function create(
         headers: JSON.stringify(rendered.headers),
         response,
       }
-      await response.then(
-        () => undefined,
-        () => undefined,
-      )
     },
 
     async adopt(
@@ -1599,22 +1609,46 @@ async function create(
         try {
           await configure(internal, sql, hostOptions)
           if (hostOptions.gate_log && sql.sole_writer) {
-            const checked = await sql.transaction('log', 'migrate_check', [
-              ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
-              ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'"],
-            ], 'read')
-            const held = checked[0]?.length && !checked[1]?.length
-              ? (await sql.transaction('log', 'migrate_rows', [['SELECT 1 FROM nanocode_log LIMIT 1']], 'read'))[0]?.length
-              : 0
+            const checked = await sql.transaction(
+              'log',
+              'migrate_check',
+              [
+                ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
+                [
+                  "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'",
+                ],
+              ],
+              'read',
+            )
+            const held =
+              checked[0]?.length && !checked[1]?.length
+                ? (
+                    await sql.transaction(
+                      'log',
+                      'migrate_rows',
+                      [['SELECT 1 FROM nanocode_log LIMIT 1']],
+                      'read',
+                    )
+                  )[0]?.length
+                : 0
             if (held) {
-              const result = await internal.send('migrate_one_log', {
+              const result = (await internal.send('migrate_one_log', {
                 session_id: cold?.config?.session_id ?? '',
-              }) as Record<string, unknown>
+              })) as Record<string, unknown>
               if (result.verified) {
-                await sql.transaction('log', 'migrate_marker', [
-                  ["CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)"],
-                  ["INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))"],
-                ], 'write')
+                await sql.transaction(
+                  'log',
+                  'migrate_marker',
+                  [
+                    [
+                      'CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)',
+                    ],
+                    [
+                      "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
+                    ],
+                  ],
+                  'write',
+                )
               }
             }
           }
@@ -1751,10 +1785,7 @@ async function create(
     },
 
     allocateModel(
-      fields: Pick<
-        Contracts.RuntimeTiming,
-        'dispatch_id' | 'runtime_id' | 'started_ms'
-      > &
+      fields: Pick<Contracts.RuntimeTiming, 'dispatch_id' | 'runtime_id' | 'started_ms'> &
         Partial<Contracts.RuntimeTiming>,
     ): Contracts.RuntimeTiming {
       const slot = state.models[state.modelCursor]!
@@ -2668,7 +2699,6 @@ async function projectInstructions(
   return undefined
 }
 
-
 export function sharedEngineFactory(module: WebAssembly.Module): Contracts.EngineFactory {
   type Exports = {
     memory: WebAssembly.Memory
@@ -2741,7 +2771,10 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   const instance = WebAssembly.instantiate(module, { host: imports, resume: resumeImports })
   let wasm: Exports
 
-  return async (_module: WebAssembly.Module, host: Contracts.EngineHost): Promise<Contracts.Engine> => {
+  return async (
+    _module: WebAssembly.Module,
+    host: Contracts.EngineHost,
+  ): Promise<Contracts.Engine> => {
     if (!wasm) wasm = (await instance).exports as unknown as Exports
     const stored = new Map<bigint, Uint8Array>()
     const objectId = String(nextId++)
@@ -2775,4 +2808,3 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     }
   }
 }
-
