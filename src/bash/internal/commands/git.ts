@@ -19,7 +19,7 @@ const ATTEMPTS = 2
 const MARKER = '.git/nanocode.json'
 
 const SUPPORTED =
-  'clone, init, status, add, rm, mv, commit, diff, apply, log, show, checkout, switch, restore, reset, branch, rev-parse, remote, ls-files, describe, config'
+  'clone, init, status, add, rm, mv, commit, diff, apply, log, show, checkout, switch, restore, reset, clean, branch, rev-parse, rev-list, remote, ls-files, describe, config'
 
 type Snapshot = {
   repository: string
@@ -782,14 +782,38 @@ function size(bytes: number): string {
 async function locate(ctx: CommandContext): Promise<{ root: string; snapshot: Snapshot }> {
   let dir = ctx.cwd
   for (;;) {
-    const stat = await ctx.fs.stat((dir === '/' ? '' : dir) + '/' + MARKER)
+    const base = dir === '/' ? '' : dir
+    const stat = await ctx.fs.stat(base + '/' + MARKER)
     if (stat?.kind === 'file')
       return {
         root: dir,
-        snapshot: JSON.parse(
-          decode(await ctx.fs.read((dir === '/' ? '' : dir) + '/' + MARKER)),
-        ) as Snapshot,
+        snapshot: JSON.parse(decode(await ctx.fs.read(base + '/' + MARKER))) as Snapshot,
       }
+    const gitDir = await ctx.fs.stat(base + '/.git')
+    if (gitDir?.kind === 'directory') {
+      const headText = await ctx.fs
+        .read(base + '/.git/HEAD')
+        .then(decode)
+        .catch(() => '')
+      const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headText.trim())
+      const branch = refMatch?.[1] ?? 'main'
+      return {
+        root: dir,
+        snapshot: {
+          repository: '',
+          url: '',
+          ref: '',
+          branch,
+          commit: null,
+          author: null,
+          date: null,
+          message: null,
+          cloned: new Date().toISOString(),
+          files: {},
+          local: { branch, head: null, branches: {}, commits: {}, index: {}, stat: {} },
+        },
+      }
+    }
     if (dir === '/') break
     dir = parentOf(dir)
   }
@@ -1035,6 +1059,82 @@ async function hashWork(
   return id
 }
 
+function globRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/\[[^\]]*\]|\*\*|\*|\?|[.+^$(){}|\\]/g, (part) =>
+    part === '**'
+      ? '.*'
+      : part === '*'
+        ? '[^/]*'
+        : part === '?'
+          ? '[^/]'
+          : part.startsWith('[')
+            ? part
+            : '\\' + part,
+  )
+  return new RegExp('^' + escaped + '$')
+}
+
+type IgnoreRule = {
+  dirOnly: boolean
+  negated: boolean
+  anchored: boolean
+  regex: RegExp
+}
+
+function parseIgnoreRules(text: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const negated = line.startsWith('!')
+    let body = negated ? line.slice(1) : line
+    const dirOnly = body.endsWith('/')
+    if (dirOnly) body = body.slice(0, -1)
+    const anchored = body.includes('/')
+    if (body.startsWith('/')) body = body.slice(1)
+    if (!body) continue
+    rules.push({ dirOnly, negated, anchored, regex: globRegex(body) })
+  }
+  return rules
+}
+
+async function loadIgnoreRules(fs: FileSystem, root: string): Promise<IgnoreRule[]> {
+  const rules: IgnoreRule[] = []
+  for (const rel of ['.git/info/exclude', '.gitignore']) {
+    const text = await fs
+      .read((root === '/' ? '' : root) + '/' + rel)
+      .then(decode)
+      .catch(() => '')
+    if (text) rules.push(...parseIgnoreRules(text))
+  }
+  return rules
+}
+
+function isIgnored(path: string, rules: readonly IgnoreRule[]): boolean {
+  if (!rules.length) return false
+  const parts = path.split('/')
+  let ignored = false
+  for (const rule of rules) {
+    let matched = false
+    if (rule.dirOnly) {
+      for (let i = 0; i < parts.length - 1; i++) {
+        const prefix = parts.slice(0, i + 1).join('/')
+        const target = rule.anchored ? prefix : parts[i]!
+        if (rule.regex.test(target)) {
+          matched = true
+          break
+        }
+      }
+    } else if (rule.anchored) {
+      matched = rule.regex.test(path)
+    } else {
+      matched = parts.some((part) => rule.regex.test(part))
+    }
+    if (matched) ignored = !rule.negated
+  }
+  return ignored
+}
+
 async function worktree(ctx: CommandContext, repo: Repo): Promise<Set<string>> {
   const found = new Map<string, { size: number; mtime: number }>()
   await walk(ctx.fs, repo.root, '', found)
@@ -1070,25 +1170,58 @@ async function state(ctx: CommandContext, repo: Repo): Promise<State> {
     }
     if ((await hashWork(ctx, repo, path, false)) !== ref) unstaged.set(path, 'M')
   }
-  const untracked = [...present].filter((path) => !index.has(path) && !omitted.has(path)).sort()
+  const ignores = await loadIgnoreRules(ctx.fs, repo.root)
+  const untracked = [...present]
+    .filter((path) => !index.has(path) && !omitted.has(path) && !isIgnored(path, ignores))
+    .sort()
   return { head, index, present, staged, unstaged, untracked }
+}
+
+function matchSpecPattern(pattern: string): (path: string) => boolean {
+  const clean = pattern.replace(/^\/+|\/+$/g, '')
+  if (!clean) return () => true
+  if (!/[*?[]/.test(clean)) {
+    const anchored = clean.includes('/')
+    return (path) =>
+      anchored
+        ? path === clean || path.startsWith(clean + '/')
+        : path === clean ||
+          path.startsWith(clean + '/') ||
+          path.endsWith('/' + clean) ||
+          path.includes('/' + clean + '/')
+  }
+  const re = globRegex(clean)
+  const anchored = clean.includes('/')
+  return (path) =>
+    anchored
+      ? re.test(path) || path.split('/').some((_, i, arr) => re.test(arr.slice(0, i + 1).join('/')))
+      : re.test(path) || path.split('/').some((part) => re.test(part))
 }
 
 function scoped(ctx: CommandContext, root: string, specs: string[]): (path: string) => boolean {
   if (!specs.length) return () => true
-  const prefixes = specs.map((spec) => {
+  const includes: ((path: string) => boolean)[] = []
+  const excludes: ((path: string) => boolean)[] = []
+  for (const spec of specs) {
+    if (spec.startsWith(':(exclude)') || spec.startsWith(':!') || spec.startsWith(':^')) {
+      const raw = spec.startsWith(':(exclude)') ? spec.slice(10) : spec.slice(2)
+      excludes.push(matchSpecPattern(raw))
+      continue
+    }
     const absolute = ctx.resolve(spec)
-    return absolute === root
-      ? ''
-      : absolute.startsWith(root + '/')
-        ? absolute.slice(root.length + 1)
-        : null
-  })
+    const prefix =
+      absolute === root
+        ? ''
+        : absolute.startsWith(root + '/')
+          ? absolute.slice(root.length + 1)
+          : null
+    if (prefix === null) includes.push(() => false)
+    else if (/[*?[]/.test(prefix)) includes.push(matchSpecPattern(prefix))
+    else includes.push((path) => prefix === '' || path === prefix || path.startsWith(prefix + '/'))
+  }
   return (path) =>
-    prefixes.some(
-      (prefix) =>
-        prefix !== null && (prefix === '' || path === prefix || path.startsWith(prefix + '/')),
-    )
+    (includes.length === 0 || includes.some((test) => test(path))) &&
+    !excludes.some((test) => test(path))
 }
 
 function pathspecs(ctx: CommandContext, root: string, specs: string[]): (path: string) => boolean {
@@ -1139,6 +1272,9 @@ async function gitInit(ctx: CommandContext, args: string[]): Promise<number> {
   }
   const root = ctx.resolve(operands[0] ?? '.')
   await mkdirTree(ctx.fs, root + '/.git/objects')
+  await mkdirTree(ctx.fs, root + '/.git/info')
+  if (!(await ctx.fs.stat(root + '/.git/info/exclude')))
+    await ctx.fs.write(root + '/.git/info/exclude', new Uint8Array())
   const existing = await ctx.fs.stat(root + '/' + MARKER)
   if (!existing) {
     const snapshot: Snapshot = {
@@ -1178,6 +1314,7 @@ async function gitAdd(ctx: CommandContext, args: string[]): Promise<number> {
   const { flags, rest, paths } = splitPaths(args)
   const all = flags.some((flag) => flag === '-A' || flag === '--all')
   const update = flags.some((flag) => flag === '-u' || flag === '--update')
+  const force = flags.some((flag) => flag === '-f' || flag === '--force')
   const specs = [...rest, ...(paths ?? [])]
   if (!specs.length && !all && !update) {
     ctx.stderr.write(
@@ -1186,6 +1323,7 @@ async function gitAdd(ctx: CommandContext, args: string[]): Promise<number> {
     return 0
   }
   const { head, index, present } = await state(ctx, repo)
+  const ignores = force ? [] : await loadIgnoreRules(ctx.fs, repo.root)
   const inScope = scoped(
     ctx,
     repo.root,
@@ -1194,6 +1332,7 @@ async function gitAdd(ctx: CommandContext, args: string[]): Promise<number> {
   let matched = 0
   for (const path of new Set([...present, ...index.keys()])) {
     if (!inScope(path) || (update && !index.has(path))) continue
+    if (!force && !index.has(path) && isIgnored(path, ignores)) continue
     matched++
     const id = present.has(path) ? await hashWork(ctx, repo, path, true) : null
     if (id !== null && id.startsWith('base:')) continue
@@ -1435,11 +1574,95 @@ async function sideText(
   return side.ref === null ? null : content(ctx, repo, side.ref)
 }
 
+const BASE85 =
+  '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_' +
+  String.fromCharCode(96) +
+  '{|}~'
+
+const BASE85_DECODE = new Int8Array(128).fill(-1)
+for (let i = 0; i < BASE85.length; i++) BASE85_DECODE[BASE85.charCodeAt(i)] = i
+
+function isBinaryData(data: Uint8Array | null): boolean {
+  if (!data || !data.length) return false
+  const limit = Math.min(data.length, 8000)
+  for (let i = 0; i < limit; i++) if (data[i] === 0) return true
+  return false
+}
+
+async function zlibDeflate(data: Uint8Array): Promise<Uint8Array> {
+  const stream = new CompressionStream('deflate')
+  const writer = stream.writable.getWriter()
+  void writer.write(new Uint8Array(data))
+  void writer.close()
+  return new Uint8Array(await new Response(stream.readable).arrayBuffer())
+}
+
+async function zlibInflate(data: Uint8Array): Promise<Uint8Array> {
+  const stream = new DecompressionStream('deflate')
+  const writer = stream.writable.getWriter()
+  void writer.write(new Uint8Array(data))
+  void writer.close()
+  return new Uint8Array(await new Response(stream.readable).arrayBuffer())
+}
+
+function encodeBase85(data: Uint8Array): string {
+  const lines: string[] = []
+  for (let offset = 0; offset < data.length; offset += 52) {
+    const chunk = data.subarray(offset, Math.min(offset + 52, data.length))
+    const lenChar =
+      chunk.length <= 26
+        ? String.fromCharCode(64 + chunk.length)
+        : String.fromCharCode(96 + (chunk.length - 26))
+    let line = lenChar
+    for (let i = 0; i < chunk.length; i += 4) {
+      let acc =
+        (((chunk[i] ?? 0) << 24) |
+          ((chunk[i + 1] ?? 0) << 16) |
+          ((chunk[i + 2] ?? 0) << 8) |
+          (chunk[i + 3] ?? 0)) >>>
+        0
+      const chars = ['', '', '', '', '']
+      for (let j = 4; j >= 0; j--) {
+        chars[j] = BASE85[acc % 85]!
+        acc = Math.floor(acc / 85)
+      }
+      line += chars.join('')
+    }
+    lines.push(line)
+  }
+  return lines.join('\n')
+}
+
+function decodeBase85(lines: readonly string[]): Uint8Array {
+  const out: number[] = []
+  for (const line of lines) {
+    if (!line) break
+    const code = line.charCodeAt(0)
+    const byteLen =
+      code >= 65 && code <= 90 ? code - 64 : code >= 97 && code <= 122 ? code - 96 + 26 : -1
+    if (byteLen <= 0) break
+    let written = 0
+    for (let i = 1; i + 4 < line.length && written < byteLen; i += 5) {
+      let acc = 0
+      for (let j = 0; j < 5; j++) {
+        const ch = line.charCodeAt(i + j)
+        const val = ch < 128 ? BASE85_DECODE[ch]! : -1
+        if (val < 0) throw new CommandError('error: corrupt binary patch', 1)
+        acc = acc * 85 + val
+      }
+      const bytes = [(acc >>> 24) & 0xff, (acc >>> 16) & 0xff, (acc >>> 8) & 0xff, acc & 0xff]
+      for (let k = 0; k < 4 && written < byteLen; k++, written++) out.push(bytes[k]!)
+    }
+  }
+  return new Uint8Array(out)
+}
+
 async function patch(
   ctx: CommandContext,
   repo: Repo,
   pairs: [string, Side, Side][],
   mode: 'patch' | 'stat' | 'name-only' | 'name-status' | 'quiet',
+  binary = false,
 ): Promise<number> {
   const tmp = '/tmp/.git-diff-' + Math.random().toString(36).slice(2)
   let changed = 0
@@ -1506,7 +1729,35 @@ async function patch(
               ? 'deleted file mode 100644\n'
               : ''),
       )
-      await ctx.run(argv)
+      if (isBinaryData(left) || isBinaryData(right)) {
+        if (binary) {
+          const target = right ?? new Uint8Array()
+          const source = left ?? new Uint8Array()
+          const zippedTarget = await zlibDeflate(target)
+          const zippedSource = await zlibDeflate(source)
+          ctx.stdout.write(
+            'GIT binary patch\nliteral ' +
+              target.length +
+              '\n' +
+              (zippedTarget.length ? encodeBase85(zippedTarget) + '\n' : '') +
+              '\nliteral ' +
+              source.length +
+              '\n' +
+              (zippedSource.length ? encodeBase85(zippedSource) + '\n' : '') +
+              '\n',
+          )
+        } else {
+          ctx.stdout.write(
+            'Binary files ' +
+              (left ? 'a/' + path : '/dev/null') +
+              ' and ' +
+              (right ? 'b/' + path : '/dev/null') +
+              ' differ\n',
+          )
+        }
+      } else {
+        await ctx.run(argv)
+      }
     }
     await ctx.fs.remove(tmp + '/a').catch(() => {})
     await ctx.fs.remove(tmp + '/b').catch(() => {})
@@ -1599,7 +1850,7 @@ async function gitDiff(ctx: CommandContext, args: string[]): Promise<number> {
       if (inScope(path) && left.get(path) !== r.get(path))
         pairs.push([path, { ref: left.get(path) ?? null }, { ref: r.get(path) ?? null }])
   }
-  const changed = await patch(ctx, repo, pairs, diffMode(flags))
+  const changed = await patch(ctx, repo, pairs, diffMode(flags), flags.includes('--binary'))
   await save(ctx, repo)
   return (flags.includes('--exit-code') || flags.includes('--quiet')) && changed ? 1 : 0
 }
@@ -2023,6 +2274,137 @@ async function gitBranch(ctx: CommandContext, args: string[]): Promise<number> {
   return 0
 }
 
+async function gitRevList(ctx: CommandContext, args: string[]): Promise<number> {
+  const repo = await open(ctx)
+  let maxParents: number | undefined
+  let maxCount = Infinity
+  let countOnly = false
+  let reverse = false
+  let all = false
+  const revs: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--count') countOnly = true
+    else if (arg === '--reverse') reverse = true
+    else if (arg === '--all') all = true
+    else if (arg === '--max-parents') maxParents = Number(args[++i])
+    else if (arg.startsWith('--max-parents=')) maxParents = Number(arg.slice(14))
+    else if (arg === '-n' || arg === '--max-count') maxCount = Number(args[++i])
+    else if (arg.startsWith('--max-count=')) maxCount = Number(arg.slice(12))
+    else if (/^-\d+$/.test(arg)) maxCount = Number(arg.slice(1))
+    else if (arg.startsWith('-')) continue
+    else revs.push(arg)
+  }
+  const tips: (string | null)[] = []
+  const exclude = new Set<string>()
+  if (all) {
+    for (const id of Object.values(repo.local.branches)) if (id) tips.push(id)
+    if (repo.local.head) tips.push(repo.local.head)
+  } else {
+    for (const spec of revs.length ? revs : ['HEAD']) {
+      if (spec.includes('..')) {
+        const [a, b] = spec.split('..', 2) as [string, string]
+        const fromId = resolveRev(repo, a || 'HEAD')
+        const toId = resolveRev(repo, b || 'HEAD')
+        if (fromId === undefined || toId === undefined)
+          throw new CommandError("fatal: bad revision '" + spec + "'", 128)
+        for (const id of chain(repo.local, fromId)) exclude.add(id)
+        tips.push(toId)
+      } else {
+        const id = resolveRev(repo, spec)
+        if (id === undefined) throw new CommandError("fatal: bad revision '" + spec + "'", 128)
+        tips.push(id)
+      }
+    }
+  }
+  const seen = new Set<string>()
+  const list: { id: string; parents: number }[] = []
+  for (const tip of tips) {
+    const ids = chain(repo.local, tip).reverse()
+    for (const id of ids) {
+      if (seen.has(id) || exclude.has(id)) continue
+      seen.add(id)
+      const commit = repo.local.commits[id]
+      const parents = commit?.parent || repo.snapshot.commit ? 1 : 0
+      list.push({ id, parents })
+    }
+    if (
+      repo.snapshot.commit &&
+      !seen.has(repo.snapshot.commit) &&
+      !exclude.has(repo.snapshot.commit)
+    ) {
+      seen.add(repo.snapshot.commit)
+      list.push({ id: repo.snapshot.commit, parents: 0 })
+    }
+  }
+  let filtered =
+    maxParents !== undefined ? list.filter((entry) => entry.parents <= maxParents) : list
+  if (reverse) filtered = filtered.reverse()
+  if (Number.isFinite(maxCount)) filtered = filtered.slice(0, maxCount)
+  if (countOnly) ctx.stdout.write(filtered.length + '\n')
+  else for (const entry of filtered) ctx.stdout.write(entry.id + '\n')
+  return 0
+}
+
+async function pruneEmptyDirs(fs: FileSystem, root: string, dir: string): Promise<void> {
+  const full = dir ? root + '/' + dir : root
+  const entries = await fs.list(full).catch(() => [] as string[])
+  for (const name of entries) {
+    const rel = dir ? dir + '/' + name : name
+    if (rel === '.git') continue
+    const stat = await fs.stat(root + '/' + rel).catch(() => null)
+    if (stat?.kind === 'directory') await pruneEmptyDirs(fs, root, rel)
+  }
+  if (dir) {
+    const remaining = await fs.list(full).catch(() => [] as string[])
+    if (remaining.length === 0) await fs.remove(full).catch(() => {})
+  }
+}
+
+async function gitClean(ctx: CommandContext, args: string[]): Promise<number> {
+  const repo = await open(ctx)
+  let force = false
+  let dirs = false
+  let includeIgnored = false
+  let dryRun = false
+  let quiet = false
+  const specs: string[] = []
+  for (const arg of args) {
+    if (arg === '--force') force = true
+    else if (arg === '--dry-run') dryRun = true
+    else if (arg === '--quiet') quiet = true
+    else if (arg.startsWith('-') && !arg.startsWith('--')) {
+      if (arg.includes('f')) force = true
+      if (arg.includes('d')) dirs = true
+      if (arg.includes('x')) includeIgnored = true
+      if (arg.includes('n')) dryRun = true
+      if (arg.includes('q')) quiet = true
+    } else if (!arg.startsWith('-')) specs.push(arg)
+  }
+  if (!force && !dryRun)
+    throw new CommandError(
+      'fatal: clean.requireForce defaults to true and neither -i, -n, nor -f given; refusing to clean',
+      128,
+    )
+  const { index, present } = await state(ctx, repo)
+  const ignores = includeIgnored ? [] : await loadIgnoreRules(ctx.fs, repo.root)
+  const inScope = scoped(ctx, repo.root, specs)
+  const targets = [...present]
+    .filter(
+      (path) => !index.has(path) && inScope(path) && (includeIgnored || !isIgnored(path, ignores)),
+    )
+    .sort()
+  for (const path of targets) {
+    if (!quiet)
+      ctx.stdout.write(
+        (dryRun ? 'Would remove ' : 'Removing ') + relativeTo(ctx, repo.root, path) + '\n',
+      )
+    if (!dryRun) await ctx.fs.remove(repo.root + '/' + path).catch(() => {})
+  }
+  if (dirs && !dryRun) await pruneEmptyDirs(ctx.fs, repo.root, '')
+  return 0
+}
+
 async function gitRevParse(ctx: CommandContext, args: string[]): Promise<number> {
   const repo = await open(ctx)
   for (const arg of args.length ? args : ['HEAD']) {
@@ -2119,9 +2501,10 @@ async function gitMv(ctx: CommandContext, args: string[]): Promise<number> {
 
 async function git(ctx: CommandContext, github: GitHub.Options, args: string[]): Promise<number> {
   let i = 0
+  const overrides: Record<string, string> = {}
   while (
     i < args.length &&
-    args[i].startsWith('-') &&
+    args[i]!.startsWith('-') &&
     args[i] !== '--version' &&
     args[i] !== '--help'
   ) {
@@ -2135,8 +2518,27 @@ async function git(ctx: CommandContext, github: GitHub.Options, args: string[]):
         resolve: (path) => normalize(path.startsWith('/') ? path : cwd + '/' + path),
       }
       i += 2
-    } else if (args[i] === '-c') i += 2
-    else i++
+    } else if (args[i] === '-c') {
+      const pair = args[i + 1] ?? ''
+      const eq = pair.indexOf('=')
+      if (eq > 0) overrides[pair.slice(0, eq)] = pair.slice(eq + 1)
+      i += 2
+    } else if (args[i]!.startsWith('-c') && args[i]!.includes('=')) {
+      const pair = args[i]!.slice(2)
+      const eq = pair.indexOf('=')
+      if (eq > 0) overrides[pair.slice(0, eq)] = pair.slice(eq + 1)
+      i++
+    } else i++
+  }
+  if (overrides['user.name'] || overrides['user.email']) {
+    ctx = {
+      ...ctx,
+      env: {
+        ...ctx.env,
+        ...(overrides['user.name'] ? { GIT_AUTHOR_NAME: overrides['user.name'] } : {}),
+        ...(overrides['user.email'] ? { GIT_AUTHOR_EMAIL: overrides['user.email'] } : {}),
+      },
+    }
   }
   const command = args[i]
   const rest = args.slice(i + 1)
@@ -2173,10 +2575,14 @@ async function git(ctx: CommandContext, github: GitHub.Options, args: string[]):
       return gitCheckout(ctx, rest, command)
     case 'reset':
       return gitReset(ctx, rest)
+    case 'clean':
+      return gitClean(ctx, rest)
     case 'branch':
       return gitBranch(ctx, rest)
     case 'rev-parse':
       return gitRevParse(ctx, rest)
+    case 'rev-list':
+      return gitRevList(ctx, rest)
     case 'config':
       return gitConfig(ctx, rest)
     case 'remote': {
@@ -2262,38 +2668,367 @@ export function gitCommands(github: GitHub.Options = {}): Record<string, Command
   }
 }
 
+function stripPrefix(raw: string, strip: number): string {
+  const clean = raw.replace(/^"(.*)"$/, '$1').split('\t')[0]!.trim()
+  if (clean === '/dev/null') return '/dev/null'
+  const parts = clean.split('/')
+  return parts.slice(Math.min(strip, Math.max(0, parts.length - 1))).join('/')
+}
+
+type Hunk = {
+  oldStart: number
+  oldCount: number
+  newStart: number
+  newCount: number
+  lines: string[]
+}
+
+type FilePatch = {
+  oldPath: string | null
+  newPath: string | null
+  isNew: boolean
+  isDelete: boolean
+  binaryLiteral: Uint8Array | null
+  binaryOldLiteral: Uint8Array | null
+  hunks: Hunk[]
+}
+
+async function parseGitPatch(text: string, strip: number): Promise<FilePatch[]> {
+  const lines = text.replaceAll('\r\n', '\n').split('\n')
+  const patches: FilePatch[] = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line)
+      const entry: FilePatch = {
+        oldPath: m ? stripPrefix('a/' + m[1]!, strip) : null,
+        newPath: m ? stripPrefix('b/' + m[2]!, strip) : null,
+        isNew: false,
+        isDelete: false,
+        binaryLiteral: null,
+        binaryOldLiteral: null,
+        hunks: [],
+      }
+      i++
+      while (i < lines.length && !lines[i]!.startsWith('diff --git ')) {
+        const cur = lines[i]!
+        if (cur.startsWith('new file mode ')) {
+          entry.isNew = true
+          i++
+        } else if (cur.startsWith('deleted file mode ')) {
+          entry.isDelete = true
+          i++
+        } else if (cur.startsWith('rename from ')) {
+          entry.oldPath = stripPrefix('a/' + cur.slice(12), strip)
+          i++
+        } else if (cur.startsWith('rename to ')) {
+          entry.newPath = stripPrefix('b/' + cur.slice(10), strip)
+          i++
+        } else if (cur.startsWith('--- ')) {
+          const p = stripPrefix(cur.slice(4), strip)
+          entry.oldPath = p === '/dev/null' ? null : p
+          if (p === '/dev/null') entry.isNew = true
+          i++
+        } else if (cur.startsWith('+++ ')) {
+          const p = stripPrefix(cur.slice(4), strip)
+          entry.newPath = p === '/dev/null' ? null : p
+          if (p === '/dev/null') entry.isDelete = true
+          i++
+        } else if (cur === 'GIT binary patch') {
+          i++
+          let partIdx = 0
+          while (i < lines.length && !lines[i]!.startsWith('diff --git ')) {
+            const hdr = lines[i]!
+            if (hdr.startsWith('literal ')) {
+              const expectedSize = Number(hdr.slice(8).trim())
+              i++
+              const b85Lines: string[] = []
+              while (i < lines.length && lines[i] !== '' && !lines[i]!.startsWith('diff --git ')) {
+                b85Lines.push(lines[i]!)
+                i++
+              }
+              const decoded =
+                expectedSize === 0 ? new Uint8Array() : await zlibInflate(decodeBase85(b85Lines))
+              if (partIdx === 0) entry.binaryLiteral = decoded
+              else entry.binaryOldLiteral = decoded
+              partIdx++
+            }
+            if (i < lines.length && lines[i] === '') i++
+            else if (
+              i < lines.length &&
+              !lines[i]!.startsWith('literal ') &&
+              !lines[i]!.startsWith('diff --git ')
+            )
+              i++
+          }
+        } else if (cur.startsWith('@@ ')) {
+          const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(cur)
+          if (!hm) {
+            i++
+            continue
+          }
+          const hunk: Hunk = {
+            oldStart: Number(hm[1]),
+            oldCount: hm[2] === undefined ? 1 : Number(hm[2]),
+            newStart: Number(hm[3]),
+            newCount: hm[4] === undefined ? 1 : Number(hm[4]),
+            lines: [],
+          }
+          i++
+          let oldSeen = 0
+          let newSeen = 0
+          while (
+            i < lines.length &&
+            !lines[i]!.startsWith('diff --git ') &&
+            !lines[i]!.startsWith('@@ ')
+          ) {
+            const hl = lines[i]!
+            if (hl.startsWith('\\ No newline')) {
+              hunk.lines.push(hl)
+              i++
+              continue
+            }
+            if (oldSeen >= hunk.oldCount && newSeen >= hunk.newCount) break
+            if (hl.startsWith('+')) {
+              hunk.lines.push(hl)
+              newSeen++
+              i++
+            } else if (hl.startsWith('-')) {
+              hunk.lines.push(hl)
+              oldSeen++
+              i++
+            } else if (hl.startsWith(' ') || hl === '') {
+              hunk.lines.push(hl.startsWith(' ') ? hl : ' ')
+              oldSeen++
+              newSeen++
+              i++
+            } else break
+          }
+          entry.hunks.push(hunk)
+        } else {
+          i++
+        }
+      }
+      patches.push(entry)
+    } else if (
+      line.startsWith('--- ') &&
+      i + 1 < lines.length &&
+      lines[i + 1]!.startsWith('+++ ')
+    ) {
+      const oldP = stripPrefix(line.slice(4), strip)
+      const newP = stripPrefix(lines[i + 1]!.slice(4), strip)
+      const entry: FilePatch = {
+        oldPath: oldP === '/dev/null' ? null : oldP,
+        newPath: newP === '/dev/null' ? null : newP,
+        isNew: oldP === '/dev/null',
+        isDelete: newP === '/dev/null',
+        binaryLiteral: null,
+        binaryOldLiteral: null,
+        hunks: [],
+      }
+      i += 2
+      while (i < lines.length && lines[i]!.startsWith('@@ ')) {
+        const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(lines[i]!)
+        if (!hm) break
+        const hunk: Hunk = {
+          oldStart: Number(hm[1]),
+          oldCount: hm[2] === undefined ? 1 : Number(hm[2]),
+          newStart: Number(hm[3]),
+          newCount: hm[4] === undefined ? 1 : Number(hm[4]),
+          lines: [],
+        }
+        i++
+        let oldSeen = 0
+        let newSeen = 0
+        while (i < lines.length && !lines[i]!.startsWith('@@ ') && !lines[i]!.startsWith('--- ')) {
+          const hl = lines[i]!
+          if (hl.startsWith('\\ No newline')) {
+            hunk.lines.push(hl)
+            i++
+            continue
+          }
+          if (oldSeen >= hunk.oldCount && newSeen >= hunk.newCount) break
+          if (hl.startsWith('+')) {
+            hunk.lines.push(hl)
+            newSeen++
+            i++
+          } else if (hl.startsWith('-')) {
+            hunk.lines.push(hl)
+            oldSeen++
+            i++
+          } else if (hl.startsWith(' ') || hl === '') {
+            hunk.lines.push(hl.startsWith(' ') ? hl : ' ')
+            oldSeen++
+            newSeen++
+            i++
+          } else break
+        }
+        entry.hunks.push(hunk)
+      }
+      patches.push(entry)
+    } else {
+      i++
+    }
+  }
+  return patches
+}
+
+function applyTextHunks(original: string, hunks: readonly Hunk[], reverse: boolean): string {
+  const hadTrailingNewline = original.endsWith('\n')
+  const fileLines =
+    original.length === 0
+      ? []
+      : (hadTrailingNewline ? original.slice(0, -1) : original).split('\n')
+  let trailingNewline = original.length === 0 ? true : hadTrailingNewline
+  let offset = 0
+  for (const hunk of hunks) {
+    const expected: string[] = []
+    const replacement: string[] = []
+    let noNewlineAfterMinus = false
+    let noNewlineAfterPlus = false
+    let lastTag = ''
+    for (const raw of hunk.lines) {
+      if (raw.startsWith('\\ No newline')) {
+        if (lastTag === '-') noNewlineAfterMinus = true
+        else if (lastTag === '+') noNewlineAfterPlus = true
+        continue
+      }
+      const tag = raw[0] ?? ' '
+      const body = raw.slice(1)
+      lastTag = tag
+      if (tag === ' ') {
+        expected.push(body)
+        replacement.push(body)
+      } else if (tag === '-') {
+        if (reverse) replacement.push(body)
+        else expected.push(body)
+      } else if (tag === '+') {
+        if (reverse) expected.push(body)
+        else replacement.push(body)
+      }
+    }
+    const baseStart = Math.max(0, (reverse ? hunk.newStart : hunk.oldStart) - 1 + offset)
+    const matchesAt = (pos: number): boolean => {
+      if (pos < 0 || pos + expected.length > fileLines.length) return false
+      for (let k = 0; k < expected.length; k++) if (fileLines[pos + k] !== expected[k]) return false
+      return true
+    }
+    let at = -1
+    if (expected.length === 0) {
+      at = Math.min(baseStart, fileLines.length)
+    } else if (matchesAt(baseStart)) {
+      at = baseStart
+    } else {
+      for (let delta = 1; delta <= Math.max(fileLines.length, 50); delta++) {
+        if (matchesAt(baseStart - delta)) {
+          at = baseStart - delta
+          break
+        }
+        if (matchesAt(baseStart + delta)) {
+          at = baseStart + delta
+          break
+        }
+      }
+    }
+    if (at < 0) throw new CommandError('error: patch does not apply', 1)
+    fileLines.splice(at, expected.length, ...replacement)
+    offset += replacement.length - expected.length
+    if (reverse ? noNewlineAfterMinus : noNewlineAfterPlus) trailingNewline = false
+    else if (replacement.length > 0 && at + replacement.length === fileLines.length)
+      trailingNewline = true
+  }
+  if (!fileLines.length) return ''
+  return fileLines.join('\n') + (trailingNewline ? '\n' : '')
+}
+
 async function gitApply(ctx: CommandContext, args: string[]): Promise<number> {
-  const flags: string[] = ['-s', '-f', '-d', ctx.cwd]
   const files: string[] = []
-  let strip: string | undefined
+  let strip: number | undefined
   let check = false
+  let reverse = false
+  let directory = ''
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
-    if (arg === '-R' || arg === '--reverse') flags.push('-R')
+    if (arg === '-R' || arg === '--reverse') reverse = true
     else if (arg === '--check') check = true
-    else if (arg === '-p') strip = args[++i] ?? '1'
-    else if (/^-p\d+$/.test(arg)) strip = arg.slice(2)
-    else if (arg === '-v' || arg === '--verbose') flags.splice(flags.indexOf('-s'), 1)
+    else if (arg === '-p') strip = Number(args[++i] ?? '1')
+    else if (/^-p\d+$/.test(arg)) strip = Number(arg.slice(2))
+    else if (arg === '--directory') directory = args[++i] ?? ''
+    else if (arg.startsWith('--directory=')) directory = arg.slice(12)
+    else if (
+      arg === '--whitespace' ||
+      arg === '-C' ||
+      arg === '--include' ||
+      arg === '--exclude'
+    )
+      i++
     else if (arg.startsWith('-') && arg !== '-') continue
     else files.push(arg)
   }
   const patches =
     !files.length || files.includes('-')
       ? [await ctx.stdin.text()]
-      : await Promise.all(
-          files.map(async (file) => new TextDecoder().decode(await ctx.fs.read(ctx.resolve(file)))),
-        )
-  for (const patch of patches) {
+      : await Promise.all(files.map(async (file) => decode(await ctx.fs.read(ctx.resolve(file)))))
+  const baseDir = directory ? ctx.resolve(directory) : ctx.cwd
+  const resolveTarget = (rel: string): string => normalize(baseDir + '/' + rel)
+  const stagedWrites: { path: string; data: Uint8Array | null }[] = []
+  for (const patchText of patches) {
+    if (!patchText.trim()) continue
     const level =
       strip ??
-      (/^\+\+\+ (?!\/dev\/null)[^\s/]+(?:\s|$)/m.test(patch) && !/^\+\+\+ [ab]\//m.test(patch)
-        ? '0'
-        : '1')
-    const status = await ctx.run(
-      ['patch', '-p' + level, ...flags, ...(check ? ['--dry-run'] : [])],
-      patch,
-    )
-    if (status !== 0) return status
+      (/^\+\+\+ (?!\/dev\/null)[^\s/]+(?:\s|$)/m.test(patchText) &&
+      !/^\+\+\+ [ab]\//m.test(patchText)
+        ? 0
+        : 1)
+    const entries = await parseGitPatch(patchText, level)
+    for (const entry of entries) {
+      const targetRel = reverse
+        ? (entry.oldPath ?? entry.newPath)
+        : (entry.newPath ?? entry.oldPath)
+      const sourceRel = reverse
+        ? (entry.newPath ?? entry.oldPath)
+        : (entry.oldPath ?? entry.newPath)
+      if (!targetRel) continue
+      const deleting = reverse ? entry.isNew : entry.isDelete
+      const creating = reverse ? entry.isDelete : entry.isNew
+      const targetFull = resolveTarget(targetRel)
+      const sourceFull = sourceRel ? resolveTarget(sourceRel) : targetFull
+      if (deleting) {
+        stagedWrites.push({ path: targetFull, data: null })
+        continue
+      }
+      if (entry.binaryLiteral !== null) {
+        const bytes = reverse
+          ? (entry.binaryOldLiteral ?? new Uint8Array())
+          : entry.binaryLiteral
+        stagedWrites.push({ path: targetFull, data: bytes })
+        if (sourceFull !== targetFull) stagedWrites.push({ path: sourceFull, data: null })
+        continue
+      }
+      const exists = await ctx.fs.stat(sourceFull)
+      const current =
+        creating && !exists
+          ? ''
+          : exists?.kind === 'file'
+            ? decode(await ctx.fs.read(sourceFull))
+            : ''
+      if (!creating && !exists && entry.hunks.length > 0)
+        throw new CommandError('error: ' + targetRel + ': No such file or directory', 1)
+      const next = entry.hunks.length ? applyTextHunks(current, entry.hunks, reverse) : current
+      stagedWrites.push({ path: targetFull, data: encode(next) })
+      if (sourceFull !== targetFull) stagedWrites.push({ path: sourceFull, data: null })
+    }
+  }
+  if (!check) {
+    for (const op of stagedWrites) {
+      if (op.data === null) {
+        await ctx.fs.remove(op.path).catch(() => {})
+      } else {
+        await mkdirTree(ctx.fs, parentOf(op.path))
+        await ctx.fs.write(op.path, op.data)
+      }
+    }
   }
   return 0
 }
