@@ -102,7 +102,10 @@ export async function consume(
   options: consume.Options,
 ): Promise<consume.ReturnType> {
   const session = options.session
-  const body = message.body ?? (await session.handoffBody(message.dispatch))
+  const body =
+    message.body !== null && !options.redelivered
+      ? message.body
+      : await session.handoffBody(message.dispatch)
   if (body === null) return 'dropped'
 
   const part = (offset: number, bytes: Uint8Array, final: boolean, head: Head | null): Part => ({
@@ -191,6 +194,7 @@ export declare namespace consume {
     egress: App.PrivateBinding
     partBytes: number
     partMs: number
+    redelivered?: boolean | undefined
     session: Session
   }
   type ReturnType = 'applied' | 'dropped'
@@ -211,6 +215,7 @@ export function create<E>(options: create.Options<E>): create.ReturnType<E> {
               egress,
               partBytes,
               partMs,
+              redelivered: entry.attempts > 1,
               session: sessions.get(sessions.idFromString(message.object)) as unknown as Session,
             })
             entry.ack()
@@ -235,7 +240,7 @@ export declare namespace create {
     partMs(env: E): number
     sessions(env: E): DurableObjectNamespace
   }
-  type QueueMessage = { ack(): void; body: Message; retry(): void }
+  type QueueMessage = { ack(): void; attempts: number; body: Message; retry(): void }
   type ReturnType<E> = {
     queue(batch: { messages: readonly QueueMessage[] }, env: E): Promise<void>
   }
