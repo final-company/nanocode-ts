@@ -2416,6 +2416,18 @@ async function configure(
       websocket_message_bytes_max: options.websocket_message_bytes_max,
     })
   }
+
+  if (options.gate_log && sql.sole_writer) {
+    const rows = await sql.transaction('log', 'migrate_gatelog', [
+      ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
+    ], 'read')
+    if (rows[0]?.length) {
+      await sql.transaction('log', 'migrate_gatelog', [
+        ['DROP TABLE IF EXISTS nanocode_log'],
+        ['DROP TABLE IF EXISTS nanocode_checkpoint'],
+      ], 'schema')
+    }
+  }
 }
 
 export async function instantiate(
