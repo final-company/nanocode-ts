@@ -11,6 +11,7 @@ import * as Crypto from './crypto.ts'
 import * as Extra from './extra.ts'
 import * as Gemmi from './gemmi.ts'
 import * as Lxml from './lxml.ts'
+import * as PlaywrightPython from '../PlaywrightPython.ts'
 import * as Pytest from './pytest.ts'
 import * as Shapely from './shapely.ts'
 
@@ -31,6 +32,14 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     name: 'pytest',
     summary: 'Embedded pytest test runner with --ctrf support',
     version: '9.1.1',
+  },
+  {
+    files: Object.fromEntries(
+      PlaywrightPython.files.filter((entry) => !entry[0].includes('.dist-info/')),
+    ),
+    name: 'playwright',
+    summary: 'Embedded headless Playwright browser for Python',
+    version: '1.52.0',
   },
   {
     aliases: ['pycryptodome', 'pycryptodomex'],

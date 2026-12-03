@@ -969,9 +969,10 @@ export async function renderScreenshot(
 }
 
 function normScheme(raw: string): string {
-  return decodeEntities(raw)
-    .replace(/[\u0000-\u0020]+/g, '')
-    .toLowerCase()
+  const text = decodeEntities(raw)
+  let out = ''
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 0x20) out += text[i]!
+  return out.toLowerCase()
 }
 
 function decodeDataHtml(url: string): string | undefined {
