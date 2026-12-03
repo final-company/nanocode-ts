@@ -659,9 +659,6 @@ enum Command {
     },
     #[cfg(feature = "full")]
     HandClosed {},
-    MigrateOneLog {
-        session_id: String,
-    },
     Configure {
         #[serde(default)]
         blob_threshold: Option<usize>,
@@ -2236,64 +2233,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
 }
 
-async fn migrate_onelog(session_id: String) -> Result<Value, String> {
-    use nanocode::gates::migrate;
-    use std::sync::Arc;
-
-    let migrated = store::log_migrated().await.map_err(text)?;
-    let host: Arc<dyn nanocode_turnlog::LogHost> =
-        Arc::new(nanocode_turnlog::SqlLog::new(Arc::new(store::WorkerStore::log()), &migrated));
-    let adoption = nanocode_turnlog::adopt::read_all(
-        &host,
-        &session_id,
-        nanocode_turnlog::adopt::Reading::Below(u64::MAX),
-    )
-    .await
-    .map_err(text)?;
-    let facts: Vec<_> = adoption
-        .read(|fold| fold.facts().map(|(seq, fact)| (seq, fact.clone())).collect())
-        .await;
-    if facts.is_empty() {
-        return Ok(json!({"migrated": false, "reason": "no facts"}));
-    }
-    let digests: Vec<_> = facts
-        .iter()
-        .filter_map(|(_, fact)| match fact {
-            nanocode_durability_core::Fact::Marker(nanocode_durability_core::Marker::Blob {
-                digest,
-                ..
-            }) => Some(*digest),
-            _ => None,
-        })
-        .collect();
-    let blobs = if digests.is_empty() {
-        std::collections::BTreeMap::new()
-    } else {
-        adoption.blobs(&digests).await.map_err(text)?
-    };
-    let gate_store = gates::store().await.map_err(text)?;
-    let effects = gates::CODE_MODE_TOOLS
-        .iter()
-        .fold(nanocode_turnlog::Effects::builtin(), |e, name| {
-            e.declare(*name, nanocode_turnlog::EffectClass::None)
-        });
-    struct MigrationTools(nanocode_turnlog::Effects);
-    impl nanocode::gates::Tools for MigrationTools {
-        fn effect(&self, tool: &str) -> nanocode_turnlog::EffectClass {
-            self.0.of(tool)
-        }
-    }
-    let tools: Arc<dyn nanocode::gates::Tools> = Arc::new(MigrationTools(effects));
-    let result = migrate::migrate_facts(facts, blobs, gate_store, &session_id, tools)
-        .await
-        .map_err(text)?;
-    Ok(json!({
-        "migrated": true,
-        "facts": result.facts,
-        "gates": result.gates,
-    }))
-}
-
 async fn init(config: Value) -> Result<Value, String> {
     let config = match serde_json::from_value::<Configuration>(config) {
         Ok(config) => config,
@@ -2752,7 +2691,6 @@ fn execute(command: Command) -> Executed {
         Command::HandFrame { text } => executed(async move { hand::receive(&text) }),
         #[cfg(feature = "full")]
         Command::HandClosed {} => executed(hand::closed()),
-        Command::MigrateOneLog { session_id } => executed(migrate_onelog(session_id)),
         Command::Configure {
             blob_threshold,
             gate_log,

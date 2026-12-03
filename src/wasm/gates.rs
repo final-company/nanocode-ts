@@ -133,7 +133,7 @@ pub fn configure_sole_writer(sole: bool) {
     SOLE.set(sole);
 }
 
-pub(crate) async fn store() -> Result<SharedGates, StoreError> {
+async fn store() -> Result<SharedGates, StoreError> {
     if let Some(store) = STORE.with_borrow(Clone::clone) {
         return Ok(store);
     }
