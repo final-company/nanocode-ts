@@ -1,5 +1,6 @@
 import {
   type DriveContext,
+  type DurableSessions,
   EffectFailure,
   Fatal,
   type Harness,
@@ -33,6 +34,8 @@ export const effortCommand = /^\/effort\s+(\S+)\s*$/
 
 export const handChannel = /^[A-Za-z0-9_-]{16,64}$/
 
+export const rotateKey = 'nanocode.rotate'
+
 export const scope = 'session'
 
 export const sessionKey = 'nanocode.session'
@@ -40,6 +43,8 @@ export const sessionKey = 'nanocode.session'
 export const subagentText = '\u0000nanocode:subagent '
 
 export const waitPollMs = 250
+
+const adoptedKey = 'nanocode.adopted'
 
 const streamedWasmCalls = 20
 
@@ -76,6 +81,8 @@ type Counts = {
 }
 
 type Gates = { retained_turns: number }
+
+type Rotating = { due(): boolean; hold?: Journal.Hold | undefined }
 
 type Layout = { gates: Gates | undefined; migrating: false } | { gates: Gates; migrating: true }
 
@@ -137,6 +144,13 @@ export type Session = {
   payer?: Contracts.Payer
   gates?: { retained_turns: number }
 }
+
+export type Rotate = {
+  events: number
+  sessions(): Pick<DurableSessions, 'inspect' | 'send' | 'start'>
+}
+
+type Rotated = { from: string; session: Session }
 
 export type Thinking = Contracts.Thinking
 
@@ -212,6 +226,7 @@ export function create(options: create.Options = {}): Harness {
     arrived: Promise<void> | undefined,
     warm: Warm | undefined,
     settled: () => Promise<void>,
+    rotating: Rotating = { due: () => false },
   ): Promise<Warm | undefined> {
     const opening = performance.now()
     const channel = (ctx.config as { hand?: unknown } | undefined)?.hand
@@ -494,6 +509,7 @@ export function create(options: create.Options = {}): Harness {
           seen = hinted
           await ctx.refresh()
         }
+        if (rotatedAway(ctx.state())) return undefined
         const pending = waiting(ctx.state()).filter((submission) => !placed.has(submission.id))
         let thinking =
           pending[0] && effort(ctx.state(), { before: pending[0].id, initial: session.thinking })
@@ -515,6 +531,12 @@ export function create(options: create.Options = {}): Harness {
         const next = (await runtime.pending(scope))[0]
         if (!next) {
           if (await runtime.settle()) {
+            if (rotating.due()) {
+              await settled()
+              rotating.hold = held
+              held = undefined
+              return undefined
+            }
             if (options.lingerMs && ctx.onHint && !ctx.signal.aborted) {
               await held.end()
               await settled()
@@ -589,7 +611,15 @@ export function create(options: create.Options = {}): Harness {
       const warm =
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
       const arrived = warm ? arrival(ctx, warm) : undefined
-      if (!arrived && isIdle(ctx.state(), { batches: Journal.count(ctx.state()) })) {
+      const rotating = ctx.state().effects.get(rotateKey)?.status
+      if (rotating === 'completed' && options.gateLog?.rotate)
+        await rotate(ctx, options.gateLog.rotate, undefined, undefined)
+      if (
+        rotatedAway(ctx.state()) ||
+        (rotating !== 'pending' &&
+          !arrived &&
+          isIdle(ctx.state(), { batches: Journal.count(ctx.state()) }))
+      ) {
         options.report?.({
           run_id: ctx.runId,
           attempt: ctx.attempt,
@@ -642,7 +672,11 @@ export function create(options: create.Options = {}): Harness {
         typeof (ctx.config as { hand?: unknown } | undefined)?.hand !== 'string'
           ? { retained_turns: options.gateLog.retainedTurns }
           : undefined
+      const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
+      const rotation = options.gateLog?.rotate
       let layout = ((): Layout => {
+        if (!recorded && rotated?.session.gates)
+          return { gates: rotated.session.gates, migrating: false }
         if (!recorded) return { gates: gated(provider), migrating: false }
         const gates = recorded.gates ?? Journal.base(ctx.state())?.gates
         if (gates) return { gates, migrating: false }
@@ -700,9 +734,11 @@ export function create(options: create.Options = {}): Harness {
       }
       let kept: Warm | undefined
       let ran = false
+      let moved = false
       try {
-        const derived = ctx.isMemoized(sessionKey) ? undefined : runSessionUuid(ctx.runId)
-        const chosenSession: Session = {
+        const derived =
+          ctx.isMemoized(sessionKey) || rotated ? undefined : runSessionUuid(ctx.runId)
+        const chosenSession: Session = rotated?.session ?? {
           session_id: derived ?? Contracts.sessionUuid(),
           provider,
           ...(model ? { model } : {}),
@@ -735,6 +771,13 @@ export function create(options: create.Options = {}): Harness {
         })
         if (derived) recorded.catch((error: unknown) => ctx.halt?.(error))
         const session = derived ? chosenSession : await recorded
+        if (rotated && !(await adopt(ctx, journal, rotation, rotated))) return
+        const rotating: Rotating = {
+          due: () =>
+            rotation !== undefined &&
+            layout.gates !== undefined &&
+            ctx.state().eventCount >= rotation.events,
+        }
         ran = true
         const settled = async () => {
           await settle()
@@ -748,24 +791,37 @@ export function create(options: create.Options = {}): Harness {
           delete counts.migration
           turnStarted = performance.now()
         }
-        kept = await run(ctx, journal, session, layout, counts, arrived, reusable, settled).catch(
-          (error: unknown) => {
-            if (!(error instanceof MigrationError)) throw error
-            counts.migration ??= {
-              outcome: 'refused',
-              duration_ms: performance.now() - started,
-              error: `${error.name}: ${error.message}`,
-            }
-            journal.close()
-            layout = { gates: undefined, migrating: false }
-            journal = opened(layout)
-            return run(ctx, journal, session, layout, counts, arrived, undefined, settled)
-          },
-        )
+        kept = await run(
+          ctx,
+          journal,
+          session,
+          layout,
+          counts,
+          arrived,
+          reusable,
+          settled,
+          rotating,
+        ).catch((error: unknown) => {
+          if (!(error instanceof MigrationError)) throw error
+          counts.migration ??= {
+            outcome: 'refused',
+            duration_ms: performance.now() - started,
+            error: `${error.name}: ${error.message}`,
+          }
+          journal.close()
+          layout = { gates: undefined, migrating: false }
+          journal = opened(layout)
+          return run(ctx, journal, session, layout, counts, arrived, undefined, settled)
+        })
         await recorded
         if (ctx.signal.aborted) {
           outcome = 'stopped'
           throw ctx.signal.reason
+        }
+        if (rotation && rotating.hold) {
+          moved = true
+          await rotate(ctx, rotation, session, rotating.hold)
+          return
         }
         if (served && waiting(ctx.state()).length === 0 && journal.idle) return
         await settle()
@@ -778,8 +834,13 @@ export function create(options: create.Options = {}): Harness {
         throw error
       } finally {
         const owned = ran ? kept : reusable
-        const retain = outcome === 'settled' || outcome === 'idle' ? owned : undefined
+        const retain = !moved && (outcome === 'settled' || outcome === 'idle') ? owned : undefined
         journal.close({ retain })
+        if (moved || rotatedAway(ctx.state())) {
+          const dropped = options.replicas?.take(ctx.runId)
+          dropped?.retained?.dispose()
+          dropped?.sql.close()
+        }
         for (const candidate of [owned, reusable])
           if (candidate && candidate.runtime !== retain?.runtime) candidate.dispose()
         report(outcome, failure)
@@ -799,7 +860,7 @@ export declare namespace create {
     endpoint?: string
     eventCoalesceMs?: number
     fetch?: typeof fetch
-    gateLog?: { retainedTurns: number }
+    gateLog?: { retainedTurns: number; rotate?: Rotate | undefined }
     gateway?: 'vercel'
     github?: {
       token?(sessionId: string): string | null | undefined | Promise<string | null | undefined>
@@ -907,6 +968,126 @@ export function isIdle(state: SessionState, options: isIdle.Options): boolean {
         Journal.base(state) !== undefined) &&
         holdClosed(state)))
   )
+}
+
+export async function head(world: DriveContext['world'], sessionId: string): Promise<string> {
+  for (let id = sessionId; ; ) {
+    const run = await world.runs.get(id, { resolveData: 'all' })
+    const next =
+      run.status === 'completed'
+        ? (run as { output?: { successor?: unknown } }).output?.successor
+        : undefined
+    if (typeof next !== 'string') return id
+    id = next
+  }
+}
+
+async function adopt(
+  ctx: DriveContext,
+  journal: Journal.Journal,
+  rotation: Rotate | undefined,
+  rotated: Rotated,
+): Promise<boolean> {
+  const seeding = journal.batches === 0
+  if (!seeding && ctx.isMemoized(adoptedKey)) return true
+  if (!rotation)
+    throw new Error(
+      `nanocode: ${ctx.runId} continues ${rotated.from}, and this harness has no gateLog.rotate to read it`,
+    )
+
+  const sessions = rotation.sessions()
+  const previous = await sessions.inspect(rotated.from)
+  const named = previous.effects.get(rotateKey)
+  if (named?.status !== 'completed' || named.output !== ctx.runId) return false
+
+  if (seeding) {
+    const { replica } = Journal.open(previous)
+    const transactions = (() => {
+      try {
+        return replica.sql.snapshot()
+      } finally {
+        replica.sql.close()
+      }
+    })()
+    await Promise.all(
+      transactions.map((transaction) =>
+        journal.transaction(
+          transaction.kind,
+          transaction.operation,
+          transaction.statements,
+          transaction.access,
+        ),
+      ),
+    )
+  }
+
+  if (ctx.isMemoized(adoptedKey)) return true
+  await forward(sessions, previous, ctx.runId)
+  if (previous.status === 'completed')
+    await ctx.effect(adoptedKey, { name: adoptedKey, replay: 'safe', input: {} }, async () => true)
+  await ctx.refresh()
+  return true
+}
+
+async function forward(
+  sessions: ReturnType<Rotate['sessions']>,
+  state: SessionState,
+  successor: string,
+): Promise<void> {
+  for (const submission of waiting(state))
+    await sessions.send(
+      successor,
+      submission.text ?? '',
+      submission.kind as Exclude<Submission['kind'], 'withdraw'>,
+      { identity: submission.id },
+    )
+}
+
+async function rotate(
+  ctx: DriveContext,
+  rotation: Rotate,
+  session: Session | undefined,
+  hold: Journal.Hold | undefined,
+): Promise<void> {
+  const sessions = rotation.sessions()
+  const successor = (await ctx.effect(
+    rotateKey,
+    { name: rotateKey, replay: 'safe', input: {} },
+    async () => {
+      if (!session) throw new Error(`nanocode: ${ctx.runId} has no session to rotate`)
+      const thinking = effort(ctx.state(), { before: '', initial: session.thinking })
+      const next: Rotated = {
+        from: ctx.runId,
+        session: { ...session, ...(thinking ? { thinking } : {}) },
+      }
+      const started = await sessions.start({
+        config: { ...(ctx.config as Record<string, unknown> | undefined), rotated: next },
+      })
+      return started.sessionId
+    },
+  )) as string
+  await hold?.end()
+  await ctx.refresh()
+  await forward(sessions, ctx.state(), successor)
+  try {
+    await ctx.world.events.create(ctx.runId, {
+      eventType: 'run_completed',
+      eventData: { output: { successor } },
+    })
+  } catch (error) {
+    if ((await ctx.world.runs.get(ctx.runId)).status !== 'completed') throw error
+  }
+  await ctx.refresh()
+  await forward(sessions, ctx.state(), successor)
+}
+
+function rotatedAway(state: SessionState): boolean {
+  const status = state.effects.get(rotateKey)?.status
+  return status === 'running' || status === 'completed'
+}
+
+function requestOf(ctx: DriveContext, id: string): string {
+  return (ctx.config as { rotated?: Rotated } | undefined)?.rotated ? `${ctx.runId}.${id}` : id
 }
 
 function holdClosed(state: SessionState): boolean {
@@ -1021,7 +1202,7 @@ async function place(
       images.push(Files.dataUrl(file.bytes, type))
   }
   const submitted = await runtime.submit(scope, {
-    request_id: submission.id,
+    request_id: requestOf(ctx, submission.id),
     prompt: attached.text,
     ...(images.length ? { images } : {}),
     ...(hand ? { hand } : {}),
@@ -1077,7 +1258,10 @@ async function steer(
       if (
         submission.kind !== 'steer' ||
         exceeds(ctx.state(), { id: submission.id, limit }) ||
-        !(await runtime.steer(submission.id, Attachments.parse(submission.text ?? '').text))
+        !(await runtime.steer(
+          requestOf(ctx, submission.id),
+          Attachments.parse(submission.text ?? '').text,
+        ))
       )
         continue
       journal.place([submission.id])
