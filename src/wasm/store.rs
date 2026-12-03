@@ -6,8 +6,8 @@ use std::{
 #[cfg(feature = "agents")]
 use nanocode::claude::RootRegion;
 use nanocode_durability_core::{
-    BlobKey, BlobStore, Migrated, Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink,
-    SqlStatement, StoreError, StoreFuture,
+    BlobKey, BlobStore, Migrated, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlRow,
+    SqlSink, SqlStatement, StoreError, StoreFuture,
 };
 use nanocode_turnlog::SqlLog;
 use serde::Serialize;
@@ -29,27 +29,35 @@ impl WorkerStore {
 
 thread_local! {
     static MIGRATED: RefCell<Option<Migrated>> = const { RefCell::new(None) };
+    static PG: Cell<bool> = const { Cell::new(false) };
     static VALUE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-pub(crate) type Saved = (Option<Migrated>, Option<usize>, Option<RegionWrite>, std::collections::HashMap<usize, u32>);
+pub(crate) type Saved = (Option<Migrated>, bool, Option<usize>, Option<RegionWrite>, std::collections::HashMap<usize, u32>);
 
 pub(crate) fn save() -> Saved {
     let saved = (
         MIGRATED.with(|v| v.borrow_mut().take()),
+        PG.get(),
         VALUE_LIMIT.get(),
         REGION.with(|v| v.borrow_mut().take()),
         SENT.with(|v| std::mem::take(&mut *v.borrow_mut())),
     );
+    PG.set(false);
     VALUE_LIMIT.set(None);
     saved
 }
 
 pub(crate) fn restore(saved: Saved) {
     MIGRATED.with(|v| *v.borrow_mut() = saved.0);
-    VALUE_LIMIT.set(saved.1);
-    REGION.with(|v| *v.borrow_mut() = saved.2);
-    SENT.with(|v| *v.borrow_mut() = saved.3);
+    PG.set(saved.1);
+    VALUE_LIMIT.set(saved.2);
+    REGION.with(|v| *v.borrow_mut() = saved.3);
+    SENT.with(|v| *v.borrow_mut() = saved.4);
+}
+
+pub fn configure_pg(pg: bool) {
+    PG.set(pg);
 }
 
 pub fn configure_value_limit(limit: Option<usize>) {
@@ -446,6 +454,10 @@ impl Sql for GateWorker {
 
     fn call_bound(&self) -> Option<Duration> {
         self.0.call_bound()
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        if PG.get() { SqlDialect::Postgres } else { SqlDialect::Sqlite }
     }
 
     fn row_bytes_max(&self) -> Option<u64> {

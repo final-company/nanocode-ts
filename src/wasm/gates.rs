@@ -8,6 +8,7 @@ use nanocode::{
         log::{
             AtRisk, Block, Codec, Dictionary, LEVEL_MIN, Level, SqlGates, Status, ThinkingRetention,
         },
+        migrate::PgLegacyMigrator,
     },
     tool_contract::ToolOutput,
     turnlog::{EffectClass, EffectGate, Effects},
@@ -150,7 +151,9 @@ async fn store() -> Result<SharedGates, StoreError> {
     } else if SOLE.get() {
         Arc::new(SqlGates::sole(Arc::new(GateWorker::log())).await?)
     } else {
-        Arc::new(SqlGates::open(Arc::new(GateWorker::log()), 0).await?)
+        let host = Arc::new(GateWorker::log());
+        let migrator = Arc::new(PgLegacyMigrator::new(Arc::clone(&host)));
+        Arc::new(SqlGates::log(host).await?.with_legacy(migrator))
     };
     STORE.with_borrow_mut(|cached| *cached = Some(Arc::clone(&opened)));
     Ok(opened)

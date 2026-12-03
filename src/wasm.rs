@@ -2715,6 +2715,7 @@ fn execute(command: Command) -> Executed {
             gates::configure_at_risk(at_risk);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
+            store::configure_pg(gate_log && !gate_shard && !sole_writer);
             events::configure(live.unwrap_or(true), published.unwrap_or(true));
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
