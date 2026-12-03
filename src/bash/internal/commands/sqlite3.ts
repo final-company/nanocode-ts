@@ -74,8 +74,10 @@ async function initSqlJsWithModule(module: WebAssembly.Module): Promise<Sqlite.D
   const loaded = (async () => {
     const scope = globalThis as { location?: { href: string } }
     if (!scope.location) scope.location = { href: 'https://localhost/' }
-    const specifier = 'sql.js/dist/sql-wasm-browser.js'
-    const mod = (await import(specifier)) as { default?: SqlJsInit } | SqlJsInit
+    // @ts-expect-error sql.js ships no declarations for the browser subpath
+    const mod = (await import('sql.js/dist/sql-wasm-browser.js')) as
+      | { default?: SqlJsInit }
+      | SqlJsInit
     const init = typeof mod === 'function' ? mod : mod.default
     if (typeof init !== 'function') throw new CommandError('sqlite3: failed to load sql.js', 1)
     const sql = await init({
