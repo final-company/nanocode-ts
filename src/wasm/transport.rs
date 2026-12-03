@@ -114,7 +114,7 @@ impl Drop for Body {
     fn drop(&mut self) {
         let id = self.0;
         super::bridge::spawn(async move {
-            let _ = call(json!({"op": "http_close", "id": id})).await;
+            let _ = super::bridge::call_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpClose, id)).await;
         });
     }
 }
@@ -152,7 +152,7 @@ impl Sender for WorkerTransport {
             .map_err(layer_error)?;
             let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
             let body = nanocode_sync::stream::try_unfold(Body(id), |body| async move {
-                let chunk = super::bridge::bytes(json!({"op": "http_read", "id": body.0}))
+                let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.0))
                     .await
                     .map_err(layer_error)?;
                 Ok(chunk.map(|bytes| (bytes, body)))

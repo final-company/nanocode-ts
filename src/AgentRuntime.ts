@@ -30,6 +30,15 @@ const maxTimerMs = 2 ** 31 - 1
 
 const noop = () => {}
 
+const binaryOpNames: Record<number, string> = {
+  0: 'wake',
+  1: 'http_read',
+  2: 'http_close',
+  10: 'sleep',
+  20: 'http_start',
+  21: 'turn_finished',
+}
+
 const okReply: { ok: unknown } = { ok: null }
 const errorReply: { error: unknown } = { error: null }
 
@@ -152,6 +161,7 @@ export async function localEngine(
   snapshots.set(module, stored)
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(exports!.memory.buffer, pointer, length)
+  let bodyBuffer: Uint8Array | undefined
   const imports = {
     dispatch: (id: number, pointer: number, length: number) =>
       host.dispatch(id, bytes(pointer, length)),
@@ -161,7 +171,13 @@ export async function localEngine(
       length: number,
       body: number,
       bodyLength: number,
-    ) => host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
+    ) => {
+      const src = bytes(body, bodyLength)
+      if (!bodyBuffer || bodyBuffer.byteLength < bodyLength) bodyBuffer = new Uint8Array(bodyLength)
+      const dst = new Uint8Array(bodyBuffer.buffer, 0, bodyLength)
+      dst.set(src)
+      host.dispatch(id, bytes(pointer, length), dst)
+    },
     cancel: (id: number) => host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
@@ -398,12 +414,18 @@ async function create(
 
     accept(id: number, bytes: Uint8Array, body?: Uint8Array) {
       const received = performance.now()
-      const request = JSON.parse(state.decoder.decode(bytes))
-      if (body) request.body = body
       state.counters.bridge_request_bytes += bytes.byteLength + (body?.byteLength ?? 0)
-      state.timings.record('bridge.decode', performance.now() - received)
       state.counters.host_calls++
       state.inflight.set(id, noop)
+      const tag = bytes.byteLength >= 2 ? bytes[0]! | (bytes[1]! << 8) : 0xFFFF
+      if (tag <= 0x7F) {
+        state.timings.record('bridge.decode', performance.now() - received)
+        void internal.dispatchBinary(id, tag, bytes, received)
+        return
+      }
+      const request = JSON.parse(state.decoder.decode(bytes))
+      if (body) request.body = body
+      state.timings.record('bridge.decode', performance.now() - received)
       void internal.dispatch(id, request, received)
     },
 
@@ -413,6 +435,104 @@ async function create(
       state.timings.record(names.queue, started - received)
       try {
         const result = await internal.execute(id, request)
+        internal.completeOk(id, result)
+      } catch (error) {
+        internal.completeError(id, error)
+      } finally {
+        state.timings.record(names.host, performance.now() - started)
+      }
+    },
+
+    async dispatchBinary(id: number, tag: number, raw: Uint8Array, received: number): Promise<void> {
+      const op = binaryOpNames[tag]
+      if (!op) {
+        const request = JSON.parse(state.decoder.decode(raw.subarray(2)))
+        void internal.dispatch(id, request, received)
+        return
+      }
+      const names = state.opNames.get(op) ?? internal.cacheOp(op)
+      const started = performance.now()
+      state.timings.record(names.queue, started - received)
+      try {
+        let result: unknown
+        switch (tag) {
+          case 0:
+            internal.notify()
+            state.options.wake?.()
+            result = null
+            break
+          case 1: {
+            const bodyId = raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
+            const body = state.bodies.get(bodyId)
+            if (!body) throw new Error('provider response body is closed')
+            const { reader, timing } = body
+            state.counters.body_reads++
+            internal.onCancel(id, () => {
+              state.bodies.delete(bodyId)
+              internal.finishModel(timing, 'cancelled')
+              void reader.cancel().catch(() => undefined)
+              body.controller?.abort()
+            })
+            const readStarted = performance.now()
+            let chunk: ReadableStreamReadResult<Uint8Array>
+            try {
+              chunk = await reader.read()
+            } catch (error) {
+              internal.finishModel(timing, 'failed')
+              throw error
+            } finally {
+              timing.body_read_wait_ms += performance.now() - readStarted
+              timing.body_reads++
+            }
+            if (chunk.done) {
+              state.bodies.delete(bodyId)
+              reader.releaseLock()
+              internal.finishModel(timing, 'eof')
+              result = null
+            } else {
+              const at = internal.elapsed() - timing.started_ms
+              if (chunk.value.byteLength) timing.first_byte_ms ??= at
+              if (timing.last_byte_ms !== undefined)
+                timing.max_chunk_gap_ms = Math.max(timing.max_chunk_gap_ms, at - timing.last_byte_ms)
+              timing.last_byte_ms = at
+              timing.bytes += chunk.value.byteLength
+              result = chunk.value
+            }
+            break
+          }
+          case 2: {
+            const bodyId = raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
+            const body = state.bodies.get(bodyId)
+            if (body) {
+              state.bodies.delete(bodyId)
+              internal.finishModel(body.timing, 'closed')
+              void body.reader.cancel().catch(() => undefined)
+              body.controller?.abort()
+            }
+            result = null
+            break
+          }
+          case 10: {
+            const view = new DataView(raw.buffer, raw.byteOffset + 2, 8)
+            const milliseconds = view.getFloat64(0, true)
+            result = await new Promise((resolve) => {
+              let timer: ReturnType<typeof setTimeout>
+              const arm = (ms: number) => {
+                timer = ms > maxTimerMs
+                  ? setTimeout(() => arm(ms - maxTimerMs), maxTimerMs)
+                  : setTimeout(() => resolve(null), ms)
+              }
+              arm(milliseconds)
+              internal.onCancel(id, () => { clearTimeout(timer); resolve(null) })
+            })
+            break
+          }
+          default: {
+            const request = JSON.parse(state.decoder.decode(raw.subarray(2)))
+            request.op = op
+            result = await internal.execute(id, request)
+          }
+        }
         internal.completeOk(id, result)
       } catch (error) {
         internal.completeError(id, error)

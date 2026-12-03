@@ -329,7 +329,7 @@ impl RemoteLink for WorkerLink {
 
     fn changed(&self) {
         spawn(async {
-            let _ = call(json!({"op": "wake"})).await;
+            let _ = super::bridge::call_binary(super::bridge::encode_tag(super::bridge::OpTag::Wake)).await;
         });
     }
 

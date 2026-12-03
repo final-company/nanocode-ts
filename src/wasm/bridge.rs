@@ -10,7 +10,7 @@ use futures_channel::oneshot;
 use futures_executor::LocalPool;
 use futures_util::task::LocalSpawnExt;
 use nanocode_platform::{Host, LocalFuture};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[link(wasm_import_module = "host")]
 unsafe extern "C" {
@@ -95,8 +95,49 @@ pub enum Reply {
     Bytes(Vec<u8>),
 }
 
+#[repr(u16)]
+#[derive(Clone, Copy)]
+pub enum OpTag {
+    Wake = 0,
+    HttpRead = 1,
+    HttpClose = 2,
+    Sleep = 10,
+}
+
+pub fn encode_tag(tag: OpTag) -> Vec<u8> {
+    (tag as u16).to_le_bytes().to_vec()
+}
+
+pub fn encode_tag_u32(tag: OpTag, value: u32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(6);
+    bytes.extend_from_slice(&(tag as u16).to_le_bytes());
+    bytes.extend_from_slice(&value.to_le_bytes());
+    bytes
+}
+
+pub fn encode_tag_f64(tag: OpTag, value: f64) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(10);
+    bytes.extend_from_slice(&(tag as u16).to_le_bytes());
+    bytes.extend_from_slice(&value.to_le_bytes());
+    bytes
+}
+
+
+
 pub async fn request(request: Value) -> Reply {
     send(encode(&request), None::<&[u8]>).await
+}
+
+pub async fn request_binary(bytes: Vec<u8>) -> Reply {
+    send(bytes, None::<&[u8]>).await
+}
+
+pub async fn call_binary(bytes: Vec<u8>) -> Result<Value, Value> {
+    settle(request_binary(bytes).await)
+}
+
+pub async fn bytes_binary(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Value> {
+    optional(request_binary(bytes).await)
 }
 
 struct Measured(usize);
@@ -222,10 +263,6 @@ fn settle(reply: Reply) -> Result<Value, Value> {
     }
 }
 
-pub async fn bytes(request: Value) -> Result<Option<Vec<u8>>, Value> {
-    optional(self::request(request).await)
-}
-
 pub async fn bytes_with(request: Value, body: &[u8]) -> Result<Option<Vec<u8>>, Value> {
     optional(send(encode(&request), Some(body)).await)
 }
@@ -263,7 +300,7 @@ impl Host for WorkerHost {
 
     fn sleep(&self, duration: Duration) -> LocalFuture<'static, ()> {
         Box::pin(async move {
-            call(json!({"op": "sleep", "milliseconds": duration.as_secs_f64() * 1000.0}))
+            call_binary(encode_tag_f64(OpTag::Sleep, duration.as_secs_f64() * 1000.0))
                 .await
                 .expect("host timer failed");
         })
