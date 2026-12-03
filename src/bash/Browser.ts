@@ -688,10 +688,20 @@ export function computeLayout(
     const attrW = el.attributes.get('width')
     const attrH = el.attributes.get('height')
     const textLen = textOf(el).trim().length
+    const shrinkTag =
+      display === 'inline' ||
+      display === 'inline-block' ||
+      el.tag === 'button' ||
+      el.tag === 'input' ||
+      el.tag === 'span' ||
+      el.tag === 'a' ||
+      el.tag === 'label'
     const defaultW =
-      el.tag === 'html' || el.tag === 'body'
+      el.kind === 'document' || el.tag === 'html' || el.tag === 'body'
         ? viewport.width
-        : Math.min(availW, Math.max(40, textLen * 8 + 16))
+        : shrinkTag
+          ? Math.min(availW, Math.max(40, textLen * 8 + 16))
+          : availW
     let width = parseLength(st['width'] ?? attrW, defaultW, availW, viewport)
     if (st['min-width']) width = Math.max(width, parseLength(st['min-width'], 0, availW, viewport))
     if (st['max-width'])
@@ -758,7 +768,7 @@ export function computeLayout(
     }
 
     const defaultH =
-      el.tag === 'html' || el.tag === 'body'
+      el.kind === 'document' || el.tag === 'html' || el.tag === 'body'
         ? Math.max(viewport.height, contentH + padding.top + padding.bottom)
         : Math.max(24, contentH + padding.top + padding.bottom)
     let height = parseLength(st['height'] ?? attrH, defaultH, availH, viewport)
@@ -772,8 +782,8 @@ export function computeLayout(
     return box
   }
 
-  const rootEl = walk(doc).find((e) => e.tag === 'body') ?? walk(doc)[0]
-  if (rootEl) layoutNode(rootEl, 0, 0, viewport.width, viewport.height)
+  const bodyEl = walk(doc).find((e) => e.tag === 'body')
+  layoutNode(bodyEl ?? doc, 0, 0, viewport.width, viewport.height)
   return boxes
 }
 
