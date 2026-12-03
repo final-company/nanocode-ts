@@ -20,6 +20,7 @@ import * as Checkpoints from './internal/Checkpoints.ts'
 import * as Executor from './internal/Executor.ts'
 import * as HandToken from './internal/HandToken.ts'
 import { headerJson, json } from './internal/Http.ts'
+import * as Lease from './internal/Lease.ts'
 import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
 import * as PlanModels from '../client/Plans.ts'
@@ -2161,6 +2162,7 @@ ${input.request_id}`
           sessionId = this.sessionId(scope!, descriptor.session_id, () => {
             preparationRequired = true
           })
+          Lease.take(this.metadata)
         })
         if (next) active = next.report.request_id
         if (next?.report.status === 'running') this.counts.recoveries++
