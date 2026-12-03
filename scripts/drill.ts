@@ -18,6 +18,20 @@ const scope = 's'
 const sessionId = '5e55104e-0800-4320-8000-00000000d211'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Durable Object sessions open on the gate log for every provider a session can name.
+const gateLogOpens = {
+  claude: { endpoint: 'https://api.anthropic.com/v1/messages', model: 'claude-sonnet-4-6', provider: 'claude' },
+  codex: { endpoint: 'https://api.openai.com/v1', model: 'gpt-5.2', provider: 'codex' },
+  'codex-workers-ai': {
+    cloudflare_account_id: '0123456789abcdef0123456789abcdef',
+    endpoint: 'https://api.openai.com/v1',
+    gateway: 'workers_ai',
+    model: '@cf/openai/gpt-oss-120b',
+    provider: 'codex',
+  },
+  antigravity: { endpoint: 'https://generativelanguage.googleapis.com', model: 'gemini-3-pro-preview', provider: 'antigravity' },
+}
+
 const scenarios = {
   charge: {
     prompt: 'Please charge $42 for order 1001.',
@@ -504,11 +518,30 @@ if (isMainThread) {
   })
   const selected = positionals.length
     ? positionals
-    : [...Object.keys(scenarios), ...Object.keys(handoffScenarios)]
+    : ['gatelog-open', ...Object.keys(scenarios), ...Object.keys(handoffScenarios)]
   rmSync(values.output, { force: true, recursive: true })
   mkdirSync(values.output, { recursive: true })
   const failures = []
   for (const name of selected) {
+    if (name === 'gatelog-open') {
+      for (const [label, open] of Object.entries(gateLogOpens)) {
+        const file = join(values.output, 'gatelog-open-' + label + '.sqlite')
+        const outcome = await new Promise((resolve, reject) => {
+          const worker = new Worker(new URL(import.meta.url), {
+            workerData: { dist: values.dist, file, open },
+          })
+          let result
+          worker.on('message', (event) => (result = event))
+          worker.on('error', reject)
+          worker.on('exit', () => resolve(result ?? { type: 'open_failed', error: 'the worker exited' }))
+        })
+        console.log(
+          'gatelog-open ' + label + ': ' + (outcome.type === 'opened' ? 'opened' : 'failed: ' + outcome.error),
+        )
+        if (outcome.type !== 'opened') failures.push('gatelog-open ' + label + ': ' + outcome.error)
+      }
+      continue
+    }
     if (handoffScenarios[name]) {
       const drilled = await handoffDrill(name, handoffScenarios[name], values.dist, values.output)
       console.log(
@@ -634,6 +667,37 @@ if (isMainThread) {
         throw error
       }
     },
+  }
+  if (workerData.open) {
+    const runtime = await AgentRuntime.instantiate(
+      compiled,
+      Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
+      {
+        blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
+        gate_log: true,
+        live() {},
+        log_retained_turns: 10,
+        published() {},
+        resume: true,
+        wake() {},
+      },
+    )
+    try {
+      await runtime.open(
+        { scope: 's', session_id: '5e55104e-0800-4320-8000-0000000000a1', subscription: false, tools: [], ...workerData.open },
+        {
+          dispatch: async () => {
+            throw new Error('the gatelog-open drill sends no model request')
+          },
+          tools: { call: async () => 'unused' },
+        },
+      )
+      parentPort.postMessage({ type: 'opened' })
+    } catch (error) {
+      parentPort.postMessage({ type: 'open_failed', error: String(error?.message ?? error) })
+    }
+    await runtime.dispose()
+    process.exit(0)
   }
   const encoder = new TextEncoder()
   const text = (content) =>
