@@ -489,6 +489,7 @@ dependencies = [
 name = "nanocode-backend-claude"
 version = "0.7.0"
 dependencies = [
+ "memchr",
  "nanocode-agent-config",
  "nanocode-agent-core",
  "nanocode-backend-claude-client",
@@ -784,6 +785,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
+ "nanocode-trace",
  "nanocode-turnlog",
  "nanocode-workspace-fs",
  "serde",
