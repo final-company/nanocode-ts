@@ -214,6 +214,7 @@ export type Session = {
 }
 
 export type Rotate = {
+  carry?: boolean | undefined
   events: number
   growth?: number | undefined
   sessions(): Pick<DurableSessions, 'inspect' | 'send' | 'start'>
@@ -838,6 +839,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         if (gates) return { gates, migrating: false }
         return { gates: { retained_turns: gateLog.retainedTurns }, migrating: true }
       })()
+      await Journal.load(ctx.world, ctx.state())
       const journal = Journal.create(ctx, {
         coalesce: setupWrite,
         fold: true,
@@ -1195,6 +1197,7 @@ async function adopt(
     return false
 
   if (seeding) {
+    await Journal.load(ctx.world, previous)
     const { replica } = Journal.open(previous, {
       keep: (kept) => {
         if (replicas) replicas.keep(kept)
@@ -1205,18 +1208,18 @@ async function adopt(
       },
       take: (id) => handoffs.take(id) ?? replicas?.take(id),
     })
-    const transactions = (() => {
+    const { pruned, transactions } = (() => {
       try {
-        replica.sql.pruneRetiredGates()
-        return replica.sql.snapshot()
+        const pruned = replica.sql.pruneRetiredGates()
+        return { pruned, transactions: replica.sql.snapshot() }
       } finally {
         replica.sql.close()
       }
     })()
-    await journal.seed(
-      transactions,
-      rotated.session.gates ? { base: { gates: rotated.session.gates } } : {},
-    )
+    await journal.seed(transactions, {
+      ...(rotated.session.gates ? { base: { gates: rotated.session.gates } } : {}),
+      ...(rotation.carry ? { carry: { from: previous, pruned } } : {}),
+    })
   }
 
   if (ctx.isMemoized(adoptedKey)) return true

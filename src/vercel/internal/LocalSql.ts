@@ -8,7 +8,7 @@ export type LocalSql = {
   bytes(): number
   close(): void
   digest(): string
-  pruneRetiredGates(): number
+  pruneRetiredGates(): Contracts.Statement[]
   replay(transactions: Journal.Transaction[], n: number): void
   replayBatches(batches: readonly { n: number; transactions: Journal.Transaction[] }[]): void
   run(statements: Contracts.Statement[], access?: Contracts.SqlAccess): Contracts.SqlValue[][][]
@@ -19,6 +19,12 @@ export type LocalSql = {
 type Table = { columns: string[]; name: string; rowid: boolean; sql: string }
 
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`
+
+const pruneGateSql =
+  'DELETE FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER)'
+
+const pruneSpillSql =
+  'DELETE FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER)'
 
 export function create(batches: Journal.Transaction[][]): LocalSql {
   const db = new sqlite.DatabaseSync(':memory:')
@@ -114,39 +120,24 @@ export function create(batches: Journal.Transaction[][]): LocalSql {
   const hasTable = (name: string) =>
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").all(name).length > 0
 
-  const pruneRetiredGates = () => {
-    if (!hasTable('mws_root') || !hasTable('mws_gate')) return 0
+  const pruneRetiredGates = (): Contracts.Statement[] => {
+    if (!hasTable('mws_root') || !hasTable('mws_gate')) return []
     const roots = db
       .prepare(
         'SELECT CAST(slot AS TEXT) AS slot, CAST(root AS TEXT) AS root FROM mws_root WHERE root > 1',
       )
       .all() as { root: string; slot: string }[]
-    if (roots.length === 0) return 0
-    const deleteSpill = hasTable('mws_spill')
-      ? db.prepare(
-          'DELETE FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER)',
-        )
-      : undefined
-    const deleteGate = db.prepare(
-      'DELETE FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER)',
-    )
-    let removed = 0
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      for (const row of roots) {
-        const base = BigInt(row.slot) * 4294967296n
-        const cutoff = base + BigInt(row.root)
-        const lo = base.toString()
-        const hi = cutoff.toString()
-        deleteSpill?.run(lo, hi)
-        removed += Number(deleteGate.run(lo, hi).changes)
-      }
-      db.exec('COMMIT')
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
+    const spill = hasTable('mws_spill')
+    const pruned: Contracts.Statement[] = []
+    for (const row of roots) {
+      const base = BigInt(row.slot) * 4294967296n
+      const lo = base.toString()
+      const hi = (base + BigInt(row.root)).toString()
+      if (spill) pruned.push([pruneSpillSql, lo, hi])
+      pruned.push([pruneGateSql, lo, hi])
     }
-    return removed
+    if (pruned.length > 0) run(pruned)
+    return pruned
   }
 
   const tables = (): Table[] =>

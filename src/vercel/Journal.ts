@@ -19,6 +19,7 @@ export type Transaction = {
 
 type Batch = (
   | { base91: string }
+  | { c: Carried[] }
   | { g: string }
   | { packed: Uint8Array }
   | { transactions: Transaction[] }
@@ -27,6 +28,8 @@ type Batch = (
 }
 
 export type Base = { gates: { retained_turns: number } }
+
+type Carried = { bytes: number; digest: string; run: string }
 
 type Packed = { transactions: Transaction[]; sizes: number[] }
 
@@ -68,6 +71,8 @@ const base91Values = new Int16Array(128).fill(-1)
 for (let n = 0; n < base91.length; n++) base91Values[base91.charCodeAt(n)] = n
 
 type Committed = { writer: string } | string
+
+const carriedBodies = new WeakMap<object, Uint8Array[]>()
 
 type Entry = {
   transaction?: Transaction
@@ -129,7 +134,13 @@ export type Journal = Contracts.SqlHost & {
   rebase(options: { base: Base; drop: readonly string[] }): Promise<void>
   resetStats(): void
   readonly retained: Retained | undefined
-  seed(transactions: Transaction[], options?: { base?: Base | undefined }): Promise<void>
+  seed(
+    transactions: Transaction[],
+    options?: {
+      base?: Base | undefined
+      carry?: { from: SessionState; pruned: Contracts.Statement[] } | undefined
+    },
+  ): Promise<void>
   settle(): Promise<void>
   readonly stats: Stats
   takeReplica(): Replica | undefined
@@ -137,6 +148,10 @@ export type Journal = Contracts.SqlHost & {
 
 export class BaseMismatchError extends Error {
   override name = 'Journal.BaseMismatchError'
+}
+
+export class NotLoadedError extends Error {
+  override name = 'Journal.NotLoadedError'
 }
 
 export function batchKey(n: number): string {
@@ -719,6 +734,14 @@ function decode91(text: string): Uint8Array {
 }
 
 function decodeBatch(input: Batch): Transaction[] {
+  if ('c' in input) {
+    const bodies = carriedBodies.get(input)
+    if (!bodies)
+      throw new NotLoadedError(
+        'nanocode: this run carries SQL batches of earlier runs: call Journal.load(world, state) before reading it',
+      )
+    return bodies.flatMap(unpackCompact)
+  }
   if ('g' in input) return unpackCompact(decode91(input.g))
   if ('base91' in input) return unpack(decode91(input.base91))
   if ('packed' in input) return unpack(input.packed)
@@ -726,6 +749,8 @@ function decodeBatch(input: Batch): Transaction[] {
 }
 
 function batchDigest(input: Batch): string {
+  if ('c' in input)
+    return crypto.createHash('sha256').update('c:').update(JSON.stringify(input.c)).digest('hex')
   if ('g' in input) return crypto.createHash('sha256').update('g:').update(input.g).digest('hex')
   if ('base91' in input)
     return crypto.createHash('sha256').update('b:').update(input.base91).digest('hex')
@@ -778,6 +803,54 @@ function newest(batches: Batch[]): { at: number; base?: Base | undefined } {
 
 export function committed(state: SessionState): Transaction[][] {
   return inputs(state).map(decodeBatch)
+}
+
+function carryStream(runId: string): string {
+  return `${runId}_sqlcarry`
+}
+
+function carryDigest(body: Uint8Array): string {
+  return crypto.createHash('sha256').update(body).digest('base64url')
+}
+
+function carry(
+  state: SessionState,
+  pruned: Contracts.Statement[],
+): { carried: Carried[]; transactions: Transaction[] } {
+  const batches = inputs(state)
+  const at = newest(batches).at
+  const head = batches[at]
+  const chained = head !== undefined && 'c' in head
+  const carried = chained ? head.c : []
+  const delta = batches.slice(chained ? at + 1 : at).flatMap(decodeBatch)
+  if (pruned.length === 0) return { carried, transactions: delta }
+  return {
+    carried,
+    transactions: [...delta, { kind: 'log', operation: 'base.prune', statements: pruned }],
+  }
+}
+
+async function fetchCarried(world: DriveContext['world'], entry: Carried): Promise<Uint8Array> {
+  const name = carryStream(entry.run)
+  for (let cursor: string | undefined; ; ) {
+    const page = await world.streams.getChunks(entry.run, name, cursor ? { cursor } : {})
+    for (const chunk of page.data)
+      if (chunk.data.byteLength === entry.bytes && carryDigest(chunk.data) === entry.digest)
+        return chunk.data
+    if (!page.hasMore || !page.cursor) break
+    cursor = page.cursor
+  }
+  throw new Fatal(`nanocode: the SQL batches ${entry.run} carried are missing from its stream`)
+}
+
+export async function load(world: DriveContext['world'], state: SessionState): Promise<void> {
+  await Promise.all(
+    inputs(state).map(async (input) => {
+      if (!('c' in input) || carriedBodies.has(input)) return
+      const bodies = await Promise.all(input.c.map((entry) => fetchCarried(world, entry)))
+      carriedBodies.set(input, bodies)
+    }),
+  )
 }
 
 export function open(state: SessionState, replicas?: Replicas): Opened {
@@ -990,12 +1063,14 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
   const commit = async (
     transactions: Transaction[],
     placed: string[],
-    base?: Base,
+    batch: { base?: Base | undefined; carried?: Carried[] | undefined } = {},
   ): Promise<void> => {
     const n = replica.batches
     const started = performance.now()
-    const packed = packCompact(transactions)
-    const input = { g: encode91(packed), ...(base ? { base } : {}) } satisfies Batch
+    const input: Batch = {
+      ...(batch.carried ? { c: batch.carried } : { g: encode91(packCompact(transactions)) }),
+      ...(batch.base ? { base: batch.base } : {}),
+    }
     const holder = armed && !armed.opened ? armed : undefined
     const output = holder
       ? await new Promise<unknown>((resolve, reject) => {
@@ -1181,7 +1256,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
         check.close()
       }
       try {
-        await commit(transactions, [], rebasing.base)
+        await commit(transactions, [], { base: rebasing.base })
         if (sql.version() !== version)
           throw new Fatal('nanocode: the replica changed while its base batch was committed')
       } catch (error) {
@@ -1208,7 +1283,18 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       stats.transactions += transactions.length
       enqueuedTransactions += transactions.length
       try {
-        await commit(transactions, [], seeding.base)
+        const carried = seeding.carry
+          ? await (async () => {
+              const carrying = carry(seeding.carry!.from, seeding.carry!.pruned)
+              const body = packCompact(carrying.transactions)
+              await ctx.world.streams.write(ctx.runId, carryStream(ctx.runId), body)
+              return [
+                ...carrying.carried,
+                { bytes: body.byteLength, digest: carryDigest(body), run: ctx.runId },
+              ]
+            })()
+          : undefined
+        await commit(transactions, [], { base: seeding.base, carried })
       } catch (error) {
         failure = { error }
         ctx.halt?.(error)

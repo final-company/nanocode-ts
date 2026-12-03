@@ -217,6 +217,7 @@ export function create(options: create.Options) {
     gateLog: {
       retainedTurns: gateLog?.retainedTurns ?? Harness.defaultRetainedTurns,
       rotate: {
+        carry: gateLog?.rotate?.carry,
         events: gateLog?.rotate?.events ?? Harness.defaultRotateEvents,
         growth: gateLog?.rotate?.growth,
         sessions: () => agent.sessions,
@@ -420,6 +421,7 @@ export function create(options: create.Options) {
       return Response.json({ error: 'this deployment has no workspace' }, { status: 404 })
     const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
+    await Journal.load(await getWorld(), state)
     const journal = Journal.read(state, replicas)
     try {
       return await Files.response(
@@ -449,6 +451,7 @@ export function create(options: create.Options) {
     if (refused) return refused
     const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
+    await Journal.load(await getWorld(), state)
     if (!(state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined)?.gates)
       return Response.json(
         { error: 'the session is not on the gate log yet, so its next drive migrates it' },
@@ -669,7 +672,9 @@ export declare namespace create {
     durability?: 'on' | 'strict'
     gateLog?: {
       retainedTurns: number
-      rotate?: { events: number; growth?: number | undefined } | undefined
+      rotate?:
+        | { carry?: boolean | undefined; events: number; growth?: number | undefined }
+        | undefined
     }
     harnesses: SelectionHarness[]
     marks?: boolean
