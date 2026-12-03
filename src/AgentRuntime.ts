@@ -194,6 +194,11 @@ export async function localEngine(
   }
 }
 
+// A gate log session needs a resend window and refuses to open without one. A host that
+// names none gets the window the turn log keeps without one: Policy::default's 16
+// finished turns.
+const gateLogRetainedTurns = 16
+
 async function create(
   module: WebAssembly.Module,
   sql: Contracts.SqlHost,
@@ -356,7 +361,10 @@ async function create(
   }
   state.sql = sql
   state.options = options
-  const hostOptions = options
+  const hostOptions =
+    (options.gate_log ?? true) && options.log_retained_turns === undefined
+      ? { ...options, log_retained_turns: gateLogRetainedTurns }
+      : options
   const internal = {
     async shutdown(): Promise<void> {
       state.counters.disposals++

@@ -674,7 +674,6 @@ if (isMainThread) {
         blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
         gate_log: true,
         live() {},
-        log_retained_turns: 10,
         published() {},
         resume: true,
         wake() {},
