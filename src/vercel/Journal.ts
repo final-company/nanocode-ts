@@ -362,6 +362,7 @@ export function read(state: SessionState, replicas?: Replicas): read.ReturnType 
       if (replicas && replica.sql.version() === version) replicas.keep(replica)
       else release(replica)
     },
+    retained: replica.retained,
     sql: replica.sql,
   }
 }
@@ -369,6 +370,7 @@ export function read(state: SessionState, replicas?: Replicas): read.ReturnType 
 export declare namespace read {
   type ReturnType = {
     close(): void
+    retained: Replica['retained']
     sql: LocalSql.LocalSql
   }
 }

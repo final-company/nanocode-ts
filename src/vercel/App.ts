@@ -206,18 +206,19 @@ export function create(options: create.Options) {
     replicaBytes === undefined ? undefined : Journal.replicas({ bytes: replicaBytes })
   const kernel = durability === 'on' && runAhead === true ? 'on' : 'strict'
   const warming = new Map<string, AbortSignal>()
+  const nanocode = Harness.create({
+    subagents: true,
+    streamToolInput: true,
+    ...harness,
+    provider: defaultSelection.provider,
+    model: defaultSelection.model,
+    thinking: defaultSelection.thinking,
+    durability,
+    ...(replicas ? { replicas } : {}),
+    ...(warmDriveMs ? { warmed: (id: string) => warming.get(id) } : {}),
+  })
   const agent = durableAgent({
-    harness: Harness.create({
-      subagents: true,
-      streamToolInput: true,
-      ...harness,
-      provider: defaultSelection.provider,
-      model: defaultSelection.model,
-      thinking: defaultSelection.thinking,
-      durability,
-      ...(replicas ? { replicas } : {}),
-      ...(warmDriveMs ? { warmed: (id: string) => warming.get(id) } : {}),
-    }),
+    harness: nanocode,
     durability: kernel,
     marks: marks ?? false,
     ...(directDriveMs ? { directDriveMs } : {}),
@@ -424,6 +425,11 @@ export function create(options: create.Options) {
     if (refused) return refused
     const state = await agent.sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
+    if ((state.effects.get(Harness.sessionKey)?.output as Harness.Session | undefined)?.gates)
+      return Response.json(
+        { agents: await nanocode.agents(state) },
+        { headers: { 'cache-control': 'no-store' } },
+      )
     const journal = Journal.read(state, replicas)
     const runtime = await AgentRuntime.instantiate(
       await Wasm.load(),

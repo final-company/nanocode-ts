@@ -83,7 +83,7 @@ impl Log {
 
     pub async fn effect(&self, key: &str, value: Box<RawValue>) -> Result<u64, StoreError> {
         match self {
-            Self::Gates(_) => Err(Gates::refused("hand effect rows")),
+            Self::Gates(_) => Ok(0),
             #[cfg(feature = "full")]
             Self::One(log) => log.effect(key, value).await,
         }

@@ -204,7 +204,7 @@ function runSessionUuid(runId: string): string | undefined {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-export function create(options: create.Options = {}): Harness {
+export function create(options: create.Options = {}): create.ReturnType {
   const tools = new Map((options.tools ?? []).map((tool) => [tool.name, tool]))
   const definitions = [...tools.values()].map((tool) => ({
     name: tool.name,
@@ -285,7 +285,13 @@ export function create(options: create.Options = {}): Harness {
       (await AgentRuntime.instantiate(
         await (
           options.module ??
-          (gates && options.codeMode === false && !layout.migrating ? Wasm.gates : Wasm.load)
+          (gates &&
+          options.codeMode === false &&
+          !layout.migrating &&
+          session.provider === 'claude' &&
+          !handed
+            ? Wasm.gates
+            : Wasm.load)
         )(),
         sql,
         {
@@ -604,6 +610,63 @@ export function create(options: create.Options = {}): Harness {
   return {
     name: options.name ?? 'nanocode',
     modelCalls: 'self',
+    async agents(state) {
+      const session = state.effects.get(sessionKey)?.output as Session | undefined
+      if (!session?.gates)
+        throw new Error('only a gate log session lists its subagents from its runtime')
+
+      const journal = Journal.read(state, options.replicas)
+      const warm = journal.retained as Warm | undefined
+      if (warm?.owner === owner && warm.runtime.reusable)
+        try {
+          return await warm.runtime.subagents.agents()
+        } finally {
+          journal.close()
+        }
+
+      const runtime = await AgentRuntime.instantiate(
+        await (options.module ?? Wasm.load)(),
+        {
+          sole_writer: true,
+          transaction: (_kind, _operation, statements, access) =>
+            journal.sql.run(statements, access),
+        },
+        {
+          gate_log: true,
+          log_retained_turns: options.gateLog?.retainedTurns ?? session.gates.retained_turns,
+          published: () => undefined,
+        },
+      )
+      try {
+        await runtime.open(
+          {
+            scope,
+            session_id: session.session_id,
+            provider: session.provider,
+            model: session.model,
+            thinking: session.thinking,
+            max_tokens: session.max_tokens,
+            service_tier: session.service_tier,
+            subagents: options.subagents,
+            ...(options.codeMode === false ? { code_mode: false } : {}),
+            subscription: false,
+            endpoint: options.endpoint ?? Gateway.endpoint(session.provider),
+            gateway,
+            tools: definitions,
+          },
+          {
+            dispatch: () => Promise.reject(new Error('a subagent listing sends no model requests')),
+            tools: {
+              call: () => Promise.reject(new Error('a subagent listing runs no host tools')),
+            },
+          },
+        )
+        return await runtime.subagents.agents()
+      } finally {
+        await runtime.dispose().catch(() => undefined)
+        journal.close()
+      }
+    },
     async drive(ctx) {
       const started = performance.now()
       const warm =
@@ -665,10 +728,13 @@ export function create(options: create.Options = {}): Harness {
         ? (ctx.state().effects.get(sessionKey)?.output as Session | undefined)
         : undefined
       const gated = (chosen: Contracts.ModelProvider) =>
-        options.gateLog &&
+        options.gateLog && (chosen === 'claude' || chosen === 'codex')
+          ? { retained_turns: options.gateLog.retainedTurns }
+          : undefined
+      const migrated = (chosen: Contracts.ModelProvider) =>
         chosen === 'claude' &&
         typeof (ctx.config as { hand?: unknown } | undefined)?.hand !== 'string'
-          ? { retained_turns: options.gateLog.retainedTurns }
+          ? gated(chosen)
           : undefined
       const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
       const rotation = options.gateLog?.rotate
@@ -678,7 +744,7 @@ export function create(options: create.Options = {}): Harness {
         if (!recorded) return { gates: gated(provider), migrating: false }
         const gates = recorded.gates ?? Journal.base(ctx.state())?.gates
         if (gates) return { gates, migrating: false }
-        const wanted = gated(recorded.provider)
+        const wanted = migrated(recorded.provider)
         if (wanted && holdClosed(ctx.state())) return { gates: wanted, migrating: true }
         return { gates: undefined, migrating: false }
       })()
@@ -848,6 +914,10 @@ export function create(options: create.Options = {}): Harness {
 }
 
 export declare namespace create {
+  type ReturnType = Harness & {
+    agents(state: SessionState): Promise<Contracts.AgentDirectoryEntry[]>
+  }
+
   type Options = {
     batchMs?: number
     cellMemoryBytes?: number

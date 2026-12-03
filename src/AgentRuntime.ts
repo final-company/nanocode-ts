@@ -1979,7 +1979,7 @@ async function create(
         !init.subscription &&
         !init.hands &&
         !init.remote &&
-        !init.gateway &&
+        (init.gateway === undefined || init.gateway === 'vercel') &&
         !init.root_region &&
         !init.mcp_servers?.length
       if (resumable && state.warming === undefined) {

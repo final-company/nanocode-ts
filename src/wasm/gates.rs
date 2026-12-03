@@ -23,7 +23,7 @@ pub const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
 const UNSET: &str = "the gate log reads no model output before its session opens";
 
 #[derive(Default)]
-pub struct HostExtract(OnceLock<Box<dyn Extract>>);
+pub struct HostExtract(OnceLock<Arc<dyn Extract>>);
 
 impl HostExtract {
     fn inner(&self) -> Result<&dyn Extract, String> {
@@ -254,7 +254,7 @@ impl Gates {
             .update(|effects| effects.insert(tool.clone(), class));
     }
 
-    pub fn extract(&self, extract: Box<dyn Extract>) -> Result<(), String> {
+    pub fn extract(&self, extract: Arc<dyn Extract>) -> Result<(), String> {
         self.extract
             .0
             .set(extract)

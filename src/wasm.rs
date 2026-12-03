@@ -1812,8 +1812,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         fire_root_region(client, &config.session_id).await;
     }
     let log = if GATE_LOG.get() {
-        if !matches!(config.provider, Provider::Claude) {
-            return Err(configuration("a gate log session runs a Claude model"));
+        #[cfg(feature = "full")]
+        let gated = matches!(config.provider, Provider::Claude | Provider::Codex);
+        #[cfg(not(feature = "full"))]
+        let gated = matches!(config.provider, Provider::Claude);
+        if !gated {
+            return Err(configuration("a gate log session runs a Claude or Codex model"));
         }
         gate_log(&config.scope, &config.session_id).await?
     } else {
@@ -1821,6 +1825,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     };
     if config.remote_children {
         log.settle_durably();
+    }
+    if placement && matches!(log.as_ref(), Log::Gates(_)) {
+        for name in gates::CODE_MODE_TOOLS {
+            log.declare(name, nanocode_turnlog::EffectClass::External);
+        }
     }
     let store = log.session_store()?;
     #[cfg(feature = "full")]
@@ -2052,28 +2061,34 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         };
         builder.build().map_err(configuration)
     };
-    let gated =
-        |tools: Tools, settings: nanocode::tool_contract::ToolSettings, family: Provider| {
-            if let Log::Gates(gates) = log.as_ref()
-                && matches!(
-                    (family, config.provider),
-                    (Provider::Claude, Provider::Claude)
+    let gated = |tools: Tools,
+                 settings: nanocode::tool_contract::ToolSettings,
+                 family: Provider,
+                 extract: &dyn Fn(Vec<String>) -> Option<Arc<dyn nanocode::gates::Extract>>| {
+        #[cfg(feature = "full")]
+        let own = matches!(
+            (family, config.provider),
+            (Provider::Claude, Provider::Claude) | (Provider::Codex, Provider::Codex)
+        );
+        #[cfg(not(feature = "full"))]
+        let own = matches!((family, config.provider), (Provider::Claude, Provider::Claude));
+        if let Log::Gates(gates) = log.as_ref()
+            && own
+        {
+            let names = gates::CODE_MODE_TOOLS
+                .iter()
+                .filter(|_| local || placement)
+                .map(|name| (*name).to_owned())
+                .chain(
+                    tools
+                        .registered_tools()
+                        .map(|tool| tool.definition().name().to_owned()),
                 )
-            {
-                let names = gates::CODE_MODE_TOOLS
-                    .iter()
-                    .filter(|_| local)
-                    .map(|name| (*name).to_owned())
-                    .chain(
-                        tools
-                            .registered_tools()
-                            .map(|tool| tool.definition().name().to_owned()),
-                    )
-                    .collect();
-                gates
-                    .extract(Box::new(nanocode::gates::ClaudeExtract::new(names)))
-                    .map_err(configuration)?;
-            }
+                .collect();
+            let extract = extract(names)
+                .ok_or_else(|| configuration("this model's harness reads no gate log output"))?;
+            gates.extract(extract).map_err(configuration)?;
+        }
             let builder = tools
                 .into_builder()
                 .effect_gate(log.gate())
@@ -2097,6 +2112,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             selected(Provider::Antigravity)?,
             nanocode::tool_contract::ToolSettings::DEFAULT,
             Provider::Antigravity,
+            &|_| None,
         )?);
     }
     if let Some((harness, _)) = claude {
@@ -2104,25 +2120,24 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             selected(Provider::Claude)?,
             nanocode::tool_contract::ToolSettings::DEFAULT,
             Provider::Claude,
+            &|names| Some(Arc::new(nanocode::gates::ClaudeExtract::new(names))),
         )?));
     }
     #[cfg(feature = "full")]
     if let Some(harness) = codex {
         let hosted_search =
             codex_hosted_search && config.web_search.enabled(Provider::Codex) && !host_search[1];
-        builder = builder.openai(
-            harness.tools(
-                gated(
-                    selected(Provider::Codex)?,
-                    config.codex_options.tool_settings(),
-                    Provider::Codex,
-                )?
-                .into_builder()
-                .web_search(hosted_search)
-                .build()
-                .map_err(configuration)?,
-            ),
-        );
+        let tools = gated(
+            selected(Provider::Codex)?,
+            config.codex_options.tool_settings(),
+            Provider::Codex,
+            &|names| nanocode::RuntimeBackend::gate_extract(&harness, names),
+        )?
+        .into_builder()
+        .web_search(hosted_search)
+        .build()
+        .map_err(configuration)?;
+        builder = builder.openai(harness.tools(tools));
     }
     #[cfg(not(nanocode_gates_only))]
     {
