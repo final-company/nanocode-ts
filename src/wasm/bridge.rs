@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures_channel::oneshot;
-use futures_executor::LocalPool;
+use futures_executor::{LocalPool, LocalSpawner};
 use futures_util::task::LocalSpawnExt;
 use nanocode_platform::{Host, LocalFuture};
 use serde_json::Value;
@@ -55,26 +55,26 @@ impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
 
 thread_local! {
     static POOL: RefCell<LocalPool> = RefCell::new(LocalPool::new());
+    static SPAWNER: RefCell<LocalSpawner> = POOL.with(|pool| RefCell::new(pool.borrow().spawner()));
     static PENDING: RefCell<BTreeMap<u32, oneshot::Sender<Reply>>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT: RefCell<u32> = const { RefCell::new(0) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn spawn(future: impl Future<Output = ()> + 'static) {
-    POOL.with(|pool| {
-        pool.borrow()
-            .spawner()
-            .spawn_local(future)
-            .expect("spawn worker task")
-    });
+    SPAWNER.with_borrow(|spawner| spawner.spawn_local(future).expect("spawn worker task"));
 }
 
-pub(crate) fn save_pool() -> LocalPool {
-    POOL.with(|pool| std::mem::replace(&mut *pool.borrow_mut(), LocalPool::new()))
+pub(crate) fn save_pool() -> (LocalPool, LocalSpawner) {
+    let pool = POOL.with(|p| std::mem::replace(&mut *p.borrow_mut(), LocalPool::new()));
+    let fresh = POOL.with(|p| p.borrow().spawner());
+    let spawner = SPAWNER.with(|s| std::mem::replace(&mut *s.borrow_mut(), fresh));
+    (pool, spawner)
 }
 
-pub(crate) fn restore_pool(saved: LocalPool) {
-    POOL.with(|pool| *pool.borrow_mut() = saved);
+pub(crate) fn restore_pool(saved: (LocalPool, LocalSpawner)) {
+    POOL.with(|p| *p.borrow_mut() = saved.0);
+    SPAWNER.with(|s| *s.borrow_mut() = saved.1);
 }
 
 struct Pending(u32);

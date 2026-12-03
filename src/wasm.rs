@@ -924,7 +924,7 @@ thread_local! {
     static ACTIVE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-use futures_executor::LocalPool;
+use futures_executor::{LocalPool, LocalSpawner};
 
 struct ObjectContext {
     phase: Phase,
@@ -937,7 +937,7 @@ struct ObjectContext {
     child: bool,
     hedging: Option<(HedgePolicy, Arc<Hedging>)>,
     websocket_message_bytes_max: Option<u64>,
-    pool: LocalPool,
+    pool: (LocalPool, LocalSpawner),
     modules: Modules,
 }
 
