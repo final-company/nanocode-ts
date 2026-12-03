@@ -6,7 +6,7 @@ const cellsPrefix = new TextEncoder().encode('\0nanocode-cells\0')
 
 const checkBytes = 8
 
-const decoder = new TextDecoder()
+const encoder = new TextEncoder()
 
 const hashBytes = 32
 
@@ -19,8 +19,8 @@ const varintLow = 0x7f
 const varintMore = 0x80
 
 const coreSchema = [
-  'CREATE TABLE IF NOT EXISTS mws_head (session INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, last INTEGER NOT NULL, root INTEGER NOT NULL, check_word INTEGER, id TEXT NOT NULL, snapshot BLOB) WITHOUT ROWID',
-  'CREATE TABLE IF NOT EXISTS mws_gate (session INTEGER NOT NULL, seq INTEGER NOT NULL, body BLOB NOT NULL, chunks BLOB, PRIMARY KEY (session, seq)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS mws_head (session INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS mws_gate (session INTEGER NOT NULL, seq INTEGER NOT NULL, check_word INTEGER NOT NULL, body BLOB NOT NULL, chunks BLOB, PRIMARY KEY (session, seq)) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID',
 ] as const
 
@@ -28,35 +28,29 @@ const spillSchema =
   'CREATE TABLE IF NOT EXISTS mws_spill (session INTEGER NOT NULL, seq INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (session, seq, piece)) WITHOUT ROWID'
 
 const sqlText = {
-  bumpEpoch:
-    'UPDATE mws_head SET epoch = epoch + 1 WHERE session = CAST(?1 AS INTEGER) RETURNING CAST(epoch AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT)',
+  bumpEpoch: 'UPDATE mws_head SET epoch = epoch + 1 WHERE session = CAST(?1 AS INTEGER)',
   chunked:
     'SELECT CAST(seq AS TEXT), chunks FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND chunks IS NOT NULL ORDER BY seq',
   counts:
-    'SELECT (SELECT count(*) FROM mws_head), (SELECT count(*) FROM mws_gate), (SELECT count(*) FROM mws_head WHERE snapshot IS NOT NULL), (SELECT count(*) FROM mws_template)',
+    'SELECT (SELECT count(*) FROM mws_head), (SELECT count(*) FROM mws_gate), (SELECT count(*) FROM mws_template WHERE substr(digest, 1, length(?1)) = ?1), (SELECT count(*) FROM mws_template)',
   insertGate:
-    'INSERT INTO mws_gate (session, seq, body, chunks) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), ?3, ?4)',
+    'INSERT INTO mws_gate (session, seq, check_word, body, chunks) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, ?5)',
   insertHead:
-    'INSERT INTO mws_head (session, epoch, last, root, check_word, id, snapshot) VALUES (CAST(?1 AS INTEGER), 1, 0, 0, NULL, ?2, NULL)',
+    'INSERT INTO mws_head (session, epoch, root, id) VALUES (CAST(?1 AS INTEGER), 1, 0, ?2)',
   insertSpill:
     'INSERT INTO mws_spill (session, seq, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)',
   liveAfter:
     'SELECT CAST(seq AS TEXT), body FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq >= CAST(?2 AS INTEGER) AND seq <= CAST(?3 AS INTEGER) ORDER BY seq',
-  putSnapshot: 'UPDATE mws_head SET snapshot = ?2 WHERE session = CAST(?1 AS INTEGER)',
-  putSnapshotById: 'UPDATE mws_head SET snapshot = ?2 WHERE id = ?1',
   putTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
   readHead:
-    'SELECT CAST(epoch AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT), CAST(check_word AS TEXT), id FROM mws_head WHERE session = CAST(?1 AS INTEGER)',
-  readSnapshot: 'SELECT id, snapshot FROM mws_head WHERE session = CAST(?1 AS INTEGER)',
-  readSnapshotById: 'SELECT snapshot FROM mws_head WHERE id = ?1 LIMIT 1',
+    'SELECT CAST(h.epoch AS TEXT), CAST(coalesce(g.seq, 0) AS TEXT), CAST(h.root AS TEXT), CAST(g.check_word AS TEXT), h.id FROM mws_head h LEFT JOIN (SELECT seq, check_word FROM mws_gate WHERE session = CAST(?1 AS INTEGER) ORDER BY seq DESC LIMIT 1) g WHERE h.session = CAST(?1 AS INTEGER)',
   readSpill:
     'SELECT CAST(seq AS TEXT), body FROM mws_spill WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) ORDER BY seq, piece',
   readTables:
     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('mws_head', 'mws_spill')",
   readTemplate: 'SELECT body FROM mws_template WHERE digest = ?1',
-  updateHead:
-    'UPDATE mws_head SET last = CAST(?2 AS INTEGER), root = CAST(?3 AS INTEGER), check_word = CAST(?4 AS INTEGER) WHERE session = CAST(?1 AS INTEGER)',
+  updateRoot: 'UPDATE mws_head SET root = CAST(?2 AS INTEGER) WHERE session = CAST(?1 AS INTEGER)',
   upsertTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body',
 } as const
@@ -64,6 +58,13 @@ const sqlText = {
 export type LiveAfter = {
   after: number
   session: Contracts.GateSession
+}
+
+export type Opened = {
+  check: bigint | null
+  claimed: Contracts.GateHead
+  live: Contracts.GateLive | null
+  snapshot: Uint8Array | null
 }
 
 export type PutSnapshot = {
@@ -85,6 +86,7 @@ export type Stats = {
 export type Client = Contracts.GateShard & {
   destroy(): void | Promise<void>
   liveAfter(request: LiveAfter): Contracts.GateLive | Promise<Contracts.GateLive>
+  open(session: Contracts.GateSession): Opened | Promise<Opened>
   putSnapshot(request: PutSnapshot): boolean | Promise<boolean>
   snapshot(session: Contracts.GateSession): Uint8Array | null | Promise<Uint8Array | null>
   stats(): Stats | Promise<Stats>
@@ -215,6 +217,10 @@ function parseHead(row: readonly unknown[]): HeadRow {
   }
 }
 
+function snapshotKey(id: string): Uint8Array {
+  return concat([snapshotPrefix, encoder.encode(id)])
+}
+
 function gateHead(row: HeadRow): Contracts.GateHead {
   return { epoch: row.epoch, last: row.last, root: row.root }
 }
@@ -238,7 +244,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         if (!this.#ready(false)) throw new Error('the session was never claimed')
 
         const check = gateCheck(request.gate)
-        const fixed = i64TextMax * 2
+        const fixed = i64TextMax * 3
         if (fixed + request.gate.length > valueLimit)
           throw new Error(
             `a gate of ${request.gate.length} bytes exceeds the host's ${valueLimit}-byte row limit`,
@@ -267,6 +273,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             sqlText.insertGate,
             signed(key),
             String(request.seq),
+            signed(check),
             blob(request.gate),
             inlineChunks,
           )
@@ -291,13 +298,8 @@ export function create(options: create.Options = {}): create.ReturnType {
               )
             }
           }
-          this.ctx.storage.sql.exec(
-            sqlText.updateHead,
-            signed(key),
-            String(request.seq),
-            String(nextRoot),
-            signed(check),
-          )
+          if (nextRoot !== current.root)
+            this.ctx.storage.sql.exec(sqlText.updateRoot, signed(key), String(nextRoot))
           return {
             head: { epoch: current.epoch, last: request.seq, root: nextRoot },
             status: 'committed',
@@ -351,26 +353,9 @@ export function create(options: create.Options = {}): create.ReturnType {
     }
 
     claim(session: Contracts.GateSession): Contracts.GateHead {
-      return this.#metered(() => {
-        const key = checked(session)
-        return this.ctx.storage.transactionSync((): Contracts.GateHead => {
-          this.#ensureCore()
-          const current = this.#head(key)
-          if (!current) {
-            this.ctx.storage.sql.exec(sqlText.insertHead, signed(key), session.id)
-            return { epoch: 1, last: 0, root: 0 }
-          }
-          if (current.id !== session.id) throw collides(session)
-
-          const bumped = this.ctx.storage.sql.exec(sqlText.bumpEpoch, signed(key)).raw().next()
-          if (bumped.done) throw new Error('claiming a session head returned no row')
-          return {
-            epoch: integer(bumped.value[0]),
-            last: integer(bumped.value[1]),
-            root: integer(bumped.value[2]),
-          }
-        })
-      })
+      return this.#metered(() =>
+        this.ctx.storage.transactionSync(() => gateHead(this.#claim(session))),
+      )
     }
 
     async destroy(): Promise<void> {
@@ -393,27 +378,24 @@ export function create(options: create.Options = {}): create.ReturnType {
         const current = this.#head(key)
         if (!current) throw new Error('the session was never claimed')
         if (current.id !== request.session.id) throw collides(request.session)
-
-        const head = gateHead(current)
-        if (head.last === 0) return { gates: [], head }
-
-        const start = Math.max(head.root === 0 ? 1 : head.root, request.after + 1)
-        if (start > head.last) return { gates: [], head }
-
-        const gates: Uint8Array[] = []
-        let expected = start
-        for (const columns of this.ctx.storage.sql
-          .exec(sqlText.liveAfter, signed(key), String(start), String(head.last))
-          .raw()) {
-          const seq = integer(columns[0])
-          if (seq !== expected) throw new Error(`the live gates skip from ${expected} to ${seq}`)
-          gates.push(bytes(columns[1]))
-          expected++
-        }
-        if (expected !== head.last + 1)
-          throw new Error(`the live gates end at ${expected - 1} below the head's ${head.last}`)
-        return { gates, head }
+        return this.#live(key, current, request.after)
       })
+    }
+
+    open(session: Contracts.GateSession): Opened {
+      return this.#metered(() =>
+        this.ctx.storage.transactionSync((): Opened => {
+          const key = checked(session)
+          this.#ensureCore()
+          const current = this.#head(key)
+          if (current && current.id !== session.id) throw collides(session)
+
+          const live = current ? this.#live(key, current, 0) : null
+          const snapshot = current ? this.#template(snapshotKey(session.id)) : null
+          const claimed = this.#claim(session)
+          return { check: claimed.check, claimed: gateHead(claimed), live, snapshot }
+        }),
+      )
     }
 
     putSnapshot(request: PutSnapshot): boolean {
@@ -427,7 +409,11 @@ export function create(options: create.Options = {}): create.ReturnType {
           if (current.id !== request.session.id) throw collides(request.session)
           if (request.epoch !== undefined && current.epoch !== request.epoch) return false
 
-          this.ctx.storage.sql.exec(sqlText.putSnapshot, signed(key), blob(request.body))
+          this.ctx.storage.sql.exec(
+            sqlText.upsertTemplate,
+            blob(snapshotKey(request.session.id)),
+            blob(request.body),
+          )
           return true
         })
       })
@@ -437,24 +423,10 @@ export function create(options: create.Options = {}): create.ReturnType {
       this.#metered(() => {
         this.ctx.storage.transactionSync(() => {
           this.#ensureCore()
-          if (hasPrefix(request.digest, snapshotPrefix)) {
-            const id = decoder.decode(request.digest.subarray(snapshotPrefix.length))
-            const cursor = this.ctx.storage.sql.exec(
-              sqlText.putSnapshotById,
-              id,
-              blob(request.body),
-            )
-            if (cursor.rowsWritten > 0) return
-            this.ctx.storage.sql.exec(
-              sqlText.upsertTemplate,
-              blob(request.digest),
-              blob(request.body),
-            )
-            return
-          }
-          const statement = hasPrefix(request.digest, cellsPrefix)
-            ? sqlText.upsertTemplate
-            : sqlText.putTemplate
+          const statement =
+            hasPrefix(request.digest, snapshotPrefix) || hasPrefix(request.digest, cellsPrefix)
+              ? sqlText.upsertTemplate
+              : sqlText.putTemplate
           this.ctx.storage.sql.exec(statement, blob(request.digest), blob(request.body))
         })
       })
@@ -465,10 +437,10 @@ export function create(options: create.Options = {}): create.ReturnType {
         const key = checked(session)
         if (!this.#ready(false)) return null
 
-        const found = this.ctx.storage.sql.exec(sqlText.readSnapshot, signed(key)).raw().next()
-        if (found.done) return null
-        if (found.value[0] !== session.id) throw collides(session)
-        return found.value[1] === null ? null : bytes(found.value[1])
+        const current = this.#head(key)
+        if (!current) return null
+        if (current.id !== session.id) throw collides(session)
+        return this.#template(snapshotKey(session.id))
       })
     }
 
@@ -485,7 +457,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           templates: 0,
         }
       }
-      const row = this.ctx.storage.sql.exec(sqlText.counts).raw().next().value
+      const row = this.ctx.storage.sql.exec(sqlText.counts, blob(snapshotPrefix)).raw().next().value
       return {
         awake_ms: Math.round(this.#awakeMs * 1000) / 1000,
         database_bytes: this.ctx.storage.sql.databaseSize,
@@ -500,16 +472,7 @@ export function create(options: create.Options = {}): create.ReturnType {
     template(digest: Uint8Array): Uint8Array | null {
       return this.#metered(() => {
         if (!this.#ready(false)) return null
-
-        if (hasPrefix(digest, snapshotPrefix)) {
-          const id = decoder.decode(digest.subarray(snapshotPrefix.length))
-          const row = this.ctx.storage.sql.exec(sqlText.readSnapshotById, id).raw().next()
-          if (!row.done && row.value[0] !== null) return bytes(row.value[0])
-        }
-
-        const rows = [...this.ctx.storage.sql.exec(sqlText.readTemplate, blob(digest)).raw()]
-        if (rows.length > 1) throw new Error('mws_template answered more than one row')
-        return rows[0] ? bytes(rows[0][0]) : null
+        return this.#template(digest)
       })
     }
 
@@ -525,6 +488,20 @@ export function create(options: create.Options = {}): create.ReturnType {
       })
     }
 
+    #claim(session: Contracts.GateSession): HeadRow {
+      const key = checked(session)
+      this.#ensureCore()
+      const current = this.#head(key)
+      if (!current) {
+        this.ctx.storage.sql.exec(sqlText.insertHead, signed(key), session.id)
+        return { check: null, epoch: 1, id: session.id, last: 0, root: 0 }
+      }
+      if (current.id !== session.id) throw collides(session)
+
+      this.ctx.storage.sql.exec(sqlText.bumpEpoch, signed(key))
+      return { ...current, epoch: current.epoch + 1 }
+    }
+
     #ensureCore(): void {
       if (this.#initialized) return
       for (const statement of coreSchema) this.ctx.storage.sql.exec(statement)
@@ -536,6 +513,28 @@ export function create(options: create.Options = {}): create.ReturnType {
       const found = this.ctx.storage.sql.exec(sqlText.readHead, signed(key)).raw().next()
       if (found.done) return undefined
       return parseHead(found.value)
+    }
+
+    #live(key: bigint, current: HeadRow, after: number): Contracts.GateLive {
+      const head = gateHead(current)
+      if (head.last === 0) return { gates: [], head }
+
+      const start = Math.max(head.root === 0 ? 1 : head.root, after + 1)
+      if (start > head.last) return { gates: [], head }
+
+      const gates: Uint8Array[] = []
+      let expected = start
+      for (const columns of this.ctx.storage.sql
+        .exec(sqlText.liveAfter, signed(key), String(start), String(head.last))
+        .raw()) {
+        const seq = integer(columns[0])
+        if (seq !== expected) throw new Error(`the live gates skip from ${expected} to ${seq}`)
+        gates.push(bytes(columns[1]))
+        expected++
+      }
+      if (expected !== head.last + 1)
+        throw new Error(`the live gates end at ${expected - 1} below the head's ${head.last}`)
+      return { gates, head }
     }
 
     #metered<T>(operation: () => T): T {
@@ -561,6 +560,12 @@ export function create(options: create.Options = {}): create.ReturnType {
       if (!write) return false
       this.ctx.storage.transactionSync(() => this.#ensureCore())
       return true
+    }
+
+    #template(digest: Uint8Array): Uint8Array | null {
+      const rows = [...this.ctx.storage.sql.exec(sqlText.readTemplate, blob(digest)).raw()]
+      if (rows.length > 1) throw new Error('mws_template answered more than one row')
+      return rows[0] ? bytes(rows[0][0]) : null
     }
   }
 

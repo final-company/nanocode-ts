@@ -11,16 +11,141 @@ const noLocalSql: Contracts.SqlHost = {
   },
 }
 
+const checkBytes = 8
+
 const defaultIdleMs = 5_000
 
 const defaultMaxWarmSessions = 1
 
 const defaultRetireBytes = 64 * 1024 * 1024
 
+const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
+
 function defaultEndpoint(provider: Contracts.ModelProvider): string {
   return provider === 'codex'
     ? 'https://api.openai.com/v1/responses'
     : 'https://api.anthropic.com/v1/messages'
+}
+
+function gateCheck(gate: Uint8Array): bigint {
+  if (gate.length < checkBytes) throw new Error('a gate is shorter than its check')
+  const view = new DataView(gate.buffer, gate.byteOffset + gate.length - checkBytes, checkBytes)
+  return view.getBigUint64(0, true)
+}
+
+function isSnapshot(digest: Uint8Array, id: string): boolean {
+  const name = new TextEncoder().encode(id)
+  if (digest.length !== snapshotPrefix.length + name.length) return false
+  for (let index = 0; index < snapshotPrefix.length; index++)
+    if (digest[index] !== snapshotPrefix[index]) return false
+  for (let index = 0; index < name.length; index++)
+    if (digest[snapshotPrefix.length + index] !== name[index]) return false
+  return true
+}
+
+type Prefetched = {
+  claimed: boolean
+  id: string
+  live: Contracts.GateLive | null | undefined
+  opened: GateStore.Opened
+  snapshot: Uint8Array | null | undefined
+}
+
+function cached(store: () => GateStore.Client, options: cached.Options = {}): cached.ReturnType {
+  const onHead = options.onHead ?? (() => {})
+  let known: Contracts.GateTip | undefined
+  let opened = false
+  let prefetched: Prefetched | undefined
+
+  async function open(session: Contracts.GateSession): Promise<Prefetched> {
+    opened = true
+    const found = await store().open(session)
+    prefetched = {
+      claimed: false,
+      id: session.id,
+      live: found.live,
+      opened: found,
+      snapshot: found.snapshot,
+    }
+    return prefetched
+  }
+
+  async function opening(session: Contracts.GateSession): Promise<Prefetched | undefined> {
+    if (prefetched?.id === session.id) return prefetched
+    if (opened) return undefined
+    return open(session)
+  }
+
+  return {
+    async append(request) {
+      const result = await store().append(request)
+      if (result.status === 'committed') {
+        known = { check: gateCheck(request.gate), head: result.head }
+        onHead(result.head, request.session.key)
+      } else {
+        known = undefined
+        prefetched = undefined
+      }
+      return result
+    },
+    chunks(request) {
+      return store().chunks(request)
+    },
+    async claim(session) {
+      const current = prefetched
+      const found = current?.id === session.id && !current.claimed ? current : await open(session)
+      const head = found.opened.claimed
+      found.claimed = true
+      if (found.live !== undefined) found.live = { gates: found.live?.gates ?? [], head }
+      known = { check: found.opened.check, head }
+      onHead(head, session.key)
+      return head
+    },
+    known(tip) {
+      known = tip ?? undefined
+    },
+    async live(session) {
+      const found = await opening(session)
+      if (!found || found.live === undefined) return store().live(session)
+
+      const live = found.live
+      found.live = undefined
+      if (live === null) throw new Error('the session was never claimed')
+      return live
+    },
+    putTemplate(request) {
+      return store().putTemplate(request)
+    },
+    template(digest) {
+      const current = prefetched
+      if (current?.snapshot !== undefined && isSnapshot(digest, current.id)) {
+        const snapshot = current.snapshot
+        current.snapshot = undefined
+        return snapshot
+      }
+      return store().template(digest)
+    },
+    async tip(session) {
+      if (known && prefetched?.id === session.id) return known
+
+      const found = await opening(session)
+      if (!found) return store().tip(session)
+      if (found.claimed) return known ?? store().tip(session)
+
+      const live = found.opened.live
+      return live === null ? null : { check: found.opened.check, head: live.head }
+    },
+  }
+}
+
+declare namespace cached {
+  type Options = {
+    onHead?: ((head: Contracts.GateHead, sessionKeyHash?: bigint) => void) | undefined
+  }
+
+  type ReturnType = Contracts.GateShard & {
+    known(tip: Contracts.GateTip | null | undefined): void
+  }
 }
 
 export type TurnResult = {
@@ -192,7 +317,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const idleMs = options.idleMs ?? defaultIdleMs
   const maxWarmSessions = options.maxWarmSessions ?? defaultMaxWarmSessions
   const retireBytes = options.retireBytes ?? defaultRetireBytes
-  const warm = new Map<string, { entry: WarmEntry; ref: DispatchRef; store: Contracts.GateShard }>()
+  const warm = new Map<string, { entry: WarmEntry; ref: DispatchRef; store: cached.ReturnType }>()
   let retiring: Promise<void> = Promise.resolve()
 
   async function evict(key: string): Promise<void> {
@@ -221,39 +346,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     const now = Date.now()
     for (const [key, held] of warm) {
       if (now - held.entry.lastUsedAt > idleMs) await evict(key)
-    }
-  }
-
-  function trackedStore(
-    ref: DispatchRef,
-    onHead: (head: Contracts.GateHead, sessionKeyHash?: bigint) => void,
-  ): Contracts.GateShard {
-    return {
-      async append(request) {
-        const result = await ref.stub.append(request)
-        if (result.status === 'committed') onHead(result.head, request.session.key)
-        return result
-      },
-      chunks(request) {
-        return ref.stub.chunks(request)
-      },
-      async claim(session) {
-        const head = await ref.stub.claim(session)
-        onHead(head, session.key)
-        return head
-      },
-      live(session) {
-        return ref.stub.live(session)
-      },
-      putTemplate(request) {
-        return ref.stub.putTemplate(request)
-      },
-      template(digest) {
-        return ref.stub.template(digest)
-      },
-      tip(session) {
-        return ref.stub.tip(session)
-      },
     }
   }
 
@@ -408,7 +500,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           retainedTurns: options.retainedTurns,
           scope,
           sessionId,
-          store: stub,
+          store: cached(() => stub),
           subscription,
           ...(options.tools && toolsCall
             ? { tools: { call: toolsCall, definitions: options.tools.definitions } }
@@ -438,7 +530,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             ) {
               await evict(sessionKey)
               held = undefined
-            }
+            } else held.store.known(currentTip)
           }
         }
 
@@ -454,15 +546,17 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           }
           let trackedHead: Contracts.GateHead | undefined
           let trackedKeyHash: bigint | undefined
-          const store = trackedStore(ref, (head, keyHash) => {
-            trackedHead = head
-            if (keyHash !== undefined) trackedKeyHash = keyHash
-            const current = warm.get(sessionKey)
-            if (current) {
-              current.entry.epoch = head.epoch
-              current.entry.last = head.last
-              if (keyHash !== undefined) current.entry.sessionKeyHash = keyHash
-            }
+          const store = cached(() => ref.stub, {
+            onHead(head, keyHash) {
+              trackedHead = head
+              if (keyHash !== undefined) trackedKeyHash = keyHash
+              const current = warm.get(sessionKey)
+              if (current) {
+                current.entry.epoch = head.epoch
+                current.entry.last = head.last
+                if (keyHash !== undefined) current.entry.sessionKeyHash = keyHash
+              }
+            },
           })
           const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
             gate_log: true,
