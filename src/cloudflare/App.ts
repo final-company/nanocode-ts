@@ -4604,8 +4604,10 @@ ${input.request_id}`
       }
       if (this.linger !== undefined) clearTimeout(this.linger)
       this.linger = undefined
-      const residents = [...this.residents()]
-      if (!warmed && !residents.length) return
+      if (!warmed) {
+        this.releaseSockets()
+        return
+      }
       this.linger = setTimeout(
         () => {
           this.linger = undefined
@@ -4721,10 +4723,14 @@ ${input.request_id}`
       closeQuietly(found.spare.socket)
     }
 
-    private releaseConnections(): void {
+    private releaseSockets(): void {
       for (const scope of this.spares.keys()) this.dropSpare(scope)
       for (const parked of this.handshakes.values()) this.discard(parked)
       this.handshakes.clear()
+    }
+
+    private releaseConnections(): void {
+      this.releaseSockets()
       for (const [scope, runtime] of this.residents()) this.retire(scope, runtime)
       if (!this.modelHeadsLive.size) {
         this.modelChains.clear()
