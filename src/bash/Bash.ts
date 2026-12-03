@@ -1,4 +1,5 @@
 import type * as Contracts from '../Contracts.ts'
+import type * as Cc from './Cc.ts'
 import type * as Command from './Command.ts'
 import * as FileSystem from './FileSystem.ts'
 import type * as GitHub from './GitHub.ts'
@@ -10,6 +11,7 @@ import { decode, display, encode, parentOf, useCodec, type Codec } from './inter
 import * as Psh from './internal/Psh.ts'
 import * as Shell from './internal/Shell.ts'
 import { awk } from './internal/commands/awk.ts'
+import { ccCommands } from './internal/commands/cc.ts'
 import { curl, wget } from './internal/commands/curl.ts'
 import { diffCommands } from './internal/commands/diff.ts'
 import { extraCommands } from './internal/commands/extra.ts'
@@ -135,6 +137,7 @@ const builtinCommands: Record<string, Command.Handler> = {
   ...wasmCommands(),
   ...pythonCommands(),
   ...sqliteCommands(),
+  ...ccCommands(),
   sed,
   awk,
   mawk: awk,
@@ -174,6 +177,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       ...(options.github ? gitCommands(options.github) : {}),
       ...(options.wasm ? wasmCommands(options.wasm) : {}),
       ...(options.sqlite ? sqliteCommands(options.sqlite) : {}),
+      ...(options.cc ? ccCommands(options.cc) : {}),
       ...(options.python
         ? pythonCommands(options.python, options.psh, {
             has: (name): boolean => commands.has(name) || Object.hasOwn(Shell.BUILTINS, name),
@@ -683,6 +687,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
 
 export declare namespace create {
   type Options = {
+    cc?: Cc.Options
     codec?: Codec
     commands?: Record<string, Command.Handler>
     cwd?: string
@@ -710,7 +715,7 @@ const githubFileInstructions =
   'For single files, read `https://raw.githubusercontent.com/OWNER/REPO/REF/PATH` (REF may be HEAD), and for archives `https://codeload.github.com/OWNER/REPO/tar.gz/REF`, rather than api.github.com: this host may share its address with others, so the API can answer 403 rate limit exceeded.'
 
 const programInstructions =
-  "WebAssembly programs built for WASI (wasm32-wasi) run directly: `./prog.wasm ARGS`, `wasm prog.wasm ARGS` or `wasmtime prog.wasm ARGS`, with stdin, stdout, exit codes, the environment and the files under the working directory (up to 64 MiB, written back when the program exits). There is no C or Rust compiler: write WebAssembly text and assemble it with `wat2wasm prog.wat` (writes prog.wasm; flat or folded instructions, memory, data, globals and imports such as WASI's `fd_write`), rather than writing module bytes by hand, or download the .wasm file. `wasm --invoke NAME FILE ARGS` calls one exported function and prints its result. Python 3 runs on nanocode's Python (RustPython compiled to WebAssembly with compiled-in C extensions such as numpy, matplotlib, pyyaml, regex, msgpack, ujson, markupsafe and kiwisolver): `python3 script.py ARGS`, `python3 -c CODE`, `python3 -m MODULE` and stdin work on the workspace's files, and `pip install PKG` installs pure-Python (py3-none-any) wheels from PyPI into the workspace's site-packages; packages that need other compiled code don't install. Python has no network access (urllib, requests and sockets fail), so download files with curl first and read them from Python."
+  "WebAssembly programs built for WASI (wasm32-wasi) run directly: `./prog ARGS`, `./prog.wasm ARGS`, `wasm prog.wasm ARGS` or `wasmtime prog.wasm ARGS`, with stdin, stdout, exit codes, the environment and the files under the working directory (up to 64 MiB, written back when the program exits). C and C++ compile to wasm32-wasip1 via `gcc`, `g++`, `cc`, `c++`, `clang`, and `clang++` (along with `ar`, `ranlib`, `nm`, `objdump`, `objcopy`, `strip`, `size`, `c++filt`, and `wasm-ld`), and WebAssembly text assembles with `wat2wasm prog.wat`. `wasm --invoke NAME FILE ARGS` calls one exported function and prints its result. `sqlite3` and `openssl` are built in. Python 3 runs on nanocode's Python (RustPython compiled to WebAssembly with compiled-in C extensions such as numpy, matplotlib, pyyaml, regex, msgpack, ujson, markupsafe and kiwisolver): `python3 script.py ARGS`, `python3 -c CODE`, `python3 -m MODULE` and stdin work on the workspace's files, and `pip install PKG` installs pure-Python (py3-none-any) wheels from PyPI into the workspace's site-packages; packages that need other compiled code don't install. Python has no network access (urllib, requests and sockets fail), so download files with curl first and read them from Python."
 
 export const instructions =
   gitInstructions + ' ' + githubFileInstructions + ' ' + programInstructions
