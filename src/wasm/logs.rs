@@ -5,7 +5,7 @@ use nanocode::turnlog::OneLog;
 use nanocode::{
     durability::{SessionStore, StoreError},
     session_host::{
-        EventLog, Guarded, ImportedTurn, LogEntry, LogPage, LoggedEvent, Recording, Replaced,
+        Dispatch, EventLog, Guarded, ImportedTurn, LogEntry, LogPage, LoggedEvent, Recording, Replaced,
         Started, Submission, Submitted, TurnLog, TurnRecord, TurnState,
     },
     turnlog::{EffectClass, EffectGate},
@@ -378,6 +378,14 @@ impl TurnLog for Log {
             Self::One(log) => {
                 TurnLog::replace_queued(log.as_ref(), request_id, edit_id, text, steering)
             }
+        }
+    }
+
+    fn dispatch<'a>(&'a self, request_id: &'a str) -> Logged<'a, Dispatch> {
+        match self {
+            Self::Gates(gates) => opened(gates, |turns| TurnLog::dispatch(turns, request_id)),
+            #[cfg(feature = "full")]
+            Self::One(log) => TurnLog::dispatch(log.as_ref(), request_id),
         }
     }
 }
