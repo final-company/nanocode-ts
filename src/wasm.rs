@@ -946,6 +946,7 @@ struct Modules {
     events: (bool, bool),
     gates: gates::Saved,
     remote: remote::Saved,
+    resume: crate::resume::Saved,
     store: store::Saved,
     threads: threads::Saved,
 }
@@ -958,6 +959,7 @@ fn save_modules() -> Modules {
         events: events::save(),
         gates: gates::save(),
         remote: remote::save(),
+        resume: crate::resume::save(),
         store: store::save(),
         threads: threads::save(),
     }
@@ -968,6 +970,7 @@ fn restore_modules(m: Modules) {
     events::restore(m.events);
     gates::restore(m.gates);
     remote::restore(m.remote);
+    crate::resume::restore(m.resume);
     store::restore(m.store);
     threads::restore(m.threads);
 }

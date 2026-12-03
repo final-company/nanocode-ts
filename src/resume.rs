@@ -274,6 +274,20 @@ thread_local! {
     static RESUMED: std::cell::RefCell<Option<LiveContext>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(crate) type Saved = (Vec<u8>, Option<LiveContext>);
+
+pub(crate) fn save() -> Saved {
+    (
+        OUTPUT.with_borrow_mut(std::mem::take),
+        RESUMED.with_borrow_mut(|cached| cached.take()),
+    )
+}
+
+pub(crate) fn restore(saved: Saved) {
+    OUTPUT.with_borrow_mut(|output| *output = saved.0);
+    RESUMED.with_borrow_mut(|cached| *cached = saved.1);
+}
+
 pub fn take_resumed() -> Option<LiveContext> {
     RESUMED.with_borrow_mut(|cached| cached.take())
 }
