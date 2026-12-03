@@ -182,7 +182,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
     !options.python?.module &&
     !(options.webassembly ?? compiles())
   )
-    for (const name of ['python', 'python3', 'pip', 'pip3', 'uv'])
+    for (const name of ['python', 'python3', 'pip', 'pip3', 'uv', 'uvx', 'pytest'])
       if (!options.commands?.[name]) commands.delete(name)
   let calls = 0
   const shellDefaults: [string, string[]][] = Object.entries({
@@ -726,7 +726,9 @@ function budgetedSync(
       charge(),
       devices.has(path) ? undefined : sync.write(path, data, append)
     ),
-    ...(sync.chmod ? { chmod: (path: string, mode: number) => (charge(), sync.chmod!(path, mode)) } : {}),
+    ...(sync.chmod
+      ? { chmod: (path: string, mode: number) => (charge(), sync.chmod!(path, mode)) }
+      : {}),
     ...(sync.utimes
       ? { utimes: (path: string, mtime: number) => (charge(), sync.utimes!(path, mtime)) }
       : {}),

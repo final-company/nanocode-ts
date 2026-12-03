@@ -4,6 +4,7 @@ import { decode, encode, parentOf } from '../Fs.ts'
 import { untar } from './archive.ts'
 import { mkdirs } from './files.ts'
 import { contents, readEntries, unsafe } from './zip.ts'
+import { embeddedDist, embeddedDistList } from '../python/index.ts'
 
 export const sitePackages = '/usr/local/lib/python3.14/site-packages'
 
@@ -503,7 +504,13 @@ type ReleaseFile = {
 
 type Project = { info: { name: string }; releases: Record<string, ReleaseFile[]> }
 
-type Flags = { quiet: boolean; upgrade: boolean; deps: boolean; pre: boolean }
+type Flags = {
+  quiet: boolean
+  upgrade: boolean
+  deps: boolean
+  pre: boolean
+  target?: string | undefined
+}
 
 function normalize(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, '-')
@@ -1138,15 +1145,20 @@ async function fromDirectory(fs: FileSystem, dir: string): Promise<Unit> {
   return sourceUnit(all, dir.split('/').pop() || 'project', '0.0.0')
 }
 
-async function place(ctx: CommandContext, unit: Unit, top: boolean): Promise<void> {
+async function place(
+  ctx: CommandContext,
+  unit: Unit,
+  top: boolean,
+  targetDir = sitePackages,
+): Promise<void> {
   const record: string[] = []
   for (const [path, data] of unit.files) {
-    const full = sitePackages + '/' + path
+    const full = targetDir + '/' + path
     await mkdirs(ctx.fs, parentOf(full))
     await ctx.fs.write(full, data)
     record.push(path + ',,')
   }
-  const dist = sitePackages + '/' + unit.distInfo
+  const dist = targetDir + '/' + unit.distInfo
   await mkdirs(ctx.fs, dist)
   if (!unit.files.has(unit.distInfo + '/METADATA'))
     await ctx.fs.write(dist + '/METADATA', encode(unit.metadata))
@@ -1300,9 +1312,13 @@ async function install(ctx: CommandContext, wanted: string[], flags: Flags): Pro
         version = value
       }
       if (version && !satisfies(version, requirement.specs))
-        throw new CommandError(
-          spelled(requirement) + ' cannot satisfy the built-in ' + key + ' ' + version,
-          1,
+        warn(
+          spelled(requirement) +
+            ' differs from built-in ' +
+            key +
+            ' ' +
+            version +
+            '; using built-in version',
         )
       say(
         'Requirement already satisfied: ' +
@@ -1311,6 +1327,27 @@ async function install(ctx: CommandContext, wanted: string[], flags: Flags): Pro
           ' (built into python.wasm)',
       )
       chosen.set(key, version)
+      continue
+    }
+    const embedded = embeddedDist(key)
+    if (embedded) {
+      if (!satisfies(embedded.version, requirement.specs))
+        warn(
+          spelled(requirement) +
+            ' differs from embedded ' +
+            embedded.name +
+            ' ' +
+            embedded.version +
+            '; using embedded version',
+        )
+      say(
+        'Requirement already satisfied: ' +
+          embedded.name +
+          ' ' +
+          embedded.version +
+          ' (embedded in nanocode)',
+      )
+      chosen.set(key, embedded.version)
       continue
     }
     if (key === 'eth-utils') {
@@ -1494,7 +1531,7 @@ async function install(ctx: CommandContext, wanted: string[], flags: Flags): Pro
       say('Uninstalling ' + have.name + '-' + have.version)
       await remove(ctx.fs, have)
     }
-    await place(ctx, item.unit, item.top)
+    await place(ctx, item.unit, item.top, flags.target ?? sitePackages)
     if (item.unit.note) warn(key + ': ' + item.unit.note)
   }
   if (done.length) say('Successfully installed ' + done.join(' '))
@@ -1628,12 +1665,7 @@ export async function pip(ctx: CommandContext, args: string[]): Promise<number> 
       else if (flag === '-e' || flag === '--editable') specs.push(inline ?? rest[++i])
       else if (/^-r./.test(flag)) specs.push(...(await requirementsFile(ctx, flag.slice(2))))
       else if (flag === '-t' || flag === '--target')
-        throw new CommandError(
-          'install: --target is not supported; packages go into ' +
-            sitePackages +
-            ', which python3 imports from',
-          2,
-        )
+        flags.target = ctx.resolve(inline ?? rest[++i] ?? sitePackages)
       else if (valued.has(flag)) {
         if (inline === undefined) i++
       } else if (flag.startsWith('-')) continue
@@ -1678,6 +1710,14 @@ export async function pip(ctx: CommandContext, args: string[]): Promise<number> 
     const modules = await carriedOnce(ctx).catch(() => undefined)
     for (const [key, [name, , version]] of modules?.dists ?? [])
       if (!present.has(key)) present.set(key, { name, version, dir: '', requires: [] })
+    for (const embedded of embeddedDistList())
+      if (!present.has(embedded.key))
+        present.set(embedded.key, {
+          name: embedded.name,
+          version: embedded.version,
+          dir: '',
+          requires: [],
+        })
     const sorted = [...present.values()].sort((a, b) =>
       a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
     )
@@ -1706,6 +1746,12 @@ export async function pip(ctx: CommandContext, args: string[]): Promise<number> 
     for (const name of rest.filter((arg) => !arg.startsWith('-'))) {
       const found =
         present.get(normalize(name)) ??
+        (embeddedDist(name) && {
+          name: embeddedDist(name)!.name,
+          version: embeddedDist(name)!.version,
+          dir: '',
+          requires: [],
+        }) ??
         (carriedDists[normalize(name)] && {
           name: carriedDists[normalize(name)][0],
           version: carriedDists[normalize(name)][2],

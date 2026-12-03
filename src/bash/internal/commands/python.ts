@@ -6,14 +6,21 @@ import { mkdirs } from './files.ts'
 import * as Journal from './journal.ts'
 import { pip, shippedModules, sitePackages, unsupportedImport } from './pip.ts'
 import * as RustPython from './rustpython.ts'
+import { embeddedOverlay } from '../python/index.ts'
+import * as PythonWheels from '../../PythonWheels.ts'
 import type { Options as PythonOptions, Sci } from '../../Python.ts'
 
-type Mode = {
-  kind: 'code' | 'stdin' | 'file' | 'module' | 'pip'
-  target: string
-  argv: string[]
-  filename: string
-}
+type Mode =
+  | {
+      kind: 'code' | 'stdin' | 'file' | 'module' | 'pip'
+      target: string
+      argv: string[]
+      filename: string
+    }
+  | {
+      kind: 'venv'
+      target: string
+    }
 
 export type Host = {
   has(name: string): boolean
@@ -41,34 +48,171 @@ function usage(name: string): string {
   return 'usage: ' + name + ' [-c CMD | -m MOD | FILE | -] [ARGS...]'
 }
 
-function uv(args: string[]): Mode | 'version' {
-  const rest = args.filter((arg) => arg !== '--system' && arg !== '--quiet' && arg !== '-q')
-  const quiet = args.includes('-q') || args.includes('--quiet') ? ['-q'] : []
-  const [command, ...more] = rest
-  if (command === '--version' || command === 'version') return 'version'
-  if (command === 'pip') return { kind: 'pip', target: '', argv: [...more, ...quiet], filename: '' }
-  if (command === 'add')
-    return { kind: 'pip', target: '', argv: ['install', ...more, ...quiet], filename: '' }
-  if (command === 'remove')
-    return { kind: 'pip', target: '', argv: ['uninstall', '-y', ...more], filename: '' }
-  throw new CommandError(
-    'only uv pip, uv add, uv remove and uv run (python or a .py file) work here; they use pip and python3',
-    2,
-  )
+function shellQuote(word: string): string {
+  return "'" + word.replaceAll("'", "'\\''") + "'"
 }
 
-function uvRun(ctx: CommandContext): CommandContext {
-  const args = ctx.args.filter((arg) => arg !== '--system')
-  if (args[0] !== 'run') return ctx
-  const rest = args[1] === '--' ? args.slice(2) : args.slice(1)
-  if (rest[0] === 'python' || rest[0] === 'python3')
-    return { ...ctx, name: 'python3', args: rest.slice(1) }
-  if (rest[0]?.endsWith('.py')) return { ...ctx, name: 'python3', args: rest }
-  return ctx
+async function createVenv(ctx: CommandContext, target: string): Promise<number> {
+  const base = ctx.resolve(target)
+  await mkdirs(ctx.fs, base + '/bin')
+  const py = encode('#!/bin/sh\nexec python3 "$@"\n')
+  const pipBin = encode('#!/bin/sh\nexec pip "$@"\n')
+  const pytestBin = encode('#!/bin/sh\nexec python3 -m pytest "$@"\n')
+  for (const [name, data] of [
+    ['python', py],
+    ['python3', py],
+    ['pip', pipBin],
+    ['pip3', pipBin],
+    ['pytest', pytestBin],
+  ] as const) {
+    const full = base + '/bin/' + name
+    await ctx.fs.write(full, data)
+    if (ctx.fs.chmod) await ctx.fs.chmod(full, 0o755).catch(() => {})
+  }
+  return 0
+}
+
+async function runUvCommand(
+  ctx: CommandContext,
+  mode: 'uv' | 'uvx',
+  runPython: CommandHandler,
+): Promise<number> {
+  const args = ctx.args.slice()
+  if (mode === 'uv') {
+    if (args[0] === '--version' || args[0] === 'version') {
+      ctx.stdout.write('uv 0.9.5 (nanocode)\n')
+      return 0
+    }
+    if (args[0] === 'pip') {
+      const rest = args.slice(1).filter((arg) => arg !== '--system')
+      return pip(ctx, rest)
+    }
+    if (args[0] === 'add') {
+      const rest = args.slice(1).filter((arg) => arg !== '--system')
+      return pip(ctx, ['install', ...rest])
+    }
+    if (args[0] === 'remove') {
+      const rest = args.slice(1).filter((arg) => arg !== '--system')
+      return pip(ctx, ['uninstall', '-y', ...rest])
+    }
+    if (args[0] === 'venv') {
+      let target = '.venv'
+      for (let i = 1; i < args.length; i++) {
+        const arg = args[i]!
+        if (arg === '--python' || arg === '-p' || arg === '--seed') {
+          if (arg !== '--seed') i++
+          continue
+        }
+        if (arg.startsWith('-')) continue
+        target = arg
+        break
+      }
+      return createVenv(ctx, target)
+    }
+    if (args[0] === 'sync') {
+      let projectDir = ctx.cwd
+      for (let i = 1; i < args.length; i++) {
+        const arg = args[i]!
+        if (arg === '--project' || arg === '--directory') projectDir = ctx.resolve(args[++i] ?? '.')
+        else if (arg.startsWith('--project=')) projectDir = ctx.resolve(arg.slice(10))
+        else if (arg.startsWith('--directory=')) projectDir = ctx.resolve(arg.slice(12))
+      }
+      const pyprojectPath = join(projectDir, 'pyproject.toml')
+      const text = await ctx.fs
+        .read(pyprojectPath)
+        .then(decode)
+        .catch(() => '')
+      const reqs = PythonWheels.parsePyproject(text)
+      const specs = reqs.map((req) => (req.version ? req.name + '==' + req.version : req.name))
+      if (!specs.length) return 0
+      return pip(ctx, ['install', '-q', ...specs])
+    }
+    if (args[0] !== 'run')
+      throw new CommandError(
+        'only uv pip, uv add, uv remove, uv venv, uv sync and uv run work here; they use pip and python3',
+        2,
+      )
+    args.shift()
+  }
+  const withPkgs: string[] = []
+  let workdir = ctx.cwd
+  let i = 0
+  while (i < args.length) {
+    const a = args[i]!
+    if (a === '--') {
+      i++
+      break
+    }
+    if (a === '--with' || a === '--from') {
+      if (i + 1 < args.length) withPkgs.push(args[i + 1]!)
+      i += 2
+      continue
+    }
+    if (a.startsWith('--with=')) {
+      withPkgs.push(a.slice(7))
+      i++
+      continue
+    }
+    if (a.startsWith('--from=')) {
+      withPkgs.push(a.slice(7))
+      i++
+      continue
+    }
+    if (a === '--directory' || a === '--project') {
+      if (i + 1 < args.length) workdir = ctx.resolve(args[i + 1]!)
+      i += 2
+      continue
+    }
+    if (a.startsWith('--directory=')) {
+      workdir = ctx.resolve(a.slice(12))
+      i++
+      continue
+    }
+    if (a === '--python' || a === '-p' || a === '--with-requirements' || a === '-w') {
+      i += 2
+      continue
+    }
+    if (a.startsWith('-')) {
+      i++
+      continue
+    }
+    break
+  }
+  const missing = withPkgs.filter(
+    (spec) =>
+      !PythonWheels.defaultProvidedPackages.has(
+        PythonWheels.normalizeName(spec.replace(/[[<>=!~;].*$/, '')),
+      ),
+  )
+  if (missing.length) {
+    const status = await pip(ctx, ['install', '-q', ...missing])
+    if (status !== 0) return status
+  }
+  const cmd = args.slice(i)
+  if (!cmd.length) return 0
+  const runCtx =
+    workdir === ctx.cwd
+      ? ctx
+      : {
+          ...ctx,
+          cwd: workdir,
+          resolve: (path: string) => (path.startsWith('/') ? path : join(workdir, path)),
+        }
+  if (cmd[0] === 'python' || cmd[0] === 'python3')
+    return (await runPython({ ...runCtx, name: 'python3', args: cmd.slice(1) })) ?? 0
+  if (cmd[0]!.endsWith('.py'))
+    return (await runPython({ ...runCtx, name: 'python3', args: cmd })) ?? 0
+  if (cmd[0] === 'pytest')
+    return (
+      (await runPython({ ...runCtx, name: 'python3', args: ['-m', 'pytest', ...cmd.slice(1)] })) ??
+      0
+    )
+  const ran = await runCtx.exec(cmd.map(shellQuote).join(' '))
+  if (ran.stdout) ctx.stdout.write(ran.stdout)
+  return ran.status
 }
 
 function parse(ctx: CommandContext, args: string[]): Mode | 'help' | 'version' {
-  if (ctx.name === 'uv') return uv(args)
   if (ctx.name === 'pip' || ctx.name === 'pip3')
     return { kind: 'pip', target: '', argv: args, filename: '' }
   let i = 0
@@ -94,12 +238,7 @@ function parse(ctx: CommandContext, args: string[]): Mode | 'help' | 'version' {
       if (value === 'pip' || value === 'pip3')
         return { kind: 'pip', target: '', argv: rest, filename: '' }
       if (value === 'venv' || value === 'virtualenv')
-        throw new CommandError(
-          '-m ' +
-            value +
-            ' is not available: pip install puts packages straight into this interpreter',
-          1,
-        )
+        return { kind: 'venv', target: rest.find((arg) => !arg.startsWith('-')) ?? '.venv' }
       return { kind: 'module', target: value, argv: [value, ...rest], filename: value }
     }
     if (arg === '-V' || arg === '--version') return 'version'
@@ -130,7 +269,11 @@ export function pythonCommands(
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024
   const handler: CommandHandler = async (given) => {
     if (options.unavailable) throw new CommandError(options.unavailable, 126)
-    const ctx = given.name === 'uv' ? uvRun(given) : given
+    if (given.name === 'uv') return runUvCommand(given, 'uv', handler)
+    if (given.name === 'uvx') return runUvCommand(given, 'uvx', handler)
+    if (given.name === 'pytest')
+      return handler({ ...given, name: 'python3', args: ['-m', 'pytest', ...given.args] })
+    const ctx = given
     const mode = parse(ctx, ctx.args.slice())
     if (mode === 'help') {
       ctx.stdout.write(
@@ -141,13 +284,8 @@ export function pythonCommands(
       )
       return 0
     }
-    if (mode === 'version' && ctx.name === 'uv') {
-      ctx.stdout.write(
-        'uv (nanocode compatibility: uv pip and uv add run pip, uv run runs python3)\n',
-      )
-      return 0
-    }
     if (mode !== 'version' && mode.kind === 'pip') return pip(ctx, mode.argv)
+    if (mode !== 'version' && mode.kind === 'venv') return createVenv(ctx, mode.target)
     const stdin = ctx.stdin.read()
     const sci = options.sci
     const modules = sci?.modules ?? sciModules
@@ -177,7 +315,15 @@ export function pythonCommands(
     const status = await executeRust(ctx, compiled, { ...run, sci: sci && modules })
     return status === 'sci' ? runSci(ctx, sci!, run) : status
   }
-  return { pip: handler, pip3: handler, python: handler, python3: handler, uv: handler }
+  return {
+    pip: handler,
+    pip3: handler,
+    pytest: handler,
+    python: handler,
+    python3: handler,
+    uv: handler,
+    uvx: handler,
+  }
 }
 
 async function erase(fs: FileSystem, path: string): Promise<void> {
@@ -407,7 +553,7 @@ async function executeRust(
   const cpuMs = Math.min(ctx.limits.timeoutMs, options.cpuMs ?? ctx.limits.timeoutMs)
   const deadline = Date.now() + ctx.limits.timeoutMs
   const cache = ctx.fs.sync ? undefined : RustPython.layered(ctx.fs, { limits: ctx.limits })
-  const journal = Journal.create(ctx.fs.sync ?? cache!.files, {
+  const journal = Journal.create(embeddedOverlay(ctx.fs.sync ?? cache!.files), {
     bytes: ctx.limits.maxMemoryBytes,
   })
   const files = journal.files
