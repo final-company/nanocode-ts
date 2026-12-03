@@ -1058,6 +1058,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
+ "nanocode-gatelog",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
