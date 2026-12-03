@@ -24,6 +24,7 @@ import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
 import * as PlanModels from '../client/Plans.ts'
 import * as Subagents from '../client/Subagents.ts'
+import type * as GateStore from './internal/GateStore.ts'
 import * as Handoff from './Handoff.ts'
 import * as Plans from './Plans.ts'
 import * as Pool from './Pool.ts'
@@ -31,6 +32,7 @@ import * as Relay from './Relay.ts'
 import * as Sql from './Sql.ts'
 
 export type Env = {
+  GATE_STORE?: DurableObjectNamespace<GateStore.Store>
   SESSIONS: DurableObjectNamespace
   MODEL_AUTH?: string
   MODEL_HANDOFF?: Handoff.Producer
@@ -651,6 +653,33 @@ const waitingKey = 'retry_waiting'
 const schemaKey = 'schema'
 const schemaVersion = '1'
 
+const optionalTables = {
+  hand_requests: [
+    'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, replied INTEGER, reply TEXT, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
+    'CREATE INDEX IF NOT EXISTS hand_request_calls ON hand_requests (session_id, call_id)',
+  ],
+  hand_sockets: [
+    'CREATE TABLE IF NOT EXISTS hand_sockets (connection TEXT PRIMARY KEY, scope TEXT NOT NULL, hand TEXT NOT NULL, catalog TEXT NOT NULL, descriptor TEXT) WITHOUT ROWID',
+  ],
+  hand_updates: [
+    'CREATE TABLE IF NOT EXISTS hand_updates (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, frame TEXT NOT NULL, PRIMARY KEY (hand, runtime, id, seq)) WITHOUT ROWID',
+  ],
+  model_head_chain: [
+    'CREATE TABLE IF NOT EXISTS model_head_chain (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT, base TEXT, prefix INTEGER NOT NULL, suffix INTEGER NOT NULL, length INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID',
+  ],
+  model_heads: [
+    'CREATE TABLE IF NOT EXISTS model_heads (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID',
+  ],
+  subagent_directories: [
+    'CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID',
+  ],
+  watch_sockets: [
+    'CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID',
+  ],
+} as const
+
+type OptionalTable = keyof typeof optionalTables
+
 function requestedYield(operation: unknown): number {
   const body = operation as { input?: unknown; run_time_ms?: unknown; source?: unknown } | undefined
   if (typeof body?.run_time_ms === 'number') return body.run_time_ms
@@ -834,10 +863,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     private recorded = false
     private deleted = false
     private readonly liveSockets = new WeakMap<WebSocket, EventHub.Cursor>()
-    private readonly eventHub = EventHub.create(
+    private eventHub = EventHub.create(
       () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
       () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
     )
+    private retiring?: Promise<void>
+    private readonly tables = new Set<string>()
     private readonly modelDiagnostics: { scope: string; value: unknown }[] = []
     private readonly modelChains = new Map<string, ModelChain>()
     private readonly modelChainsSlotted = new Set<string>()
@@ -882,41 +913,44 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       isolate.objects++
       this.store = Checkpoints.create(ctx.storage, { valueLimit })
       this.metadata = Metadata.create(ctx.storage)
-      ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-        DROP INDEX IF EXISTS scoped_events;
-        DROP INDEX IF EXISTS scoped_request_events;
-        DROP TABLE IF EXISTS grant_fences;
-        CREATE TABLE IF NOT EXISTS hand_sockets (connection TEXT PRIMARY KEY, scope TEXT NOT NULL, hand TEXT NOT NULL, catalog TEXT NOT NULL, descriptor TEXT) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, replied INTEGER, reply TEXT, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS hand_request_calls ON hand_requests (session_id, call_id);
-        CREATE TABLE IF NOT EXISTS hand_updates (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, frame TEXT NOT NULL, PRIMARY KEY (hand, runtime, id, seq)) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS model_heads (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS model_head_chain (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT, base TEXT, prefix INTEGER NOT NULL, suffix INTEGER NOT NULL, length INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID;
-      `)
-      const migrated = this.metadata.get(schemaKey) === schemaVersion
+      for (const row of ctx.storage.sql
+        .exec("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        .raw())
+        this.tables.add(String(row[0]))
+      const hasMetadata = this.tables.has('metadata')
+      const migrated = hasMetadata && this.metadata.get(schemaKey) === schemaVersion
       if (!migrated) {
-        Blobs.migrate(ctx.storage)
-        if (
-          !this.store
-            .row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'metadata'")
-            ?.sql?.toString()
-            .includes('WITHOUT ROWID')
-        )
-          ctx.storage.transactionSync(() =>
+        ctx.storage.transactionSync(() => {
+          if (!hasMetadata) {
             ctx.storage.sql.exec(
-              'CREATE TABLE metadata_rows (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID; INSERT INTO metadata_rows SELECT key, value FROM metadata; DROP TABLE metadata; ALTER TABLE metadata_rows RENAME TO metadata',
-            ),
-          )
-        if (
-          !ctx.storage.sql
-            .exec('PRAGMA table_info(hand_sockets)')
-            .toArray()
-            .some((column) => column.name === 'descriptor')
-        )
-          ctx.storage.sql.exec('ALTER TABLE hand_sockets ADD COLUMN descriptor TEXT')
+              'CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
+            )
+            this.tables.add('metadata')
+          } else {
+            ctx.storage.sql.exec(
+              'DROP INDEX IF EXISTS scoped_events; DROP INDEX IF EXISTS scoped_request_events; DROP TABLE IF EXISTS grant_fences',
+            )
+            Blobs.migrate(ctx.storage)
+            if (
+              !this.store
+                .row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'metadata'")
+                ?.sql?.toString()
+                .includes('WITHOUT ROWID')
+            )
+              ctx.storage.sql.exec(
+                'CREATE TABLE metadata_rows (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID; INSERT INTO metadata_rows SELECT key, value FROM metadata; DROP TABLE metadata; ALTER TABLE metadata_rows RENAME TO metadata',
+              )
+            if (
+              this.tables.has('hand_sockets') &&
+              !ctx.storage.sql
+                .exec('PRAGMA table_info(hand_sockets)')
+                .toArray()
+                .some((column) => column.name === 'descriptor')
+            )
+              ctx.storage.sql.exec('ALTER TABLE hand_sockets ADD COLUMN descriptor TEXT')
+          }
+          if (!this.tables.has('jobs')) this.metadata.set(schemaKey, schemaVersion)
+        })
       }
       this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
       this.handoff =
@@ -948,9 +982,13 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.prefetchModelHeads()
       if (migrated) return
 
-      if (this.store.row("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'jobs'"))
-        void ctx.blockConcurrencyWhile(() => this.migrate())
-      else this.metadata.set(schemaKey, schemaVersion)
+      if (this.tables.has('jobs')) void ctx.blockConcurrencyWhile(() => this.migrate())
+    }
+
+    private ensureTable(name: OptionalTable): void {
+      if (this.tables.has(name)) return
+      for (const statement of optionalTables[name]) this.ctx.storage.sql.exec(statement)
+      this.tables.add(name)
     }
 
     private async migrate(): Promise<void> {
@@ -2235,7 +2273,10 @@ ${input.request_id}`
         const epoch = ++this.directoryEpoch
         const driven = await runtime.drive(active)
         this.driving.delete(scope)
-        if (active) this.blocked.delete(active)
+        if (active) {
+          this.blocked.delete(active)
+          this.begun.delete(active)
+        }
         if (driven.retry) throw new Error('runtime recovery required')
         if (driven.finished) {
           this.buffered.get(runtime)?.delete(driven.finished.report.request_id)
@@ -3392,6 +3433,7 @@ ${input.request_id}`
         }
       }
       const connection = `${hand}#${crypto.randomUUID()}`
+      this.ensureTable('hand_sockets')
       this.ctx.storage.sql.exec(
         'INSERT INTO hand_sockets (connection, scope, hand, catalog, descriptor) VALUES (?, ?, ?, ?, ?)',
         connection,
@@ -3494,6 +3536,8 @@ ${input.request_id}`
       const prune = now - this.handRequestsPruned >= timeout
       if (!rows.length && !prune) return
       this.ctx.storage.transactionSync(() => {
+        this.ensureTable('hand_requests')
+        this.ensureTable('hand_updates')
         for (const row of rows)
           this.ctx.storage.sql.exec(
             'INSERT OR REPLACE INTO hand_requests (hand, runtime, id, scope, session_id, call_id, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -3546,6 +3590,8 @@ ${input.request_id}`
       this.handUpdates.delete(key)
       if (this.handRequested.delete(key))
         this.ctx.storage.transactionSync(() => {
+          this.ensureTable('hand_requests')
+          this.ensureTable('hand_updates')
           this.ctx.storage.sql.exec(
             'UPDATE hand_requests SET replied = ?, reply = ? WHERE hand = ? AND runtime = ? AND id = ?',
             Date.now(),
@@ -3570,6 +3616,7 @@ ${input.request_id}`
     }
 
     private resumeHandRequests(scope: string, hand: string, executor: HandExecutor) {
+      if (!this.tables.has('hand_requests')) return
       const runtime = runtimeOf(executor.catalog)
       this.ctx.storage.sql.exec(
         'DELETE FROM hand_requests WHERE scope = ? AND hand = ? AND runtime != ?',
@@ -3597,6 +3644,7 @@ ${input.request_id}`
       scope: string,
       request: { session_id?: unknown; call_id?: unknown },
     ): Promise<{ frame: string } | null> {
+      if (!this.tables.has('hand_requests')) return null
       const row = this.ctx.storage.sql
         .exec(
           'SELECT hand, runtime, id, deadline, reply FROM hand_requests WHERE scope = ? AND session_id = ? AND call_id = ? ORDER BY deadline DESC LIMIT 1',
@@ -3648,6 +3696,7 @@ ${input.request_id}`
     }
 
     private async awaitRecoveredHands(scope: string): Promise<void> {
+      if (!this.tables.has('hand_requests')) return
       const wanted = this.ctx.storage.sql
         .exec(
           'SELECT DISTINCT hand, runtime FROM hand_requests WHERE scope = ? AND reply IS NULL',
@@ -3668,6 +3717,7 @@ ${input.request_id}`
     }
 
     private restoreHandRequests(): void {
+      if (!this.tables.has('hand_requests')) return
       for (const row of this.ctx.storage.sql
         .exec('SELECT hand, runtime, id, deadline FROM hand_requests WHERE reply IS NULL')
         .toArray())
@@ -3679,6 +3729,14 @@ ${input.request_id}`
 
     private restoreHands(): void {
       const sockets = this.ctx.getWebSockets(handTag)
+      if (!this.tables.has('hand_sockets')) {
+        for (const socket of sockets) {
+          try {
+            socket.close(1011, 'hand registration was lost')
+          } catch {}
+        }
+        return
+      }
       const live: string[] = []
       for (const socket of sockets) {
         const connection = (socket.deserializeAttachment() as { connection?: string } | null)
@@ -3709,7 +3767,8 @@ ${input.request_id}`
           'DELETE FROM hand_sockets WHERE connection NOT IN (SELECT value FROM json_each(?))',
           JSON.stringify(live),
         )
-      else this.ctx.storage.sql.exec('DELETE FROM hand_sockets')
+      else if (this.store.row('SELECT 1 FROM hand_sockets LIMIT 1'))
+        this.ctx.storage.sql.exec('DELETE FROM hand_sockets')
     }
 
     async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -3754,6 +3813,7 @@ ${input.request_id}`
         return json({ error: 'after must be a nonnegative integer' }, 400)
       const [client, server] = Object.values(new WebSocketPair())
       const id = crypto.randomUUID()
+      this.ensureTable('watch_sockets')
       this.ctx.storage.sql.exec(
         'INSERT INTO watch_sockets VALUES (?, ?, ?)',
         id,
@@ -3776,9 +3836,10 @@ ${input.request_id}`
       const known = this.watchers.get(socket)
       if (known) return known
       const state = socket.deserializeAttachment() as Watch | null
-      const row = state
-        ? this.store.row('SELECT scope, descriptor FROM watch_sockets WHERE id = ?', state.watch)
-        : undefined
+      const row =
+        state && this.tables.has('watch_sockets')
+          ? this.store.row('SELECT scope, descriptor FROM watch_sockets WHERE id = ?', state.watch)
+          : undefined
       if (!state || !row) return undefined
       const watcher = {
         state,
@@ -3792,11 +3853,12 @@ ${input.request_id}`
     private forgetWatcher(socket: WebSocket): void {
       this.watchers.delete(socket)
       const state = socket.deserializeAttachment() as Watch | null
-      if (state?.watch)
+      if (state?.watch && this.tables.has('watch_sockets'))
         this.ctx.storage.sql.exec('DELETE FROM watch_sockets WHERE id = ?', state.watch)
     }
 
     private restoreWatchers(): void {
+      if (!this.tables.has('watch_sockets')) return
       const live = this.ctx
         .getWebSockets(watchTag)
         .map((socket) => (socket.deserializeAttachment() as Watch | null)?.watch)
@@ -3806,7 +3868,8 @@ ${input.request_id}`
           'DELETE FROM watch_sockets WHERE id NOT IN (SELECT value FROM json_each(?))',
           JSON.stringify(live),
         )
-      else this.ctx.storage.sql.exec('DELETE FROM watch_sockets')
+      else if (this.store.row('SELECT 1 FROM watch_sockets LIMIT 1'))
+        this.ctx.storage.sql.exec('DELETE FROM watch_sockets')
     }
 
     private watching(): { socket: WebSocket; watcher: Watcher }[] {
@@ -4537,13 +4600,14 @@ ${input.request_id}`
         if (runtime !== keep && (runtime.memoryBytes > budget || runtime.mcpUnavailable.length))
           this.retire(scope, runtime)
       }
+      if (!this.modelHeadsLive.size) {
+        this.modelChains.clear()
+        this.modelChainsSlotted.clear()
+      }
       if (this.linger !== undefined) clearTimeout(this.linger)
       this.linger = undefined
-      if (
-        !warmed &&
-        ![...this.residents()].some(([, runtime]) => runtime.remote || runtime.connected)
-      )
-        return
+      const residents = [...this.residents()]
+      if (!warmed && !residents.length) return
       this.linger = setTimeout(
         () => {
           this.linger = undefined
@@ -4663,10 +4727,23 @@ ${input.request_id}`
       for (const scope of this.spares.keys()) this.dropSpare(scope)
       for (const parked of this.handshakes.values()) this.discard(parked)
       this.handshakes.clear()
-      for (const [scope, runtime] of this.residents()) {
-        if (runtime.remote) this.retire(scope, runtime)
-        else runtime.releaseConnections()
+      for (const [scope, runtime] of this.residents()) this.retire(scope, runtime)
+      if (!this.modelHeadsLive.size) {
+        this.modelChains.clear()
+        this.modelChainsSlotted.clear()
       }
+      this.directoryBodies.clear()
+      this.metadata.reset()
+      if (
+        !this.pumping &&
+        this.queueKnownEmpty() &&
+        !this.eventHub.listening() &&
+        this.ctx.getWebSockets(watchTag).length === 0
+      )
+        this.eventHub = EventHub.create(
+          () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
+          () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
+        )
     }
 
     private retire(scope: string, runtime: AgentRuntime.AgentRuntime): void {
@@ -4681,7 +4758,14 @@ ${input.request_id}`
         },
         () => {},
       )
-      void runtime.dispose().catch(() => {})
+      const previous = this.retiring
+      const disposing = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() =>
+        runtime.dispose().catch(() => {}),
+      )
+      this.retiring = disposing
+      void disposing.finally(() => {
+        if (this.retiring === disposing) this.retiring = undefined
+      })
     }
 
     private handsMode(scope: string, descriptor: SessionDescriptor): boolean {
@@ -4711,7 +4795,8 @@ ${input.request_id}`
       if (this.deleted) return
       const executor = this.connections.get(connection)?.executor
       if (executor) this.handSockets.delete(executor.socket)
-      this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
+      if (this.tables.has('hand_sockets'))
+        this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
       this.connections.delete(connection)
       this.handAuthority.delete(connection)
       this.handChecks.delete(connection)
@@ -4741,6 +4826,10 @@ ${input.request_id}`
       )
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
+      this.tables.clear()
+      this.modelChains.clear()
+      this.modelChainsSlotted.clear()
+      this.directoryBodies.clear()
       this.metadata.reset()
       setTimeout(() => this.ctx.abort('session deleted'), 0)
       return json({ deleted: true })
@@ -4822,6 +4911,9 @@ ${input.request_id}`
     }
 
     private prefetchModelHeads(): void {
+      const hasHeads = this.tables.has('model_heads')
+      const hasChain = this.tables.has('model_head_chain')
+      if (!hasHeads && !hasChain) return
       const stored: {
         body: Uint8Array<ArrayBuffer>
         chained: boolean
@@ -4829,27 +4921,31 @@ ${input.request_id}`
         id: string
         scope: string
       }[] = []
-      for (const row of this.ctx.storage.sql.exec<{
-        scope: string
-        id: string
-        dispatch: string
-        body: ArrayBuffer
-      }>('SELECT scope, id, dispatch, body FROM model_heads'))
-        stored.push({
-          body: new Uint8Array(row.body),
-          chained: false,
-          dispatch: row.dispatch,
-          id: row.id,
-          scope: row.scope,
-        })
-      const chains = new Map<string, Map<string, ModelChainNode>>()
-      const live = this.ctx.storage.sql
-        .exec<{
+      if (hasHeads) {
+        for (const row of this.ctx.storage.sql.exec<{
           scope: string
           id: string
           dispatch: string
-        }>('SELECT scope, id, dispatch FROM model_head_chain WHERE dispatch IS NOT NULL')
-        .toArray()
+          body: ArrayBuffer
+        }>('SELECT scope, id, dispatch, body FROM model_heads'))
+          stored.push({
+            body: new Uint8Array(row.body),
+            chained: false,
+            dispatch: row.dispatch,
+            id: row.id,
+            scope: row.scope,
+          })
+      }
+      const chains = new Map<string, Map<string, ModelChainNode>>()
+      const live = hasChain
+        ? this.ctx.storage.sql
+            .exec<{
+              scope: string
+              id: string
+              dispatch: string
+            }>('SELECT scope, id, dispatch FROM model_head_chain WHERE dispatch IS NOT NULL')
+            .toArray()
+        : []
       for (const head of live) {
         if (chains.has(head.scope)) continue
         const nodes = new Map<string, ModelChainNode>()
@@ -4947,15 +5043,19 @@ ${input.request_id}`
 
     private releaseModelHead(scope: string, id: string, chained: boolean): void {
       if (!chained) {
-        this.ctx.storage.sql.exec('DELETE FROM model_heads WHERE scope = ? AND id = ?', scope, id)
+        if (this.tables.has('model_heads'))
+          this.ctx.storage.sql.exec('DELETE FROM model_heads WHERE scope = ? AND id = ?', scope, id)
         return
       }
-      this.ctx.storage.sql.exec(
-        'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
-        scope,
-        id,
-      )
-      this.modelHeadsLive.set(scope, (this.modelHeadsLive.get(scope) ?? 1) - 1)
+      if (this.tables.has('model_head_chain'))
+        this.ctx.storage.sql.exec(
+          'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
+          scope,
+          id,
+        )
+      const remaining = Math.max(0, (this.modelHeadsLive.get(scope) ?? 1) - 1)
+      if (remaining === 0) this.modelHeadsLive.delete(scope)
+      else this.modelHeadsLive.set(scope, remaining)
     }
 
     private writeModelHead(
@@ -4978,6 +5078,7 @@ ${input.request_id}`
         this.modelChains.delete(scope)
         return undefined
       }
+      this.ensureTable('model_head_chain')
       if (slot === null) this.modelChainsSlotted.delete(scope)
       else if (!this.modelChainsSlotted.has(scope)) {
         this.ctx.storage.sql.exec('DELETE FROM model_head_chain WHERE scope = ?', scope)
@@ -5120,6 +5221,10 @@ ${input.request_id}`
 
     private nap(): void {
       if (this.remoteCalls) return
+      if (!this.modelHeadsLive.size) {
+        this.modelChains.clear()
+        this.modelChainsSlotted.clear()
+      }
       this.handoff?.doze()
       this.wake()
     }
@@ -5149,28 +5254,31 @@ ${input.request_id}`
       const found = this.lifecycle(scope)
       let current = found.instance
       if (!current) {
-        current = AgentRuntime.instantiate(wasm, this.store, {
-          gate_log: true,
-          log_restarts: pumpResets,
-          log_retained_turns: options.retainedTurns,
-          memory_budget:
-            this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
-              ? valueLimit
-              : policy(this.env.OBJECT_MEMORY_BUDGET_BYTES, 'OBJECT_MEMORY_BUDGET_BYTES'),
-          blobs: this.blobs,
-          published: (events, bytes) => this.published(scope, events, bytes),
-          live: (events) => this.lived(scope, events),
-          resume: true,
-          wake: () => this.eventHub.notify(),
-          ...(this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
-            ? {}
-            : {
-                websocket_message_bytes_max: policy(
-                  this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX,
-                  'MODEL_WEBSOCKET_MESSAGE_BYTES_MAX',
-                ),
-              }),
-        })
+        const ready = this.retiring ?? Promise.resolve()
+        current = ready.then(() =>
+          AgentRuntime.instantiate(wasm, this.store, {
+            gate_log: true,
+            log_restarts: pumpResets,
+            log_retained_turns: options.retainedTurns,
+            memory_budget:
+              this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
+                ? valueLimit
+                : policy(this.env.OBJECT_MEMORY_BUDGET_BYTES, 'OBJECT_MEMORY_BUDGET_BYTES'),
+            blobs: this.blobs,
+            published: (events, bytes) => this.published(scope, events, bytes),
+            live: (events) => this.lived(scope, events),
+            resume: true,
+            wake: () => this.eventHub.notify(),
+            ...(this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
+              ? {}
+              : {
+                  websocket_message_bytes_max: policy(
+                    this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX,
+                    'MODEL_WEBSOCKET_MESSAGE_BYTES_MAX',
+                  ),
+                }),
+          }),
+        )
         const created = current
         found.instance = created
         void created.catch(() => this.dropInstance(scope, created))
@@ -5449,10 +5557,9 @@ ${input.request_id}`
       const resident = this.opened(scope)?.runtime
       const current = resident ? await resident.catch(() => undefined) : undefined
       if (current?.reusable) return await current.subagents.agents()
-      const stored = this.store.row(
-        'SELECT body FROM subagent_directories WHERE scope = ?',
-        scope,
-      )?.body
+      const stored = this.tables.has('subagent_directories')
+        ? this.store.row('SELECT body FROM subagent_directories WHERE scope = ?', scope)?.body
+        : undefined
       if (typeof stored === 'string' && !this.metadata.first('background:'))
         return JSON.parse(stored) as Contracts.AgentDirectoryEntry[]
       const epoch = this.directoryEpoch
@@ -5468,7 +5575,8 @@ ${input.request_id}`
     }
 
     private changed(scope: string): number {
-      this.ctx.storage.sql.exec('DELETE FROM subagent_directories WHERE scope = ?', scope)
+      if (this.tables.has('subagent_directories'))
+        this.ctx.storage.sql.exec('DELETE FROM subagent_directories WHERE scope = ?', scope)
       this.directoryBodies.delete(scope)
       return ++this.directoryEpoch
     }
@@ -5481,6 +5589,7 @@ ${input.request_id}`
       if (!entries || epoch !== this.directoryEpoch || this.metadata.first('background:')) return
       const body = JSON.stringify(entries)
       if (this.directoryBodies.get(scope) === body) return
+      this.ensureTable('subagent_directories')
       this.ctx.storage.sql.exec(
         'INSERT INTO subagent_directories (scope, body) VALUES (?, ?) ON CONFLICT (scope) DO UPDATE SET body = excluded.body WHERE body IS NOT excluded.body',
         scope,
