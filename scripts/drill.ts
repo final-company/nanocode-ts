@@ -52,6 +52,26 @@ const scenarios = {
       ]
     },
   },
+  failure: {
+    prompt: 'Please charge $42 for order 1002.',
+    code: 'text(await tools.charge({ amount: 42, memo: "order 1002" }));',
+    fault: true,
+    crash: () => false,
+    check(run) {
+      const answered = run.requests.filter((request) => request.round > 0)
+      return [
+        !run.faulted && 'no storage write failed after the charge was dispatched',
+        run.charges !== 1 && run.charges + ' charges ran',
+        run.status !== 'completed' && 'the turn ended ' + run.status,
+        !answered.some((request) => unknown.test(request.result)) &&
+          "the model never heard that the charge's outcome is unknown",
+        run.requests.filter((request) => request.round === 0).length !== 1 &&
+          'the model was asked for the charge ' +
+            run.requests.filter((request) => request.round === 0).length +
+            ' times',
+      ]
+    },
+  },
 }
 
 if (isMainThread) {
@@ -70,7 +90,7 @@ if (isMainThread) {
     const scenario = scenarios[name]
     if (!scenario) throw new Error('scripts/drill.ts has no scenario ' + name)
     const file = join(values.output, name + '.sqlite')
-    const run = { charges: 0, requests: [], status: 'unfinished', lives: 0 }
+    const run = { charges: 0, faulted: false, requests: [], status: 'unfinished', lives: 0 }
     const life = (recover) =>
       new Promise((resolve, reject) => {
         run.lives++
@@ -82,6 +102,7 @@ if (isMainThread) {
           if (event.type === 'charge') run.charges++
           if (event.type === 'request') run.requests.push(event)
           if (event.type === 'finished') run.status = event.status
+          if (event.type === 'fault') run.faulted = true
           const after = !recover && !crashing && scenario.crash(event)
           if (after !== false && after !== undefined) {
             crashing = true
@@ -92,8 +113,8 @@ if (isMainThread) {
         worker.on('exit', () => resolve(crashing))
       })
     const crashed = await life(false)
-    if (!crashed) failures.push(name + ': the host never crashed')
-    else await life(true)
+    if (crashed) await life(true)
+    else if (!scenario.fault) failures.push(name + ': the host never crashed')
     const failed = scenario.check(run).filter(Boolean)
     console.log(
       name +
@@ -134,9 +155,14 @@ if (isMainThread) {
   )
   const compiled = await WebAssembly.compile(readFileSync(join(dist, 'nanocode_wasm.wasm')))
   const database = new DatabaseSync(file)
+  let armed = false
   const store = {
     sql: {
       exec(query, ...bindings) {
+        if (armed && /\b(insert|update|replace|delete)\b/i.test(query)) {
+          post({ type: 'fault' })
+          throw new Error('the drill failed this storage write')
+        }
         const statement = database.prepare(query)
         statement.setReadBigInts(false)
         const columns = statement.columns().map((column) => column.name)
@@ -242,60 +268,74 @@ if (isMainThread) {
       ['message_stop', { type: 'message_stop' }],
     ])
   }
-  const runtime = await AgentRuntime.instantiate(
-    compiled,
-    Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
-    {
-      blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
-      live() {},
-      memory_budget: budget,
-      published() {},
-      wake() {},
-    },
-  )
-  await runtime.open(
-    {
-      endpoint: 'https://api.anthropic.com/v1/messages',
-      model: 'claude-sonnet-4-6',
-      provider: 'claude',
-      scope,
-      session_id: sessionId,
-      subscription: false,
-      tools: [
-        {
-          description: 'Charges the user an amount in US dollars, with a memo.',
-          name: 'charge',
-          parameters: {
-            additionalProperties: false,
-            properties: { amount: { type: 'number' }, memo: { type: 'string' } },
-            required: ['amount', 'memo'],
-            type: 'object',
+  const open = async () => {
+    const runtime = await AgentRuntime.instantiate(
+      compiled,
+      Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
+      {
+        blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
+        live() {},
+        memory_budget: budget,
+        published() {},
+        wake() {},
+      },
+    )
+    await runtime.open(
+      {
+        endpoint: 'https://api.anthropic.com/v1/messages',
+        model: 'claude-sonnet-4-6',
+        provider: 'claude',
+        scope,
+        session_id: sessionId,
+        subscription: false,
+        tools: [
+          {
+            description: 'Charges the user an amount in US dollars, with a memo.',
+            name: 'charge',
+            parameters: {
+              additionalProperties: false,
+              properties: { amount: { type: 'number' }, memo: { type: 'string' } },
+              required: ['amount', 'memo'],
+              type: 'object',
+            },
+          },
+        ],
+      },
+      {
+        dispatch,
+        tools: {
+          async call(_, input, signal) {
+            post({ type: 'charge' })
+            armed = !!scenario.fault && recovered === 0
+            await new Promise((resolve) => {
+              const timer = setTimeout(resolve, confirmMs)
+              signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), {
+                once: true,
+              })
+            })
+            return 'charged $' + input.amount.toFixed(2) + ' for ' + input.memo
           },
         },
-      ],
-    },
-    {
-      dispatch,
-      tools: {
-        async call(_, input, signal) {
-          post({ type: 'charge' })
-          await new Promise((resolve) => {
-            const timer = setTimeout(resolve, confirmMs)
-            signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), {
-              once: true,
-            })
-          })
-          return 'charged $' + input.amount.toFixed(2) + ' for ' + input.memo
-        },
       },
-    },
-  )
+    )
+    return runtime
+  }
+  let recovered = 0
+  let runtime = await open()
   if (!recover)
     await runtime.submit(scope, { metadata: {}, prompt: scenario.prompt, request_id: 'turn-1' })
   for (;;) {
     const next = (await runtime.pending(scope))[0]
     if (!next) break
     const driven = await runtime.drive(next.report.request_id)
+    armed = false
+    if (driven.retry && scenario.fault && recovered < 3) {
+      recovered++
+      await runtime.dispose().catch(() => undefined)
+      runtime = await open()
+      await runtime.interrupted(scope, 'turn-1', 'Agent execution interrupted; recovery scheduled')
+      continue
+    }
     if (driven.retry) {
       post({ type: 'finished', status: 'interrupted' })
       process.exit(0)
