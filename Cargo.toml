@@ -18,7 +18,7 @@ bench = false
 [features]
 default = ["full"]
 agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-code-mode", "dep:nanocode-http", "dep:nanocode-sync"]
-full = ["agents"]
+full = ["agents", "nanocode/subagents"]
 heap-count = ["agents"]
 
 [dependencies]
