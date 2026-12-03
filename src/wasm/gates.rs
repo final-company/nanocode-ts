@@ -102,12 +102,13 @@ pub struct Gates {
 
 thread_local! {
     static AT_RISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>);
+pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>, bool);
 
 pub(crate) fn save() -> Saved {
     let saved = (
@@ -115,10 +116,12 @@ pub(crate) fn save() -> Saved {
         SOLE.get(),
         STORE.with(|v| v.borrow_mut().take()),
         AT_RISK.get(),
+        PINS.get(),
     );
     SHARDED.set(false);
     SOLE.set(false);
     AT_RISK.set(None);
+    PINS.set(false);
     saved
 }
 
@@ -127,10 +130,15 @@ pub(crate) fn restore(saved: Saved) {
     SOLE.set(saved.1);
     STORE.with(|v| *v.borrow_mut() = saved.2);
     AT_RISK.set(saved.3);
+    PINS.set(saved.4);
 }
 
 pub fn configure_at_risk(max: Option<u64>) {
     AT_RISK.set(max);
+}
+
+pub fn configure_pins(pins: bool) {
+    PINS.set(pins);
 }
 
 pub fn configure_shard(sharded: bool) {
@@ -191,7 +199,7 @@ impl Gates {
             .iter()
             .fold(Effects::builtin(), |e, name| e.declare(*name, EffectClass::None));
         let tools = Arc::new(HostTools(Atom::new(effects)));
-        let facts = Arc::new(GateFacts::new(GateConfig {
+        let facts = GateFacts::new(GateConfig {
             store: store().await?,
             policy: Policy {
                 codec: Codec::Zstd {
@@ -205,7 +213,12 @@ impl Gates {
             extract: Arc::clone(&extract) as Arc<dyn Extract>,
             tools: Arc::clone(&tools) as Arc<dyn Tools>,
             workspace: None,
-        }));
+        });
+        let facts = Arc::new(if PINS.get() {
+            facts.pin_model_boundaries()
+        } else {
+            facts
+        });
         let log = facts.log(session_id);
         Ok(Self {
             extract,
@@ -241,12 +254,16 @@ impl Gates {
 
     pub async fn open(&self, session_id: &str) -> Result<(), StoreError> {
         let turns = match crate::resume::take_resumed() {
-            Some(live) => {
+            Some((resumable, recovered)) => {
                 self.log
-                    .task_resumed(live, Vec::new(), Vec::new())
+                    .task_resumable(resumable)
                     .await
                     .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
-                GateLog::open_resumed(Arc::clone(&self.log), session_id)?
+                if recovered {
+                    GateLog::open(Arc::clone(&self.log), session_id).await?
+                } else {
+                    GateLog::open_resumed(Arc::clone(&self.log), session_id)?
+                }
             }
             None => GateLog::open(Arc::clone(&self.log), session_id).await?,
         };

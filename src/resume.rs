@@ -7,11 +7,11 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    claude::durability::{Resumed, resumed, spliced_session},
+    claude::durability::{Resumed, recovered, spliced_session},
     gates::{
-        GateSession, Policy, Tools, Window,
+        GateSession, Policy, Resumable, Tools, Window,
         log::{
-            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, LiveContext, Session, SqlGates,
+            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, Session, SqlGates,
             ThinkingRetention,
         },
     },
@@ -211,7 +211,16 @@ fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, S
         prompt,
     ))??;
     if matches!(result, Resumed::Rendered { .. }) {
-        RESUMED.with_borrow_mut(|cached| *cached = Some(live));
+        RESUMED.with_borrow_mut(|cached| {
+            *cached = Some((
+                Resumable {
+                    live,
+                    templates: Vec::new(),
+                    chunks: Vec::new(),
+                },
+                false,
+            ));
+        });
     }
     Ok(result)
 }
@@ -227,7 +236,7 @@ fn full(request: Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, St
             effects.insert(tool.name, effect);
         }
     }
-    ready(resumed(
+    let (result, resumable) = ready(recovered(
         store,
         Session::new(request.session_id),
         policy,
@@ -236,7 +245,11 @@ fn full(request: Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, St
         names,
         &request.request_id,
         prompt,
-    ))?
+    ))??;
+    if let Some(resumable) = resumable {
+        RESUMED.with_borrow_mut(|cached| *cached = Some((resumable, true)));
+    }
+    Ok(result)
 }
 
 fn render(request: Request) -> Result<Outcome, String> {
@@ -271,10 +284,10 @@ fn render(request: Request) -> Result<Outcome, String> {
 
 thread_local! {
     static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    static RESUMED: std::cell::RefCell<Option<LiveContext>> = const { std::cell::RefCell::new(None) };
+    static RESUMED: std::cell::RefCell<Option<(Resumable, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (Vec<u8>, Option<LiveContext>);
+pub(crate) type Saved = (Vec<u8>, Option<(Resumable, bool)>);
 
 pub(crate) fn save() -> Saved {
     (
@@ -288,7 +301,7 @@ pub(crate) fn restore(saved: Saved) {
     RESUMED.with_borrow_mut(|cached| *cached = saved.1);
 }
 
-pub fn take_resumed() -> Option<LiveContext> {
+pub fn take_resumed() -> Option<(Resumable, bool)> {
     RESUMED.with_borrow_mut(|cached| cached.take())
 }
 

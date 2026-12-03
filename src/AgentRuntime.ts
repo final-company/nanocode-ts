@@ -2430,6 +2430,7 @@ async function configure(
     sql.value_limit !== undefined ||
     options.gate_log !== undefined ||
     options.log_at_risk !== undefined ||
+    options.log_model_boundaries !== undefined ||
     options.gate_shard !== undefined ||
     options.live === undefined ||
     options.log_restarts !== undefined ||
@@ -2449,6 +2450,7 @@ async function configure(
       gate_shard: options.gate_shard !== undefined,
       live: options.live !== undefined,
       memory_budget: options.memory_budget,
+      model_boundaries: options.log_model_boundaries,
       published: options.published !== undefined,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,

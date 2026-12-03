@@ -1790,3 +1790,26 @@ With 12 s calls the base path re-armed its watchdog alarm about three times a tu
 Still open: rows written stay 1 per turn above the base path on OneLog in memory (the flush before a turn's second call) and 2 above on the gate log (both model outputs are gated; the reply gate already covers the last one, so gating only outputs that call tools would make it 1). The cold path is 121 to 218 ms, above 100 ms, because the cold open reads the log back to the last compaction; a resumed open for a recovered turn would remove those reads. Neither is in this package: both are in nanocode.
 
 Checks: `npm run check:types`, `npm run build:ts`, the main module built against nanocode a990e00a8 (sha256 134e755f), `node scripts/drill.ts` on it (7 of 7: charge, waiting, failure, handoff-crash, handoff-restart, handoff-double and handoff-worker-dies each ran one charge and completed the turn) and `scripts/measure-reopen.ts` (reopen growth 1.02x, turn max 23.3 MiB of 32.0).
+
+## 2026-12-03: pin nanocode 43ac6fc54: model-boundary pins replace at-risk gating for the handoff, and the resume path caches the whole Resumable
+
+`sdk-revision.json` moves from c6875970c to 43ac6fc54, which adds `GateFacts::pin_model_boundaries` (one AtRisk gate before a model call that follows a tool round, none for a turn's first call; 9d007360c), `claude::durability::resumed` rendering a turn suspended at a model request, and `recovered()` with `GateFactLog::task_resumable` (43ac6fc54). No `Cargo.lock` entry changes.
+
+- `HostOptions.log_model_boundaries` reaches `configure` as `model_boundaries` and turns the pin on for gate-log sessions; it is saved and restored with the other gate-log thread locals. Off by default, so a host that does not ask writes what it wrote before. A host that hands model calls off sets it instead of `log_at_risk: 0` (which stays as an option): the log then ends at the request the turn is about to send, so an object evicted while that request is in flight renders it again byte for byte, and the tool result is durable, so the tool does not run again after a cold recovery.
+- The resume path's full render calls `recovered()` and caches the whole `Resumable` (live context, templates and chunks), so the open after it reads no template or chunk rows. A Resumable from the full render opens its gate log with `GateLog::open`: `GateLog::open_resumed` starts with no turns, which is right for the lean path's new turn but made a recovered running turn read back as completed (`submit` answered `existing` / `completed`, nothing re-sent the request). The lean path keeps `open_resumed`.
+
+Measured with `node output/handoff/run.ts --lane mem --bare 1 --gates 1` (ignored `output/handoff/`) on a hosted Hand (x86_64, 4 CPUs), workerd 1.20261120.1, local disk: a bare Durable Object driving AgentRuntime on the gate log with the handoff and the pin, history built with an instant mock, then 10 in-memory turns, 10 cold turns (the object evicted before every delivery, two deliveries a turn) and 3 turns with 30 s model calls (workerd hibernated the object 10 s into every wait). One run per size, p50 (p95) per turn, this commit's module.
+
+| gate log + handoff + pin | 200 turns | 1,000 turns | 6,400 turns |
+| --- | --- | --- | --- |
+| DO active ms, in memory | 25 (30) | 15 (24) | 17 (112) |
+| DO active ms, cold | 89 (117) | 138 (156) | 116 (142) |
+| DO active ms, 30 s calls | 135 (218) of 60.6 s | 150 (151) of 60.6 s | 150 (171) of 60.4 s |
+| rows written | 2 | 2 | 2 |
+| rows read, cold turn | 921 | 1,929 | 1,685 |
+
+The base path on the gate log writes 1 row a turn and holds the call (24,308 ms active of a 24.3 s turn with 12 s calls). With `log_at_risk: 0` the handoff wrote 3 rows a turn and reran the effect-free tool once per cold recovery; with the pin it writes 2 and reruns none. Every lane made exactly two provider calls a turn (12,858 at 6,400 turns), no request body reached the provider twice, and every timed turn completed.
+
+Where a cold delivery goes: with 5 turns of history a cold turn took 45 ms (two deliveries), on nanocode_wasm.wasm and on nanocode_wasm_gates.wasm alike (85 and 89 ms at 200 turns), so the module's size is not the cost once the isolate holds it. The rest grows with the rows the open reads: the live window since the last compaction, about 0.05 ms a row here, bounded by the compaction cycle (about 550 turns of this workload), which is why 6,400 turns read fewer rows than 1,000. Rendering the suspended request first with `recovered()` matched the handed-off request's digest on 20 of 20 cold deliveries, but `GateLog::open` still visits the facts, so the cold turn read more (1,327 and 2,839 rows at 200 and 1,000 turns) and took longer (106 and 236 ms); the handoff host does not use it. A cold open that reads nothing needs a gate log that builds its turn state from the Resumable.
+
+Checks: `npm run check:types`, `npm run build:ts`, the main module built against nanocode 43ac6fc54 (sha256 900452b1), `node scripts/drill.ts` on it (7 of 7, each one charge and a completed turn), `scripts/measure-reopen.ts` (reopen growth 1.03x, turn max 23.9 MiB of 32.0).

@@ -676,6 +676,8 @@ enum Command {
         #[serde(default)]
         memory_budget: Option<u64>,
         #[serde(default)]
+        model_boundaries: bool,
+        #[serde(default)]
         published: Option<bool>,
         #[serde(default)]
         restarts: Option<u64>,
@@ -2897,6 +2899,7 @@ fn execute(command: Command) -> Executed {
             gate_shard,
             live,
             memory_budget,
+            model_boundaries,
             published,
             restarts,
             retain_finished,
@@ -2910,6 +2913,7 @@ fn execute(command: Command) -> Executed {
             BLOB_THRESHOLD.set(blob_threshold);
             GATE_LOG.set(gate_log);
             gates::configure_at_risk(at_risk);
+            gates::configure_pins(model_boundaries);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
             store::configure_pg(gate_log && !gate_shard && !sole_writer);

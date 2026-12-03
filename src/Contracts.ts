@@ -554,6 +554,7 @@ export type HostOptions = {
   gate_log?: boolean
   gate_shard?: GateShardHost
   log_at_risk?: number
+  log_model_boundaries?: boolean
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number
