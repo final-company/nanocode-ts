@@ -765,6 +765,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
       () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
     )
+    private leased?: number
     private retiring?: Promise<void>
     private readonly tables = new Set<string>()
     private readonly modelDiagnostics: { scope: string; value: unknown }[] = []
@@ -2059,7 +2060,8 @@ ${input.request_id}`
           sessionId = this.sessionId(scope!, descriptor.session_id, () => {
             preparationRequired = true
           })
-          Lease.take(this.metadata)
+          if (this.leased === undefined || Lease.current(this.metadata) !== this.leased)
+            this.leased = Lease.take(this.metadata)
         })
         if (next) active = next.report.request_id
         if (next?.report.status === 'running') this.counts.recoveries++
