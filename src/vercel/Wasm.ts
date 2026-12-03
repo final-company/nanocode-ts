@@ -2,10 +2,16 @@ import * as fs from 'node:fs/promises'
 
 const key = Symbol.for('nanocode-ts//vercel//module')
 
+const gatesKey = Symbol.for('nanocode-ts//vercel//gates')
+
 const pshKey = Symbol.for('nanocode-ts//vercel//psh')
 
 export function load(): Promise<WebAssembly.Module> {
   return shared(key, '../nanocode_wasm.wasm')
+}
+
+export function gates(): Promise<WebAssembly.Module> {
+  return shared(gatesKey, '../nanocode_wasm_gates.wasm')
 }
 
 export function psh(): Promise<WebAssembly.Module> {

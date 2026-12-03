@@ -387,6 +387,7 @@ export declare namespace replicas {
 export function create(ctx: DriveContext, options: create.Options = {}): Journal {
   const durability = options.durability ?? 'on'
   const batchMs = durability === 'on' ? (options.batchMs ?? defaultBatchMs) : 0
+  const markSettled = options.markSettled ?? true
   const { replayed, replica } = open(ctx.state(), options.replicas)
   const sql = replica.sql
   const retained = replica.retained
@@ -517,7 +518,8 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
         if (settles && !settled) queue.unshift(...taking.filter((entry) => entry.settle))
 
         try {
-          if (transactions.length || settled) await commit(transactions, placed, settled)
+          if (transactions.length || (settled && (markSettled || placed.length)))
+            await commit(transactions, placed, settled)
         } catch (error) {
           failure = { error }
           queued = 0
@@ -570,6 +572,8 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
         rows = sql.run(statements, access)
         wrote = sql.version() !== before
       } catch (error) {
+        if (access === 'read' && durability === 'strict' && !flushing && queue.length === 0)
+          throw error
         return Promise.reject(error)
       }
 
@@ -585,6 +589,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       if (wrote) stats.transactions++
       else stats.reads++
       if (!wrote && durability !== 'strict') return Promise.resolve(rows)
+      if (!wrote && !flushing && queue.length === 0) return rows
 
       const durable = enqueue(
         wrote
@@ -602,6 +607,7 @@ export declare namespace create {
   type Options = {
     batchMs?: number | undefined
     durability?: Durability | undefined
+    markSettled?: boolean | undefined
     replicas?: Replicas | undefined
   }
 }

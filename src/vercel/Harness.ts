@@ -119,6 +119,7 @@ export type Session = {
   max_tokens?: number
   service_tier?: Contracts.ServiceTier
   payer?: Contracts.Payer
+  gates?: { retained_turns: number }
 }
 
 export type Thinking = Contracts.Thinking
@@ -175,10 +176,10 @@ export function create(options: create.Options = {}): Harness {
     name: tool.name,
     description: tool.description,
     parameters: tool.inputSchema as Record<string, unknown>,
+    ...(tool.replay === 'safe' ? { effect: 'idempotent' as const } : {}),
   }))
   const dispatch = options.dispatch ?? Gateway.dispatch()
   const gateway = options.endpoint ? options.gateway : 'vercel'
-  const module = options.module ?? Wasm.load
   const durability = options.durability ?? 'on'
   const owner = Symbol(options.name ?? 'nanocode')
 
@@ -235,23 +236,34 @@ export function create(options: create.Options = {}): Harness {
     const reused = retains ? warm : undefined
     const bound: Bound = reused?.bound ?? { counts, ctx, journal, publish: () => undefined }
     Object.assign(bound, { counts, ctx, journal, publish: publisher(ctx) })
+    const gates = session.gates
+      ? { retained_turns: options.gateLog?.retainedTurns ?? session.gates.retained_turns }
+      : undefined
     const sql: Contracts.SqlHost = {
+      ...(gates ? { sole_writer: true } : {}),
       transaction: (kind, operation, statements, access) =>
         bound.journal.transaction(kind, operation, statements, access),
     }
     const runtime =
       reused?.runtime ??
-      (await AgentRuntime.instantiate(await module(), sql, {
-        published: (events) => {
-          for (const logged of events) {
-            const call = modelCall(logged)
-            if (!call) continue
-            bound.counts.models.push(call)
-            bound.ctx.live({ type: 'usage', ...call } as never)
-          }
-          bound.publish(events)
+      (await AgentRuntime.instantiate(
+        await (options.module ?? (gates && options.codeMode === false ? Wasm.gates : Wasm.load))(),
+        sql,
+        {
+          ...(gates
+            ? { gate_log: true, log_retained_turns: gates.retained_turns, resume: true }
+            : {}),
+          published: (events) => {
+            for (const logged of events) {
+              const call = modelCall(logged)
+              if (!call) continue
+              bound.counts.models.push(call)
+              bound.ctx.live({ type: 'usage', ...call } as never)
+            }
+            bound.publish(events)
+          },
         },
-      }))
+      ))
     const configuredFetch = options.sessionFetch?.(ctx.runId) ?? options.fetch
     const githubToken = options.github?.token
     const cellFetch = GitHub.wrap(Egress.guard(configuredFetch), {
@@ -390,7 +402,10 @@ export function create(options: create.Options = {}): Harness {
               tools: {
                 call: (name, input, signal, { call_id }) => {
                   bound.counts.tool_calls++
-                  return callTool(bound.ctx, bound.journal, tools, name, input, signal, call_id)
+                  return callTool(bound.ctx, bound.journal, tools, name, input, signal, {
+                    callId: call_id,
+                    gates: gates !== undefined,
+                  })
                 },
               },
             },
@@ -543,9 +558,37 @@ export function create(options: create.Options = {}): Harness {
         })
         return
       }
+      const chosen = (
+        ctx.config as
+          | {
+              nanocode?: {
+                provider?: Contracts.ModelProvider
+                model?: string
+                thinking?: Contracts.Thinking
+                max_tokens?: number
+                service_tier?: Contracts.ServiceTier
+                payer?: Contracts.Payer
+              }
+            }
+          | undefined
+      )?.nanocode
+      const provider = chosen?.provider ?? options.provider ?? 'claude'
+      const model = chosen?.provider ? chosen.model : options.model
+      const thinking = chosen?.provider ? chosen.thinking : options.thinking
+      const max_tokens = chosen?.provider ? chosen.max_tokens : undefined
+      const service_tier = chosen?.provider ? chosen.service_tier : undefined
+      const payer = chosen?.provider ? chosen.payer : undefined
+      const gates = ctx.isMemoized(sessionKey)
+        ? (ctx.state().effects.get(sessionKey)?.output as Session | undefined)?.gates
+        : options.gateLog &&
+            provider === 'claude' &&
+            typeof (ctx.config as { hand?: unknown } | undefined)?.hand !== 'string'
+          ? { retained_turns: options.gateLog.retainedTurns }
+          : undefined
       const journal = Journal.create(ctx, {
         batchMs: options.batchMs,
-        durability,
+        durability: gates ? 'strict' : durability,
+        ...(gates ? { markSettled: false } : {}),
         replicas: options.replicas,
       })
       const replay_ms = performance.now() - started
@@ -578,29 +621,18 @@ export function create(options: create.Options = {}): Harness {
               }
             : {}),
         })
+      const settle = async () => {
+        await journal.settle()
+        if (gates && !holdClosed(ctx.state()))
+          await ctx.effect(
+            settledKey(journal.batches),
+            { name: 'nanocode.settled', replay: 'safe', input: {} },
+            async () => true,
+          )
+      }
       let kept: Warm | undefined
       let ran = false
       try {
-        const chosen = (
-          ctx.config as
-            | {
-                nanocode?: {
-                  provider?: Contracts.ModelProvider
-                  model?: string
-                  thinking?: Contracts.Thinking
-                  max_tokens?: number
-                  service_tier?: Contracts.ServiceTier
-                  payer?: Contracts.Payer
-                }
-              }
-            | undefined
-        )?.nanocode
-        const provider = chosen?.provider ?? options.provider ?? 'claude'
-        const model = chosen?.provider ? chosen.model : options.model
-        const thinking = chosen?.provider ? chosen.thinking : options.thinking
-        const max_tokens = chosen?.provider ? chosen.max_tokens : undefined
-        const service_tier = chosen?.provider ? chosen.service_tier : undefined
-        const payer = chosen?.provider ? chosen.payer : undefined
         const derived = ctx.isMemoized(sessionKey) ? undefined : runSessionUuid(ctx.runId)
         const chosenSession: Session = {
           session_id: derived ?? Contracts.sessionUuid(),
@@ -610,6 +642,7 @@ export function create(options: create.Options = {}): Harness {
           ...(max_tokens ? { max_tokens } : {}),
           ...(service_tier ? { service_tier } : {}),
           ...(payer ? { payer } : {}),
+          ...(gates ? { gates } : {}),
         }
         const recording = ctx.effect(
           sessionKey,
@@ -636,7 +669,7 @@ export function create(options: create.Options = {}): Harness {
         const session = derived ? chosenSession : await recorded
         ran = true
         kept = await run(ctx, journal, session, counts, arrived, reusable, async () => {
-          await journal.settle()
+          await settle()
           ctx.live({ type: 'idle' })
           report('settled')
           served = true
@@ -652,7 +685,7 @@ export function create(options: create.Options = {}): Harness {
           throw ctx.signal.reason
         }
         if (served && waiting(ctx.state()).length === 0 && journal.idle) return
-        await journal.settle()
+        await settle()
         if (arrived && ctx.state().submissions.length === 0) return
         ctx.live({ type: 'idle' })
         outcome = 'settled'
@@ -683,6 +716,7 @@ export declare namespace create {
     endpoint?: string
     eventCoalesceMs?: number
     fetch?: typeof fetch
+    gateLog?: { retainedTurns: number }
     gateway?: 'vercel'
     github?: {
       token?(sessionId: string): string | null | undefined | Promise<string | null | undefined>
@@ -785,8 +819,17 @@ export function isIdle(state: SessionState, options: isIdle.Options): boolean {
     waiting(state).length === 0 &&
     (batches === 0 ||
       Journal.settled(state, { batches }) ||
-      state.effects.get(settledKey(batches))?.status === 'completed')
+      state.effects.get(settledKey(batches))?.status === 'completed' ||
+      ((state.effects.get(sessionKey)?.output as Session | undefined)?.gates !== undefined &&
+        holdClosed(state)))
   )
+}
+
+function holdClosed(state: SessionState): boolean {
+  for (let n = state.effectOrder.length - 1; n >= 0; n--)
+    if (state.effectOrder[n]!.name === 'nanocode.hold')
+      return state.effectOrder[n]!.status === 'completed'
+  return true
 }
 
 export declare namespace isIdle {
@@ -1046,10 +1089,13 @@ async function callTool(
   name: string,
   input: unknown,
   signal: AbortSignal,
-  callId: string,
+  options: { callId: string; gates: boolean },
 ): Promise<unknown> {
+  const { callId } = options
   const tool = tools.get(name)
   if (!tool) throw new Error(`no host tool is named ${name}`)
+  if (options.gates && tool.replay === 'safe')
+    return tool.execute(input, { ctx, progress: () => undefined, signal })
   try {
     if (tool.replay !== 'safe') await journal.durable()
     return await ctx.effect(
