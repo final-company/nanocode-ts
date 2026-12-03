@@ -1598,6 +1598,23 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
+          if (hostOptions.gate_log && sql.sole_writer) {
+            const checked = await sql.transaction('log', 'migrate_check', [
+              ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
+              ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'"],
+            ], 'read')
+            if (checked[0]?.length && !checked[1]?.length) {
+              const result = await internal.send('migrate_one_log', {
+                session_id: cold?.config?.session_id ?? '',
+              }) as Record<string, unknown>
+              if (result.verified) {
+                await sql.transaction('log', 'migrate_marker', [
+                  ["CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)"],
+                  ["INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))"],
+                ], 'write')
+              }
+            }
+          }
           if (cold) await internal.init(cold.config)
           state.cold = undefined
         } catch (error) {

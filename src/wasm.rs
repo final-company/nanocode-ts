@@ -659,6 +659,9 @@ enum Command {
     },
     #[cfg(feature = "full")]
     HandClosed {},
+    MigrateOneLog {
+        session_id: String,
+    },
     Configure {
         #[serde(default)]
         at_risk: Option<u64>,
@@ -2235,6 +2238,142 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
 }
 
+async fn migrate_onelog(session_id: String) -> Result<Value, String> {
+    use nanocode::gates::{
+        GateConfig, GateFacts, Messages, Policy, Window,
+        log::{AtRisk, Codec, ThinkingRetention},
+        migrate,
+    };
+    use nanocode_durability_core::{Fact, Marker};
+
+    let migrated = store::log_migrated().await.map_err(text)?;
+    let host: Arc<dyn nanocode_turnlog::LogHost> =
+        Arc::new(nanocode_turnlog::SqlLog::new(Arc::new(store::WorkerStore::log()), &migrated));
+    let adoption = nanocode_turnlog::adopt::read_all(
+        &host,
+        &session_id,
+        nanocode_turnlog::adopt::Reading::Below(u64::MAX),
+    )
+    .await
+    .map_err(text)?;
+    let (facts, source_turns, source_inputs, source_statuses): (Vec<_>, Vec<String>, u64, u64) =
+        adoption
+            .read(|fold| {
+                let facts: Vec<_> = fold.facts().map(|(seq, fact)| (seq, fact.clone())).collect();
+                let turns: Vec<String> = fold.turns().iter().map(|t| t.id.clone()).collect();
+                let inputs = facts
+                    .iter()
+                    .filter(|(_, f)| matches!(f, Fact::Input(_)))
+                    .count() as u64;
+                let statuses = facts
+                    .iter()
+                    .filter(|(_, f)| matches!(f, Fact::Marker(Marker::Status { .. })))
+                    .count() as u64;
+                (facts, turns, inputs, statuses)
+            })
+            .await;
+    if facts.is_empty() {
+        return Ok(json!({"migrated": false, "reason": "no facts"}));
+    }
+    let source_count = facts.len() as u64;
+    let tools_list = migrate::tool_names(&facts);
+    let digests: Vec<_> = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
+            _ => None,
+        })
+        .collect();
+    let blobs = if digests.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        adoption.blobs(&digests).await.map_err(text)?
+    };
+    let gate_store = gates::store().await.map_err(text)?;
+    let effects = gates::CODE_MODE_TOOLS
+        .iter()
+        .fold(nanocode_turnlog::Effects::builtin(), |e, name| {
+            e.declare(*name, nanocode_turnlog::EffectClass::None)
+        });
+    struct MigrationTools(nanocode_turnlog::Effects);
+    impl nanocode::gates::Tools for MigrationTools {
+        fn effect(&self, tool: &str) -> nanocode_turnlog::EffectClass {
+            self.0.of(tool)
+        }
+    }
+    let tools: Arc<dyn nanocode::gates::Tools> = Arc::new(MigrationTools(effects.clone()));
+    let result = migrate::migrate_facts(facts, blobs, Arc::clone(&gate_store), &session_id, tools)
+        .await
+        .map_err(text)?;
+    if result.gates == 0 {
+        return Err(format!(
+            "migration of session {session_id} wrote 0 gate records from {} facts",
+            result.facts
+        ));
+    }
+    let verify_extract: Arc<dyn nanocode::gates::Extract> =
+        Arc::new(Messages::new(tools_list));
+    let verify_tools: Arc<dyn nanocode::gates::Tools> =
+        Arc::new(MigrationTools(effects));
+    let verify_facts = Arc::new(GateFacts::new(GateConfig {
+        store: gate_store,
+        policy: Policy {
+            codec: Codec::Plain,
+            seen: Window::Turns(8),
+            at_risk: AtRisk { max: None },
+            thinking: ThinkingRetention::default(),
+        },
+        extract: verify_extract,
+        tools: verify_tools,
+        workspace: None,
+    }));
+    let verify_log = verify_facts.log(&session_id);
+    let (verified_count, verified_turns, verified_inputs, verified_statuses) = verify_log
+        .visit(|iter| {
+            let mut count = 0u64;
+            let mut turns: Vec<String> = Vec::new();
+            let mut inputs = 0u64;
+            let mut statuses = 0u64;
+            for fact in iter {
+                count += 1;
+                match fact {
+                    Fact::Input(input) => {
+                        inputs += 1;
+                        if !turns.iter().any(|t| *t == input.turn) {
+                            turns.push(input.turn.clone());
+                        }
+                    }
+                    Fact::Marker(Marker::Status { .. }) => statuses += 1,
+                    _ => {}
+                }
+            }
+            (count, turns, inputs, statuses)
+        })
+        .await
+        .map_err(text)?;
+    let verified = verified_count == source_count
+        && verified_inputs == source_inputs
+        && verified_statuses == source_statuses;
+    Ok(json!({
+        "migrated": true,
+        "verified": verified,
+        "facts": result.facts,
+        "gates": result.gates,
+        "source": {
+            "facts": source_count,
+            "turns": source_turns.len(),
+            "inputs": source_inputs,
+            "statuses": source_statuses,
+        },
+        "verified_counts": {
+            "facts": verified_count,
+            "turns": verified_turns.len(),
+            "inputs": verified_inputs,
+            "statuses": verified_statuses,
+        },
+    }))
+}
+
 async fn init(config: Value) -> Result<Value, String> {
     let config = match serde_json::from_value::<Configuration>(config) {
         Ok(config) => config,
@@ -2693,6 +2832,7 @@ fn execute(command: Command) -> Executed {
         Command::HandFrame { text } => executed(async move { hand::receive(&text) }),
         #[cfg(feature = "full")]
         Command::HandClosed {} => executed(hand::closed()),
+        Command::MigrateOneLog { session_id } => executed(migrate_onelog(session_id)),
         Command::Configure {
             at_risk,
             blob_threshold,
