@@ -4,6 +4,7 @@ import * as FileSystem from './FileSystem.ts'
 import type * as GitHub from './GitHub.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
 import type * as Python from './Python.ts'
+import type * as Sqlite from './Sqlite.ts'
 import type * as Wasm from './Wasm.ts'
 import { decode, display, encode, parentOf, useCodec, type Codec } from './internal/Fs.ts'
 import * as Psh from './internal/Psh.ts'
@@ -19,6 +20,7 @@ import { openssl } from './internal/commands/openssl.ts'
 import { patch } from './internal/commands/patch.ts'
 import { pythonCommands } from './internal/commands/python.ts'
 import { sed } from './internal/commands/sed.ts'
+import { sqliteCommands } from './internal/commands/sqlite3.ts'
 import { systemCommands } from './internal/commands/system.ts'
 import { textCommands } from './internal/commands/text.ts'
 import { wasmCommands, wasmHost } from './internal/commands/wasm.ts'
@@ -132,6 +134,7 @@ const builtinCommands: Record<string, Command.Handler> = {
   ...gitCommands(),
   ...wasmCommands(),
   ...pythonCommands(),
+  ...sqliteCommands(),
   sed,
   awk,
   mawk: awk,
@@ -170,6 +173,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       ...builtinCommands,
       ...(options.github ? gitCommands(options.github) : {}),
       ...(options.wasm ? wasmCommands(options.wasm) : {}),
+      ...(options.sqlite ? sqliteCommands(options.sqlite) : {}),
       ...(options.python
         ? pythonCommands(options.python, options.psh, {
             has: (name): boolean => commands.has(name) || Object.hasOwn(Shell.BUILTINS, name),
@@ -693,6 +697,7 @@ export declare namespace create {
     observe?: (event: Event) => void
     psh?: WebAssembly.Module | Promise<WebAssembly.Module>
     python?: Python.Options
+    sqlite?: Sqlite.Options
     wasm?: Wasm.Options
     webassembly?: boolean
   }

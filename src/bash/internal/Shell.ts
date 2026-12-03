@@ -4475,7 +4475,7 @@ export function missing(name: string): string {
   if (/^(python[23]?(\.\d+)?|pip3?|pytest|ipython)$/.test(name))
     return ' (Python is not available on this host)'
   if (
-    /^(sqlite3|psql|mysql|gcc|cc|clang|g\+\+|cargo|rustc|go|java|javac|ruby|perl|php|docker|sudo|apt|apt-get|brew)$/.test(
+    /^(psql|mysql|gcc|cc|clang|g\+\+|cargo|rustc|go|java|javac|ruby|perl|php|docker|sudo|apt|apt-get|brew)$/.test(
       name,
     )
   )
