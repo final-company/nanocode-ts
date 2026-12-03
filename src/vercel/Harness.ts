@@ -497,16 +497,14 @@ export function create(options: create.Options = {}): Harness {
       let applied: Contracts.Thinking | undefined
       const placed = new Set<string>()
       let read = waiting(ctx.state()).length > 0
-      let hinted = 0
       let seen = 0
-      unhint = ctx.onHint?.((hint) => {
-        if (hint.eventType === 'hook_received') hinted++
-      })
+      const hints = hintCounter()
+      unhint = ctx.onHint?.(hints.listener)
       held = journal.hold()
       for (;;) {
         if (read) read = false
-        else if (!unhint || hinted !== seen) {
-          seen = hinted
+        else if (!unhint || hints.count !== seen) {
+          seen = hints.count
           await ctx.refresh()
         }
         if (rotatedAway(ctx.state())) return undefined
@@ -1079,6 +1077,18 @@ async function rotate(
   }
   await ctx.refresh()
   await forward(sessions, ctx.state(), successor)
+}
+
+function hintCounter(): { readonly count: number; listener(hint: { eventType: string }): void } {
+  let count = 0
+  return {
+    get count() {
+      return count
+    },
+    listener(hint) {
+      if (hint.eventType === 'hook_received') count++
+    },
+  }
 }
 
 function rotatedAway(state: SessionState): boolean {
