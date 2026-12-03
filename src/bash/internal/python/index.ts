@@ -13,6 +13,9 @@ import * as Gemmi from './gemmi.ts'
 import * as Lxml from './lxml.ts'
 import * as PlaywrightPython from '../PlaywrightPython.ts'
 import * as Pytest from './pytest.ts'
+import * as ScipyCore from './scipy-core.ts'
+import * as ScipyNum from './scipy-num.ts'
+import * as ScipyStats from './scipy-stats.ts'
 import * as Shapely from './shapely.ts'
 
 export const sitePackages = '/usr/local/lib/python3.14/site-packages'
@@ -40,6 +43,13 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     name: 'playwright',
     summary: 'Embedded headless Playwright browser for Python',
     version: '1.52.0',
+  },
+  {
+    files: { ...ScipyCore.files, ...ScipyStats.files, ...ScipyNum.files },
+    name: 'scipy',
+    summary:
+      'Embedded numpy-backed SciPy core (stats, spatial, optimize, linalg, sparse, signal, integrate, interpolate, ndimage, special, io, fft, cluster)',
+    version: '1.14.1',
   },
   {
     aliases: ['pycryptodome', 'pycryptodomex'],

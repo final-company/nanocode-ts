@@ -42,7 +42,6 @@ const alternatives: Record<string, string> = {
 const nativePackages: Record<string, string> = {
   polars: 'polars',
   pyarrow: 'pyarrow',
-  scipy: 'scipy',
   sklearn: 'scikit-learn',
 }
 
