@@ -28,7 +28,7 @@ function reply(): Response {
 }
 
 test('an antigravity session opens without a workspace', async () => {
-  const host = Sql.open(':memory:')
+  const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
   const runtime = await AgentRuntime.instantiate(module, host, { published() {} })
   try {
     await runtime.open(
@@ -48,7 +48,7 @@ test('an antigravity session opens without a workspace', async () => {
 })
 
 test('an antigravity session with a workspace sends the antigravity host tools', async () => {
-  const host = Sql.open(':memory:')
+  const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
   const runtime = await AgentRuntime.instantiate(module, host, { published() {} })
   const bodies: string[] = []
   try {
