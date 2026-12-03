@@ -23,6 +23,17 @@ import { headerJson, json } from './internal/Http.ts'
 import * as Lease from './internal/Lease.ts'
 import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
+import * as SessionOptions from './internal/SessionOptions.ts'
+import {
+  codexOptions,
+  codexSwitches,
+  duration,
+  finishLevers,
+  modelBody,
+  policy,
+  raced,
+  workersAiModel,
+} from './internal/SessionOptions.ts'
 import * as PlanModels from '../client/Plans.ts'
 import * as Subagents from '../client/Subagents.ts'
 import type * as GateStore from './internal/GateStore.ts'
@@ -87,41 +98,9 @@ function instructionsText(value: unknown): boolean {
   return typeof value === 'string' && value.length <= 32_768
 }
 
-export const finishLevers = [
-  'brief_final',
-  'brief_finish',
-  'clearing_cache_floors',
-  'finish_ambiguity',
-  'finish_check',
-  'fold_finish',
-  'lean_cells',
-  'low_effort_rounds',
-  'omit_media_on_empty_cut',
-  'persist_finish',
-  'persistence_nudge',
-  'skip_finish_check',
-  'stop_at_target',
-  'tool_repair',
-] as const
-
-export const codexSwitches = [
-  'compact_instructions',
-  'lean_tool_arguments',
-  'lenient_patches',
-  'verification_requested',
-  'single_verification',
-] as const
+export { codexSwitches, finishLevers }
 
 export const codexLimits = ['context_window', 'max_output_tokens', 'min_wait_ms'] as const
-
-function codexOptions(descriptor: SessionDescriptor): Contracts.CodexOptions | undefined {
-  const options: Contracts.CodexOptions = {}
-  for (const name of codexSwitches) if (descriptor[name] === true) options[name] = true
-  if (descriptor.max_output_tokens !== undefined)
-    options.max_output_tokens = descriptor.max_output_tokens
-  if (descriptor.min_wait_ms !== undefined) options.min_wait_ms = descriptor.min_wait_ms
-  return Object.keys(options).length === 0 ? undefined : options
-}
 
 export const resultEfforts: readonly Contracts.Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
@@ -275,30 +254,6 @@ function sharedEnds(previous: Uint8Array, next: Uint8Array): [number, number] {
   return [prefix, suffix]
 }
 
-function modelBody(request: {
-  body: Uint8Array | ReadableStream<Uint8Array>
-  length: number
-}): Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> {
-  return request.body instanceof Uint8Array
-    ? (request.body as Uint8Array<ArrayBuffer>)
-    : request.body.pipeThrough(new FixedLengthStream(request.length))
-}
-
-async function collected(
-  stream: ReadableStream<Uint8Array>,
-  length: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  const body = new Uint8Array(length)
-  let at = 0
-  for await (const chunk of stream) {
-    if (at + chunk.byteLength > length) throw new Error('a model request body outgrew its length')
-    body.set(chunk, at)
-    at += chunk.byteLength
-  }
-  if (at !== length) throw new Error('a model request body ended before its length')
-  return body
-}
-
 async function bodyDigest(body: Uint8Array<ArrayBuffer>): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))]
     .map((byte) => byte.toString(16).padStart(2, '0'))
@@ -357,9 +312,6 @@ async function assetData(env: unknown): Promise<ArrayBuffer | undefined> {
   return response.arrayBuffer()
 }
 
-const workersAiModel = (model: string | undefined): boolean =>
-  model === 'glm-5.3' || (model?.startsWith('@cf/') ?? false)
-
 export type Principal = {
   account: string
   read_only?: boolean
@@ -396,14 +348,6 @@ type LegacyJob = {
   cancel_requested?: number
   first_seq?: number | null
   last_seq?: number | null
-}
-
-function withHand(
-  instructions: string | undefined,
-  hand: string | undefined,
-): { instructions?: string } {
-  const text = [instructions, hand].filter(Boolean).join('\n\n')
-  return text ? { instructions: text } : {}
 }
 
 type Binding = {
@@ -522,20 +466,6 @@ async function sessionFetch(
   }
 }
 
-function policy(value: string, name: string): number {
-  const number = Number(value)
-  if (!Number.isSafeInteger(number) || number <= 0)
-    throw new Error(`${name} must be a positive integer`)
-  return number
-}
-
-function duration(value: string, name: string): number {
-  const number = Number(value)
-  if (!Number.isSafeInteger(number) || number < 0)
-    throw new Error(`${name} must be a nonnegative integer`)
-  return number
-}
-
 const handName = (value: unknown): value is string =>
   typeof value === 'string' && Executor.idPattern.test(value)
 const decoder = new TextDecoder()
@@ -598,24 +528,6 @@ function closeQuietly(socket: Contracts.MessageSocket): void {
   } catch {}
 }
 
-function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason)
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', abort)
-        resolve(value)
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', abort)
-        reject(error)
-      },
-    )
-  })
-}
-
 type ParkedHandshake = {
   key: string
   settled: Promise<Contracts.SpareSocket | undefined>
@@ -640,10 +552,7 @@ type HandCheck = {
 }
 const ownerScope = 'owner'
 const unfinishedStatuses = new Set(['queued', 'running'])
-const parentSubmit = 'parent__submit_result'
 const interruptedNote = 'Agent execution interrupted; recovery scheduled'
-
-const cellInterruptChecks = 500
 
 const pumpResets = 4
 
@@ -729,18 +638,6 @@ function runtimeOf(catalog: string | undefined): string | null {
 
 function handRequestKey(hand: string, runtime: string, id: number): string {
   return `${hand}\u0000${runtime}\u0000${id}`
-}
-
-function attributed(request: Contracts.RemoteRequest): Contracts.RemoteRequest {
-  if (!request.frames || !request.origins?.some((entry) => entry.subagent)) return request
-
-  const frames = [...request.frames]
-  for (const entry of request.origins) {
-    const frame = frames[entry.index]
-    if (!entry.subagent || frame === undefined || !frame.endsWith('}')) continue
-    frames[entry.index] = `${frame.slice(0, -1)},"subagent":${JSON.stringify(entry.subagent)}}`
-  }
-  return { ...request, frames }
 }
 
 function executorFailure(error: unknown): Contracts.HostFailureError {
@@ -2627,7 +2524,6 @@ ${input.request_id}`
         let remote: HandExecutor | undefined
         let remoteFailed = false
         let remoteError: unknown
-        const owner = {}
         const connectStarted = performance.now()
         const connecting = enabled
           ? Executor.connect(egress(this.env), { authority, policy: this.handLimits() })
@@ -2728,273 +2624,39 @@ ${input.request_id}`
             : undefined
           const created = await this.instance(scope, true)
           await created.open(
-            {
-              scope,
-              session_id: sessionId,
-              provider,
-              model,
-              ...limits,
-              ...(descriptor.context_window === undefined
-                ? {}
-                : { auto_compact_window_tokens: descriptor.context_window }),
-              ...(codexOptions(descriptor) === undefined
-                ? {}
-                : { codex_options: codexOptions(descriptor) }),
-              subscription: descriptor.subscription,
-              endpoint:
-                descriptor.provider === 'codex'
-                  ? codexEndpoint
-                  : descriptor.provider === 'antigravity'
-                    ? descriptor.subscription
-                      ? 'https://daily-cloudcode-pa.googleapis.com'
-                      : 'https://generativelanguage.googleapis.com'
-                    : `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`,
-              ...(descriptor.provider === 'antigravity' && descriptor.subscription
-                ? { google: { auth: 'antigravity' as const } }
-                : {}),
-              ...(descriptor.provider === 'codex' && workersAiModel(descriptor.model)
-                ? {
-                    gateway: 'workers_ai' as const,
-                    cloudflare_account_id: this.env.WORKERS_AI_ACCOUNT_ID,
-                  }
-                : {}),
-              ...(both
-                ? {
-                    providers: {
-                      [other]: {
-                        endpoint:
-                          other === 'codex'
-                            ? 'https://api.openai.com/v1'
-                            : 'https://api.anthropic.com/v1/messages',
-                        ...(otherLimits?.max_tokens === undefined
-                          ? {}
-                          : { max_tokens: otherLimits.max_tokens }),
-                        ...(options.instructions ? { instructions: options.instructions } : {}),
-                      },
-                    },
-                  }
-                : {}),
-              remote: enabled,
-              executor: descriptor.executor_id,
-              ...(child
-                ? options.remoteCoordinators
-                  ? { child_lineage: child.spec.lineage }
-                  : { subagents: false, child_lineage: child.spec.lineage }
-                : (descriptor.subagents ?? options.subagents) === undefined
-                  ? {}
-                  : { subagents: descriptor.subagents ?? options.subagents }),
-              ...(options.remoteSubagents && !child ? { remote_children: true } : {}),
-              ...(options.rootRegion ? { root_region: true } : {}),
-              ...(options.hedge ? { hedge: options.hedge } : {}),
-              ...(options.maxResidentSubagents === undefined
-                ? {}
-                : { max_resident_subagents: options.maxResidentSubagents }),
-              ...(options.maxConcurrentSubagents === undefined
-                ? {}
-                : { max_concurrent_subagents: options.maxConcurrentSubagents }),
-              ...(options.subagentBudgets ? { subagent_budgets: true } : {}),
-              cell_interrupt_checks: options.cellInterruptChecks ?? cellInterruptChecks,
-              cell_memory_bytes:
-                options.cellMemoryBytes ??
-                Math.floor(
-                  policy(this.env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES') / 2,
-                ),
-              ...(options.cellYieldMs === undefined ? {} : { cell_yield_ms: options.cellYieldMs }),
-              ...(descriptor.claude_orchestration === undefined
-                ? {}
-                : { claude_orchestration: descriptor.claude_orchestration }),
-              ...(descriptor.codex_orchestration === undefined
-                ? {}
-                : { codex_orchestration: descriptor.codex_orchestration }),
-              ...(descriptor.codesign === false ? { codesign: false } : {}),
-              ...(descriptor.deadline === undefined ? {} : { deadline: descriptor.deadline }),
-              ...(descriptor.escalate === undefined ? {} : { escalate: descriptor.escalate }),
-              ...(descriptor.tool_result_clearing === undefined
-                ? {}
-                : { tool_result_clearing: descriptor.tool_result_clearing }),
-              ...(descriptor.tool_result_tokens === undefined
-                ? {}
-                : { tool_result_tokens: descriptor.tool_result_tokens }),
-              ...(descriptor.finish_check_min_requests === undefined
-                ? {}
-                : { finish_check_min_requests: descriptor.finish_check_min_requests }),
-              ...(descriptor.finish_retries === undefined
-                ? {}
-                : { finish_retries: descriptor.finish_retries }),
-              ...(descriptor.late_finish_check_ms === undefined
-                ? {}
-                : { late_finish_check_ms: descriptor.late_finish_check_ms }),
-              ...(descriptor.result_effort === undefined
-                ? {}
-                : { result_effort: descriptor.result_effort }),
-              ...(descriptor.yield_floor_ms === undefined
-                ? {}
-                : { yield_floor_ms: descriptor.yield_floor_ms }),
-              ...(descriptor.stall_nudge_ms === undefined
-                ? {}
-                : { stall_nudge_ms: descriptor.stall_nudge_ms }),
-              ...(descriptor.yield_share === undefined
-                ? {}
-                : { yield_share: descriptor.yield_share }),
-              ...(descriptor.refusal_fallback === undefined
-                ? {}
-                : { refusal_fallback: descriptor.refusal_fallback }),
-              ...Object.fromEntries(
-                finishLevers
-                  .filter((lever) => descriptor[lever] === true)
-                  .map((lever) => [lever, true]),
-              ),
-              ...withHand(
-                options.instructions,
-                this.handsMode(scope, descriptor) ? options.handInstructions : undefined,
-              ),
-              hands: this.handsMode(scope, descriptor),
-              attached_hands: [...(this.hands.get(scope) ?? [])].map(([hand, entry]) => ({
+            SessionOptions.config(descriptor, {
+              app: options,
+              attached: [...(this.hands.get(scope) ?? [])].map(([hand, entry]) => ({
                 connection: entry.connection,
                 hand,
               })),
-              ...(descriptor.hand === undefined ? {} : { prompt_hand: descriptor.hand }),
-              event_coalesce_ms: duration(this.env.EVENT_COALESCE_MS, 'EVENT_COALESCE_MS'),
-              live_deltas: options.liveDeltas ?? true,
-              ...(descriptor.web_search === undefined ? {} : { web_search: descriptor.web_search }),
-              stream_tool_input: options.streamToolInput ?? true,
-              ...(options.headless ? { headless: true } : {}),
-              tools: child
-                ? [
-                    ...(options.tools?.definitions ?? []),
-                    ...(options.remoteCoordinators
-                      ? child.spec.tools
-                          .filter((tool) => tool.name === 'submit_result')
-                          .map((tool) => ({ ...tool, name: parentSubmit }))
-                      : child.spec.tools),
-                  ]
-                : options.tools?.definitions,
-              ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
-              ...(shell ? { workspace: shell.cwd } : {}),
-              ...(shell && options.workspaceTools
-                ? { workspace_tools: options.workspaceTools }
-                : {}),
-              ...((descriptor.provider === 'codex' || both) && options.workspace !== false
-                ? {
-                    environment: {
-                      cwd: options.workspace?.cwd ?? '/workspace',
-                      date: this.sessionDate(scope),
-                    },
-                  }
-                : {}),
-            },
-            {
-              ...(shell ? { workspace: shell.workspace() } : {}),
-              ...(descriptor.project_instructions && !child
-                ? { instructions: descriptor.project_instructions }
-                : {}),
-              ...(mcpStore ? { mcp: { store: mcpStore } } : {}),
-              fetch: (input, init, subagent) =>
-                subagent ? guarded(subagent)(input, init) : cellFetch(input, init),
-              ...(options.remoteSubagents && !child
-                ? {
-                    children: {
-                      open: async (spec: Contracts.ChildOpen) => {
-                        this.childSpecs.set(spec.session_id, spec)
-                      },
-                      pending: async (id: string) => {
-                        const response = await this.childPost(descriptor, id, 'child_pending', {})
-                        if (!response.ok) throw new Error(await response.text())
-                        return (
-                          (await response.json()) as {
-                            pending: {
-                              request_id: string
-                              prompt: string
-                              instruction_revision: number | null
-                            } | null
-                          }
-                        ).pending
-                      },
-                      run: (
-                        id: string,
-                        requestId: string,
-                        prompt: string,
-                        revision: number | null,
-                      ) =>
-                        this.childRun(
-                          scope,
-                          descriptor,
-                          sessionId,
-                          id,
-                          requestId,
-                          prompt,
-                          revision,
-                        ),
-                      steer: async (
-                        id: string,
-                        requestId: string,
-                        steerId: string | null,
-                        prompt: string,
-                        revision: number | null,
-                      ) => {
-                        const response = await this.childPost(descriptor, id, 'child_steer', {
-                          request_id: requestId,
-                          id: steerId,
-                          prompt,
-                          instruction_revision: revision,
-                        })
-                        return (
-                          response.ok &&
-                          ((await response.json()) as { steered?: boolean }).steered === true
-                        )
-                      },
-                      cancel: async (id: string, requestId: string | null) => {
-                        if (requestId === null)
-                          throw new Error('a remote child cancels only an identified turn')
-                        const response = await this.childPost(descriptor, id, 'child_cancel', {
-                          request_id: requestId,
-                        })
-                        if (!response.ok) throw new Error(await response.text())
-                      },
-                      close: async (id: string) => {
-                        this.childSpecs.delete(id)
-                      },
-                      wait: (id: string, requestId: string) => this.childWait(id, requestId),
-                    },
-                  }
-                : {}),
-              ...(child
-                ? {
-                    childTool: async (name: string, input: unknown, context: unknown) => {
-                      if (
-                        name === parentSubmit &&
-                        (context as { session_id?: string } | null)?.session_id !==
-                          child.spec.session_id
-                      )
-                        throw new Error('only the coordinator session reports to its parent')
-                      const response = await this.parentPost('child_tool', {
-                        session_id: child.spec.session_id,
-                        name: name === parentSubmit ? 'submit_result' : name,
-                        input,
-                        context,
-                      })
-                      const body = (await response.json()) as { output?: unknown; error?: string }
-                      if (!response.ok) throw new Error(body.error ?? String(response.status))
-                      return body.output
-                    },
-                    childSubagent: async () => {
-                      const record = this.childSubagentRecord
-                      this.childSubagentRecord = undefined
-                      if (record) return record
-                      const response = await this.parentPost('child_subagent', {
-                        session_id: child.spec.session_id,
-                      })
-                      if (!response.ok) throw new Error(await response.text())
-                      return ((await response.json()) as { subagent: Contracts.Subagent | null })
-                        .subagent
-                    },
-                  }
-                : {}),
-              tools: options.tools && {
-                call: async (name, input, signal, context) => {
-                  if (this.dispatchBlocked(scope)) throw new Error('request authority stopped')
-                  await this.durable(scope)
-                  this.counts.host_tool_calls++
+              both,
+              child,
+              codexEndpoint,
+              date: () => this.sessionDate(scope),
+              enabled,
+              env: this.env,
+              hands: this.handsMode(scope, descriptor),
+              limits,
+              mcpServers,
+              model,
+              other,
+              otherLimits,
+              provider,
+              scope,
+              sessionId,
+              shell,
+            }),
+            SessionOptions.runtime(descriptor, {
+              app: options,
+              authority,
+              child,
+              codexEndpoint,
+              env: this.env,
+              fetch: { cell: cellFetch, guarded },
+              host: {
+                blocked: () => this.dispatchBlocked(scope),
+                chaos: (name) => {
                   const crash = this.crash
                   this.crash = undefined
                   if (crash !== undefined)
@@ -3002,259 +2664,84 @@ ${input.request_id}`
                       () => this.ctx.abort(`chaos: the session object was reset during ${name}`),
                       crash,
                     )
-                  return options.tools!.call(
-                    {
-                      authority: {
-                        account_id: authority.account_id,
-                        session_id: authority.session_id,
-                        session_name: authority.session_name,
-                      },
-                      name,
-                      input,
-                      context,
-                      grant: this.turnGrant(scope, descriptor),
-                    },
-                    this.env,
-                    signal,
-                  )
+                },
+                children: {
+                  close: (id) => {
+                    this.childSpecs.delete(id)
+                  },
+                  open: (spec) => {
+                    this.childSpecs.set(spec.session_id, spec)
+                  },
+                  post: (id, action, body) => this.childPost(descriptor, id, action, body),
+                  run: (id, requestId, prompt, revision) =>
+                    this.childRun(scope, descriptor, sessionId, id, requestId, prompt, revision),
+                  wait: (id, requestId) => this.childWait(id, requestId),
+                },
+                count: (name) => {
+                  this.counts[name]++
+                },
+                diagnostic: (header, timing) => this.diagnostic(scope, header, timing),
+                dispatched: () => this.dispatched(scope),
+                dispatching: () => this.dispatching?.(),
+                durable: () => this.durable(scope),
+                egress: () => egress(this.env),
+                finishing: (id) => {
+                  this.begun.delete(id)
+                  this.dropModelHeads(scope)
+                  return this.finishing(id, created)
+                },
+                grant: () => this.turnGrant(scope, descriptor),
+                hand: {
+                  active: (change) => {
+                    this.remoteCalls += change
+                  },
+                  allowed: (connection) => this.handAllowed(connection),
+                  cancel: (id) => {
+                    for (const { executor } of this.connections.values()) executor.cancel(id)
+                  },
+                  executor: (connection) => this.connections.get(connection)?.executor,
+                  record: (connection, request) =>
+                    this.recordHandRequests(scope, connection, request),
+                  recover: (request) => this.recoverHandRequest(scope, request),
+                },
+                headed: (dispatch, body, signal) =>
+                  this.headed(scope, dispatch, body, signal, () => this.flush(scope, created)),
+                modelStarted: () => {
+                  this.modelAt = Date.now()
+                },
+                parent: {
+                  post: (action, body) => this.parentPost(action, body),
+                  take: () => {
+                    const record = this.childSubagentRecord
+                    this.childSubagentRecord = undefined
+                    return record
+                  },
+                },
+                sleep:
+                  this.handoff === undefined
+                    ? undefined
+                    : (milliseconds, signal) => this.handoff!.sleep(milliseconds, signal),
+                spares: {
+                  adopt: (request, signal) => this.adopt(scope, request, signal),
+                  keep: (spare) => this.keepSpare(scope, spare),
+                  park: (request, handshake) => this.park(scope, request, handshake),
+                  take: (request) => this.takeSpare(scope, request),
                 },
               },
-              remote: {
+              mcp: {
+                fetch: mcpFetch,
+                servers: mcpServers,
+                session: sessionMcpFetch,
+                store: mcpStore,
+              },
+              outbound: {
+                cancel: (id) => remote?.cancel(id),
+                connecting,
                 failed: () => remoteFailed || remote?.failure !== undefined,
-                execute: async (request: any, id: number) => {
-                  if (request.op === 'remote_recover')
-                    return this.recoverHandRequest(scope, request)
-                  if (request.op === 'remote_record') {
-                    if (request.connection != null)
-                      this.recordHandRequests(scope, request.connection, request)
-                    return null
-                  }
-                  const executor =
-                    request.connection != null
-                      ? this.connections.get(request.connection)?.executor
-                      : await connecting
-                  if (!executor)
-                    throw new Contracts.RemoteRefusalError(
-                      request.connection != null
-                        ? 'hand is not connected'
-                        : 'remote executor is not configured',
-                    )
-                  if (request.connection != null && request.op === 'remote_catalog')
-                    executor.claim(owner)
-                  else if (request.connection != null && !executor.owns(owner)) {
-                    if (request.op === 'remote_send')
-                      throw new Contracts.RemoteRefusalError(
-                        'hand connection moved to a newer runtime',
-                      )
-                    return request.op === 'remote_poll'
-                      ? { closed: 'connection moved to a newer runtime' }
-                      : null
-                  }
-                  if (request.op === 'remote_send' && request.durable !== false) {
-                    try {
-                      await this.durable(scope)
-                    } catch (error) {
-                      throw new Contracts.RemoteRefusalError(
-                        error instanceof Error ? error.message : String(error),
-                      )
-                    }
-                  }
-                  if (
-                    request.op === 'remote_send' &&
-                    request.dispatches &&
-                    this.dispatchBlocked(scope)
-                  ) {
-                    setTimeout(() => void executor.dispose(), 0)
-                    throw new Contracts.RemoteRefusalError('request authority stopped')
-                  }
-                  if (
-                    request.op === 'remote_send' &&
-                    request.connection != null &&
-                    !(await this.handAllowed(request.connection))
-                  ) {
-                    setTimeout(() => void executor.dispose(), 0)
-                    throw new Contracts.RemoteRefusalError(
-                      "the hand's access token expired or was revoked",
-                    )
-                  }
-                  if (
-                    request.op === 'remote_send' &&
-                    request.dispatches &&
-                    request.connection != null
-                  )
-                    this.recordHandRequests(scope, request.connection, request)
-                  this.remoteCalls++
-                  try {
-                    return await executor.execute(
-                      request.op === 'remote_send' && request.connection != null
-                        ? attributed(request)
-                        : request,
-                      id,
-                    )
-                  } finally {
-                    this.remoteCalls--
-                  }
-                },
-                cancel: (id) => {
-                  remote?.cancel(id)
-                  for (const { executor } of this.connections.values()) executor.cancel(id)
-                },
-                dispose: async () => {
-                  await connecting?.then(
-                    (value) => value.dispose(),
-                    () => {},
-                  )
-                },
               },
-              dispatch: async (request, signal, timing) => {
-                if (this.dispatchBlocked(scope)) throw new Error('request authority stopped')
-                this.dispatched(scope)
-                this.counts.model_dispatches++
-                if (request.provider == null && mcpServers.length) {
-                  if (!(request.body instanceof Uint8Array))
-                    throw new Error('an MCP request body must arrive whole')
-                  const listing = (request.subagent ? mcpFetch(request.subagent) : sessionMcpFetch)(
-                    request.endpoint,
-                    {
-                      method: request.method,
-                      headers: request.headers,
-                      body:
-                        request.method === 'GET' || request.method === 'HEAD'
-                          ? undefined
-                          : (request.body as Uint8Array<ArrayBuffer>),
-                      signal,
-                    },
-                  )
-                  this.dispatching?.()
-                  return listing
-                }
-                const dispatch: ModelDispatch = {
-                  endpoint: request.endpoint,
-                  headers: request.headers,
-                  authority,
-                  length: request.length,
-                  origin: request.origin,
-                  provider: request.provider ?? descriptor.provider ?? 'claude',
-                  subagent: request.subagent,
-                  subscription: descriptor.subscription,
-                  ...(descriptor.payer ? { payer: descriptor.payer } : {}),
-                }
-                this.modelAt = Date.now()
-                const headable =
-                  (request.subagent ?? null) === null &&
-                  !request.headers.some(([name]) => name.toLowerCase() === 'x-nanocode-hedge')
-                const body =
-                  headable &&
-                  this.env.MODEL_HANDOFF !== undefined &&
-                  dispatch.provider === 'claude' &&
-                  !(request.body instanceof Uint8Array) &&
-                  request.length <= valueLimit
-                    ? await collected(request.body, request.length)
-                    : modelBody(request)
-                const responding =
-                  body instanceof Uint8Array && headable
-                    ? this.headed(scope, dispatch, body, signal, () => this.flush(scope, created))
-                    : egress(this.env).fetch(
-                        new Request('https://egress.internal/model', {
-                          method: 'POST',
-                          signal,
-                          headers: {
-                            'content-type': 'application/octet-stream',
-                            'x-nanocode-model': headerJson(dispatch),
-                          },
-                          body,
-                        }),
-                      )
-                this.dispatching?.()
-                const response = await responding
-                const diagnostic = response.headers.get('x-nanocode-model-diagnostic')
-                if (diagnostic) {
-                  this.diagnostic(scope, diagnostic, timing)
-                  const headers = new Headers(response.headers)
-                  headers.delete('x-nanocode-model-diagnostic')
-                  return new Response(response.body, {
-                    status: response.status,
-                    statusText: response.statusText,
-                    headers,
-                  })
-                }
-                return response
-              },
-              finishing: (id) => {
-                this.begun.delete(id)
-                this.dropModelHeads(scope)
-                return this.finishing(id, created)
-              },
-              ...(this.handoff === undefined
-                ? {}
-                : {
-                    sleep: (milliseconds: number, sleepSignal: AbortSignal) =>
-                      this.handoff!.sleep(milliseconds, sleepSignal),
-                  }),
-              socket: {
-                open: async (request, signal, timing) => {
-                  if (this.dispatchBlocked(scope)) throw new Error('request authority stopped')
-                  this.dispatched(scope)
-                  const spare =
-                    this.takeSpare(scope, request) ?? (await this.adopt(scope, request, signal))
-                  if (spare) {
-                    this.dispatching?.()
-                    return {
-                      status: spare.status,
-                      headers: spare.headers,
-                      socket: spare.socket,
-                      ...(spare.idle_ms === undefined ? {} : { idle_ms: spare.idle_ms }),
-                      text: async () => '',
-                    }
-                  }
-                  const handshake = egress(this.env).fetch(
-                    new Request('https://egress.internal/socket', {
-                      headers: {
-                        upgrade: 'websocket',
-                        'x-nanocode-socket': headerJson({
-                          authority,
-                          provider: request.provider,
-                          endpoint: codexEndpoint + '/responses',
-                          headers: request.headers,
-                          origin: request.origin,
-                          subagent: request.subagent,
-                          subscription: descriptor.subscription,
-                          ...(descriptor.payer ? { payer: descriptor.payer } : {}),
-                        } satisfies SocketDispatch),
-                      },
-                    }),
-                  )
-                  this.dispatching?.()
-                  let response: Response
-                  try {
-                    response = await raced(handshake, signal)
-                  } catch (error) {
-                    if (signal.aborted) this.park(scope, request, handshake)
-                    throw error
-                  }
-                  this.diagnostic(
-                    scope,
-                    response.headers.get('x-nanocode-model-diagnostic'),
-                    timing,
-                  )
-                  const socket =
-                    response.status === 101 ? (response.webSocket ?? undefined) : undefined
-                  socket?.accept()
-                  return {
-                    status: response.status,
-                    headers: response.headers,
-                    socket,
-                    idle_ms: Number(response.headers.get('x-nanocode-stream-idle-ms')),
-                    text: () => response.text(),
-                  }
-                },
-                admit: () => {
-                  this.dispatching?.()
-                  return this.socketEffect(scope)
-                },
-                release: (spare) => this.keepSpare(scope, spare),
-              },
-            },
+              shell,
+              valueLimit,
+            }),
           )
           for (const [hand, entry] of this.hands.get(scope) ?? [])
             await created.attach(hand, entry.connection).catch(() => {})
@@ -4893,10 +4380,6 @@ ${input.request_id}`
       if (!this.pumping) await this.ctx.storage.setAlarm(Date.now())
       await this.ctx.storage.sync()
       return json(turn.report, running ? 202 : 200)
-    }
-
-    private async socketEffect(scope: string): Promise<void> {
-      if (this.dispatchBlocked(scope)) throw new Error('request authority stopped')
     }
 
     private diagnostic(
