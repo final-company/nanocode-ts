@@ -1,10 +1,14 @@
-import type * as Contracts from '../../Contracts.ts'
 import * as Sql from '../Sql.ts'
 
 const createTable =
   'CREATE TABLE IF NOT EXISTS blob_parts (key TEXT NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (key, part)) WITHOUT ROWID'
 
-export function create(storage: Sql.Storage, options: create.Options = {}): Contracts.BlobHost {
+export type Blobs = {
+  get(key: string): Uint8Array | null
+  put(key: string, bytes: Uint8Array): void
+}
+
+export function create(storage: Sql.Storage, options: create.Options = {}): Blobs {
   const partBytes = options.partBytes ?? Sql.valueLimitBytes
   let created: boolean | undefined
 

@@ -710,7 +710,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const isolate: { loaded?: number; objects: number; prestarted?: number } = { objects: 0 }
   class AgentSession extends DurableObject<E> {
     private readonly store: Checkpoints.Checkpoints
-    private readonly blobs: Contracts.BlobHost
+    private readonly blobs: Blobs.Blobs
     private readonly metadata: Metadata.Metadata
     private readonly lifecycles = new Map<string, Lifecycle>()
     private readonly buffered = new WeakMap<AgentRuntime.AgentRuntime, Map<string, Admission>>()
@@ -4731,6 +4731,62 @@ ${input.request_id}`
     async handoffDeliver(part: Handoff.Part): Promise<Handoff.Receipt> {
       if (!this.handoff || this.deleted) return 'dropped'
       return this.handoff.deliver(part)
+    }
+
+    begin(request: { scope: string }): Lease.Begun {
+      if (this.deleted) throw new Error('session deleted')
+      if (this.pumping || this.queue === 'pending') return { kind: 'busy' }
+      const leased = this.metadata.transaction(() => ({
+        epoch: Lease.take(this.metadata),
+        session_id: this.sessionId(request.scope),
+      }))
+      this.fence()
+      return {
+        ...leased,
+        kind: 'leased',
+        metadata: Lease.bound(this.metadata, request),
+        value_limit: valueLimit,
+      }
+    }
+
+    blobGet(request: Lease.get.Request): Lease.get.ReturnType {
+      if (this.deleted) throw new Error('session deleted')
+      return Lease.get(this.blobs, {
+        ...request,
+        metadata: this.metadata,
+        storage: this.ctx.storage,
+      })
+    }
+
+    blobPut(request: Lease.put.Request): Lease.put.ReturnType {
+      if (this.deleted) throw new Error('session deleted')
+      const put = Lease.put(this.blobs, {
+        ...request,
+        metadata: this.metadata,
+        storage: this.ctx.storage,
+      })
+      if (put.kind === 'stored') this.fence()
+      return put
+    }
+
+    sqlTransaction(request: Lease.transaction.Request): Lease.transaction.ReturnType {
+      if (this.deleted) throw new Error('session deleted')
+      const result = Lease.transaction(this.store, { ...request, metadata: this.metadata })
+      if (result.kind === 'rows' && request.access !== 'read') this.fence()
+      return result
+    }
+
+    private fence(): void {
+      for (const [scope, found] of this.lifecycles) {
+        const resident = found.opened?.resident
+        if (resident) this.retire(scope, resident)
+        found.opened = undefined
+        const instance = found.instance
+        found.instance = undefined
+        void instance
+          ?.then((runtime) => (runtime === resident ? undefined : runtime.dispose()))
+          .catch(() => {})
+      }
     }
 
     private dispatchBlocked(scope: string): boolean {
