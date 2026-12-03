@@ -298,6 +298,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           ...(gates
             ? { gate_log: true, log_retained_turns: gates.retained_turns, resume: true }
             : {}),
+          ...(layout.migrating ? { log_migrate_unfinished: true } : {}),
           published: (events) => {
             for (const logged of events) {
               const call = modelCall(logged)
@@ -731,11 +732,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         options.gateLog && (chosen === 'claude' || chosen === 'codex')
           ? { retained_turns: options.gateLog.retainedTurns }
           : undefined
-      const migrated = (chosen: Contracts.ModelProvider) =>
-        chosen === 'claude' &&
-        typeof (ctx.config as { hand?: unknown } | undefined)?.hand !== 'string'
-          ? gated(chosen)
-          : undefined
       const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
       const rotation = options.gateLog?.rotate
       let layout = ((): Layout => {
@@ -744,8 +740,8 @@ export function create(options: create.Options = {}): create.ReturnType {
         if (!recorded) return { gates: gated(provider), migrating: false }
         const gates = recorded.gates ?? Journal.base(ctx.state())?.gates
         if (gates) return { gates, migrating: false }
-        const wanted = migrated(recorded.provider)
-        if (wanted && holdClosed(ctx.state())) return { gates: wanted, migrating: true }
+        const wanted = gated(recorded.provider)
+        if (wanted) return { gates: wanted, migrating: true }
         return { gates: undefined, migrating: false }
       })()
       const opened = (chosen: Layout) =>

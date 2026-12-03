@@ -1603,7 +1603,13 @@ async function create(
       state.counters.initializations++
     },
 
-    warm(opening?: { scope: string; session_id: string }): Promise<void> {
+    warm(opening?: {
+      scope: string
+      session_id: string
+      provider: Contracts.ModelProvider
+      placement: boolean
+      workspace: string | undefined
+    }): Promise<void> {
       state.warming ??= (async () => {
         const cold = state.cold
         try {
@@ -1635,6 +1641,10 @@ async function create(
               const result = (await internal.send('migrate_one_log', {
                 scope: cold?.config?.scope ?? opening?.scope,
                 session_id: cold?.config?.session_id ?? opening?.session_id ?? '',
+                provider: cold?.config?.provider ?? opening?.provider,
+                placement: opening?.placement ?? false,
+                workspace: opening?.workspace,
+                unfinished: hostOptions.log_migrate_unfinished === true,
               })) as Record<string, unknown>
               if (result.verified) {
                 await sql.transaction(
@@ -1992,7 +2002,13 @@ async function create(
         }
         return
       }
-      await internal.warm({ scope: config.scope, session_id: config.session_id })
+      await internal.warm({
+        scope: config.scope,
+        session_id: config.session_id,
+        provider: init.provider,
+        placement: init.hands || init.remote,
+        workspace: init.workspace,
+      })
       await internal.init(init)
     },
 
