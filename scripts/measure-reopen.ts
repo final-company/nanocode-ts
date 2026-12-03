@@ -280,6 +280,7 @@ function session() {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
           live() {},
           log_restarts: workload.logRestarts,
+          log_retained_turns: workload.retainedTurns,
           memory_budget: memoryBudget,
           published() {},
           wake() {},

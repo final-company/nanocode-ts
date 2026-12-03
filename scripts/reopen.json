@@ -17,6 +17,7 @@
     "lookupValue": 1,
     "lookups": 3,
     "model": "claude-sonnet-4-6",
+    "retainedTurns": 8,
     "outputTokens": 16,
     "provider": "claude",
     "scope": "s",
