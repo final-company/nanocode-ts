@@ -11,7 +11,16 @@ export type Options = {
   // 64 MB), so a host that wants it supplies a second interpreter: a script whose source imports one of
   // sci.modules (polars by default) goes there, and so does one the main interpreter stops with
   // ModuleNotFoundError for one of them. Without sci such a script fails with an error naming polars.
+  packages?: readonly Package[] | undefined
   sci?: Sci
+}
+
+export type Package = {
+  aliases?: readonly string[] | undefined
+  files: Record<string, string>
+  name: string
+  summary: string
+  version: string
 }
 
 export type Data =

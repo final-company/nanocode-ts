@@ -4,7 +4,6 @@ import type * as Command from './Command.ts'
 import * as FileSystem from './FileSystem.ts'
 import type * as GitHub from './GitHub.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
-import * as Node from './Node.ts'
 import type * as Python from './Python.ts'
 import type * as Sqlite from './Sqlite.ts'
 import type * as Wasm from './Wasm.ts'
@@ -139,7 +138,6 @@ const builtinCommands: Record<string, Command.Handler> = {
   ...pythonCommands(),
   ...sqliteCommands(),
   ...ccCommands(),
-  ...Node.commands(),
   sed,
   awk,
   mawk: awk,

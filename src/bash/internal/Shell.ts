@@ -4470,7 +4470,7 @@ export const UNSUPPORTED =
   /^(unrecognized|invalid|unsupported|unknown) option|^Unknown option|not supported|network access is not available/
 
 export function missing(name: string): string {
-  if (/^(npm|pnpm|yarn|bun|bunx|deno|tsc|tsx|ts-node)$/.test(name))
+  if (/^(node|nodejs|npm|npx|pnpm|yarn|bun|bunx|deno|tsc|tsx|ts-node)$/.test(name))
     return ' (this simulated shell has no JavaScript runtime or package manager)'
   if (/^(python[23]?(\.\d+)?|pip3?|pytest|ipython)$/.test(name))
     return ' (Python is not available on this host)'

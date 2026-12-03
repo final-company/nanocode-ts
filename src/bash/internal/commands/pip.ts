@@ -4,7 +4,7 @@ import { decode, encode, parentOf } from '../Fs.ts'
 import { untar } from './archive.ts'
 import { mkdirs } from './files.ts'
 import { contents, readEntries, unsafe } from './zip.ts'
-import { embeddedDist, embeddedDistList } from '../python/index.ts'
+import { embeddedDist, embeddedDistList, type EmbeddedPackage } from '../python/index.ts'
 
 export const sitePackages = '/usr/local/lib/python3.14/site-packages'
 
@@ -1225,7 +1225,12 @@ async function local(ctx: CommandContext, spec: string): Promise<Source | undefi
   }
 }
 
-async function install(ctx: CommandContext, wanted: string[], flags: Flags): Promise<number> {
+async function install(
+  ctx: CommandContext,
+  wanted: string[],
+  flags: Flags,
+  extra?: readonly EmbeddedPackage[],
+): Promise<number> {
   const fetch = ctx.fetch
   const say = (text: string) => {
     if (!flags.quiet) ctx.stdout.write(text + '\n')
@@ -1325,7 +1330,7 @@ async function install(ctx: CommandContext, wanted: string[], flags: Flags): Pro
       chosen.set(key, version)
       continue
     }
-    const embedded = embeddedDist(key)
+    const embedded = embeddedDist(key, extra)
     if (embedded) {
       if (!satisfies(embedded.version, requirement.specs))
         warn(
@@ -1602,7 +1607,11 @@ const valued = new Set([
   '--exclude',
 ])
 
-export async function pip(ctx: CommandContext, args: string[]): Promise<number> {
+export async function pip(
+  ctx: CommandContext,
+  args: string[],
+  extra?: readonly EmbeddedPackage[],
+): Promise<number> {
   const rest: string[] = []
   let command: string | undefined
   const global: string[] = []
@@ -1672,7 +1681,7 @@ export async function pip(ctx: CommandContext, args: string[]): Promise<number> 
         'You must give at least one requirement to install (see "pip help install")',
         1,
       )
-    return install(ctx, specs, flags)
+    return install(ctx, specs, flags, extra)
   }
   if (command === 'uninstall') {
     const present = await installed(ctx.fs)
@@ -1706,7 +1715,7 @@ export async function pip(ctx: CommandContext, args: string[]): Promise<number> 
     const modules = await carriedOnce(ctx).catch(() => undefined)
     for (const [key, [name, , version]] of modules?.dists ?? [])
       if (!present.has(key)) present.set(key, { name, version, dir: '', requires: [] })
-    for (const embedded of embeddedDistList())
+    for (const embedded of embeddedDistList(extra))
       if (!present.has(embedded.key))
         present.set(embedded.key, {
           name: embedded.name,
@@ -1742,9 +1751,9 @@ export async function pip(ctx: CommandContext, args: string[]): Promise<number> 
     for (const name of rest.filter((arg) => !arg.startsWith('-'))) {
       const found =
         present.get(normalize(name)) ??
-        (embeddedDist(name) && {
-          name: embeddedDist(name)!.name,
-          version: embeddedDist(name)!.version,
+        (embeddedDist(name, extra) && {
+          name: embeddedDist(name, extra)!.name,
+          version: embeddedDist(name, extra)!.version,
           dir: '',
           requires: [],
         }) ??

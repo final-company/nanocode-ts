@@ -14,6 +14,7 @@ import {
 
 export type Options = {
   fetch?: typeof fetch | undefined
+  playwright?: boolean | undefined
 }
 
 class ExitSignal extends Error {
@@ -1769,8 +1770,10 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   registerBuiltin('url', { ...urlMod, default: urlMod })
   registerBuiltin('util', { ...utilMod, default: utilMod })
   registerBuiltin('zlib', { ...zlibMod, default: zlibMod })
-  builtins['playwright'] = { ...playwrightMod, default: playwrightMod }
-  builtins['playwright-core'] = { ...playwrightMod, default: playwrightMod }
+  if (options.playwright !== false) {
+    builtins['playwright'] = { ...playwrightMod, default: playwrightMod }
+    builtins['playwright-core'] = { ...playwrightMod, default: playwrightMod }
+  }
 
   const moduleCache = new Map<string, Record<string, unknown>>()
 
@@ -2015,6 +2018,6 @@ export function commands(options: Options = {}): Record<string, Command.Handler>
     node: nodeHandler,
     nodejs: nodeHandler,
     npx: npxHandler,
-    playwright: playwrightHandler,
+    ...(options.playwright !== false ? { playwright: playwrightHandler } : {}),
   }
 }

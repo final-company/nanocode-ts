@@ -76,6 +76,7 @@ async function runUvCommand(
   ctx: CommandContext,
   mode: 'uv' | 'uvx',
   runPython: CommandHandler,
+  extra?: PythonOptions['packages'],
 ): Promise<number> {
   const args = ctx.args.slice()
   if (mode === 'uv') {
@@ -85,15 +86,15 @@ async function runUvCommand(
     }
     if (args[0] === 'pip') {
       const rest = args.slice(1).filter((arg) => arg !== '--system')
-      return pip(ctx, rest)
+      return pip(ctx, rest, extra)
     }
     if (args[0] === 'add') {
       const rest = args.slice(1).filter((arg) => arg !== '--system')
-      return pip(ctx, ['install', ...rest])
+      return pip(ctx, ['install', ...rest], extra)
     }
     if (args[0] === 'remove') {
       const rest = args.slice(1).filter((arg) => arg !== '--system')
-      return pip(ctx, ['uninstall', '-y', ...rest])
+      return pip(ctx, ['uninstall', '-y', ...rest], extra)
     }
     if (args[0] === 'venv') {
       let target = '.venv'
@@ -185,7 +186,7 @@ async function runUvCommand(
       ),
   )
   if (missing.length) {
-    const status = await pip(ctx, ['install', '-q', ...missing])
+    const status = await pip(ctx, ['install', '-q', ...missing], extra)
     if (status !== 0) return status
   }
   const cmd = args.slice(i)
@@ -269,8 +270,8 @@ export function pythonCommands(
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024
   const handler: CommandHandler = async (given) => {
     if (options.unavailable) throw new CommandError(options.unavailable, 126)
-    if (given.name === 'uv') return runUvCommand(given, 'uv', handler)
-    if (given.name === 'uvx') return runUvCommand(given, 'uvx', handler)
+    if (given.name === 'uv') return runUvCommand(given, 'uv', handler, options.packages)
+    if (given.name === 'uvx') return runUvCommand(given, 'uvx', handler, options.packages)
     if (given.name === 'pytest')
       return handler({ ...given, name: 'python3', args: ['-m', 'pytest', ...given.args] })
     const ctx = given
@@ -284,7 +285,7 @@ export function pythonCommands(
       )
       return 0
     }
-    if (mode !== 'version' && mode.kind === 'pip') return pip(ctx, mode.argv)
+    if (mode !== 'version' && mode.kind === 'pip') return pip(ctx, mode.argv, options.packages)
     if (mode !== 'version' && mode.kind === 'venv') return createVenv(ctx, mode.target)
     const stdin = ctx.stdin.read()
     const sci = options.sci
@@ -293,6 +294,7 @@ export function pythonCommands(
       engine: psh === undefined ? undefined : await Psh.load(await psh),
       host,
       maxBytes,
+      packages: options.packages,
       stdin,
       cpuMs: options.cpuMs,
       stepsPerMs: options.stepsPerMs,
@@ -544,6 +546,7 @@ async function executeRust(
     engine: Psh.Instance | undefined
     host: Host | undefined
     maxBytes: number
+    packages?: PythonOptions['packages']
     sci?: readonly string[] | undefined
     stdin: string
     stepsPerMs: number | undefined
@@ -553,7 +556,7 @@ async function executeRust(
   const cpuMs = Math.min(ctx.limits.timeoutMs, options.cpuMs ?? ctx.limits.timeoutMs)
   const deadline = Date.now() + ctx.limits.timeoutMs
   const cache = ctx.fs.sync ? undefined : RustPython.layered(ctx.fs, { limits: ctx.limits })
-  const journal = Journal.create(embeddedOverlay(ctx.fs.sync ?? cache!.files), {
+  const journal = Journal.create(embeddedOverlay(ctx.fs.sync ?? cache!.files, options.packages), {
     bytes: ctx.limits.maxMemoryBytes,
   })
   const files = journal.files

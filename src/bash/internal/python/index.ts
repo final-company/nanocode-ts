@@ -11,7 +11,6 @@ import * as Crypto from './crypto.ts'
 import * as Extra from './extra.ts'
 import * as Gemmi from './gemmi.ts'
 import * as Lxml from './lxml.ts'
-import * as PlaywrightPython from '../PlaywrightPython.ts'
 import * as Pytest from './pytest.ts'
 import * as ScipyCore from './scipy-core.ts'
 import * as ScipyNum from './scipy-num.ts'
@@ -21,7 +20,7 @@ import * as Shapely from './shapely.ts'
 export const sitePackages = '/usr/local/lib/python3.14/site-packages'
 
 export type EmbeddedPackage = {
-  aliases?: readonly string[]
+  aliases?: readonly string[] | undefined
   files: Record<string, string>
   name: string
   summary: string
@@ -35,14 +34,6 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     name: 'pytest',
     summary: 'Embedded pytest test runner with --ctrf support',
     version: '9.1.1',
-  },
-  {
-    files: Object.fromEntries(
-      PlaywrightPython.files.filter((entry) => !entry[0].includes('.dist-info/')),
-    ),
-    name: 'playwright',
-    summary: 'Embedded headless Playwright browser for Python',
-    version: '1.52.0',
   },
   {
     files: { ...ScipyCore.files, ...ScipyStats.files, ...ScipyNum.files },
@@ -106,9 +97,9 @@ type VirtualTree = {
 }
 
 let cachedTree: VirtualTree | undefined
+const cachedExtraTrees = new WeakMap<readonly EmbeddedPackage[], VirtualTree>()
 
-function tree(): VirtualTree {
-  if (cachedTree) return cachedTree
+function buildTree(packages: readonly EmbeddedPackage[]): VirtualTree {
   const files = new Map<string, Uint8Array>()
   const dirSets = new Map<string, Set<string>>()
   const dists = new Map<string, { name: string; summary: string; version: string }>()
@@ -131,7 +122,7 @@ function tree(): VirtualTree {
     }
   }
 
-  for (const pkg of embeddedPackages) {
+  for (const pkg of packages) {
     const meta = { name: pkg.name, summary: pkg.summary, version: pkg.version }
     dists.set(normalizeDist(pkg.name), meta)
     const distDir = sitePackages + '/' + distDirName(pkg.name, pkg.version)
@@ -172,23 +163,35 @@ function tree(): VirtualTree {
 
   const dirs = new Map<string, string[]>()
   for (const [dir, entries] of dirSets) dirs.set(dir, [...entries].sort())
-  cachedTree = { dirs, dists, files }
-  return cachedTree
+  return { dirs, dists, files }
+}
+
+function tree(extra?: readonly EmbeddedPackage[]): VirtualTree {
+  if (!extra?.length) {
+    cachedTree ??= buildTree(embeddedPackages)
+    return cachedTree
+  }
+  const cached = cachedExtraTrees.get(extra)
+  if (cached) return cached
+  const built = buildTree([...embeddedPackages, ...extra])
+  cachedExtraTrees.set(extra, built)
+  return built
 }
 
 export function embeddedDist(
   key: string,
+  extra?: readonly EmbeddedPackage[],
 ): { name: string; summary: string; version: string } | undefined {
-  return tree().dists.get(normalizeDist(key))
+  return tree(extra).dists.get(normalizeDist(key))
 }
 
-export function embeddedDistList(): readonly {
+export function embeddedDistList(extra?: readonly EmbeddedPackage[]): readonly {
   key: string
   name: string
   summary: string
   version: string
 }[] {
-  return [...tree().dists.entries()].map(([key, value]) => ({ key, ...value }))
+  return [...tree(extra).dists.entries()].map(([key, value]) => ({ key, ...value }))
 }
 
 export function embeddedFileMap(): ReadonlyMap<string, Uint8Array> {
@@ -206,8 +209,11 @@ function ensureParents(base: SyncFileSystem, path: string): void {
   }
 }
 
-export function embeddedOverlay(base: SyncFileSystem): SyncFileSystem {
-  const vt = tree()
+export function embeddedOverlay(
+  base: SyncFileSystem,
+  extra?: readonly EmbeddedPackage[],
+): SyncFileSystem {
+  const vt = tree(extra)
   const deleted = new Set<string>()
   const isDeleted = (path: string): boolean => {
     if (deleted.has(path)) return true

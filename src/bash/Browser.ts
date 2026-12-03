@@ -1,5 +1,6 @@
 import type * as FileSystem from './FileSystem.ts'
 import * as Js from './Js.ts'
+import type * as Python from './Python.ts'
 import { decode, fromBase64, parentOf } from './internal/Fs.ts'
 import * as PlaywrightPython from './internal/PlaywrightPython.ts'
 
@@ -999,6 +1000,15 @@ function decodeDataHtml(url: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+export const pythonPackage: Python.Package = {
+  files: Object.fromEntries(
+    PlaywrightPython.files.filter((entry) => !entry[0].includes('.dist-info/')),
+  ),
+  name: 'playwright',
+  summary: 'Embedded headless Playwright browser for Python',
+  version: '1.52.0',
 }
 
 export function pythonFiles(): readonly (readonly [relativePath: string, content: string])[] {
