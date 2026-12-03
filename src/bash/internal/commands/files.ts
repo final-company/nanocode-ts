@@ -1724,6 +1724,60 @@ const chmod: CommandHandler = async (ctx) => {
   return status
 }
 
+const chown: CommandHandler = async (ctx) => {
+  const parsed = options(ctx.args, {
+    flags: 'RhfvHcLP',
+    values: '',
+    long: {
+      changes: 'c',
+      dereference: '',
+      from: 'from',
+      'no-dereference': 'h',
+      'no-preserve-root': '',
+      'preserve-root': '',
+      quiet: 'f',
+      recursive: 'R',
+      reference: 'reference',
+      silent: 'f',
+      verbose: 'v',
+    },
+  })
+  const reference = last(parsed, 'reference')
+  const operands = reference !== undefined ? parsed.operands : parsed.operands.slice(1)
+  if (reference === undefined && parsed.operands.length < 1)
+    throw new CommandError('missing operand', 1)
+  if (!operands.length)
+    throw new CommandError(
+      "missing operand after '" + (reference ?? parsed.operands[0] ?? '') + "'",
+      1,
+    )
+  if (reference !== undefined && !(await ctx.fs.stat(ctx.resolve(reference))))
+    throw new CommandError(
+      "failed to get attributes of '" + reference + "': No such file or directory",
+      1,
+    )
+  const recursive = parsed.flags.has('R')
+  const quiet = parsed.flags.has('f')
+  const noDeref = parsed.flags.has('h')
+  let status = 0
+  const visit = async (path: string, display: string) => {
+    const info = noDeref ? await lstatOf(ctx, path) : await ctx.fs.stat(path)
+    if (!info) {
+      if (!quiet)
+        ctx.stderr.write(
+          ctx.name + ": cannot access '" + display + "': No such file or directory\n",
+        )
+      status = 1
+      return
+    }
+    if (recursive && info.kind === 'directory')
+      for (const name of await ctx.fs.list(path))
+        await visit(join(path, name), display.replace(/\/$/, '') + '/' + name)
+  }
+  for (const operand of operands) await visit(ctx.resolve(operand), operand)
+  return status
+}
+
 const mktemp: CommandHandler = async (ctx) => {
   const parsed = options(ctx.args, {
     flags: 'duqt',
@@ -1905,8 +1959,8 @@ const stat: CommandHandler = async (ctx) => {
         ).toString(16),
         U: ctx.env.USER || 'user',
         G: ctx.env.USER || 'user',
-        u: '1000',
-        g: '1000',
+        u: ctx.env.UID ?? (ctx.env.USER === 'root' ? '0' : '1000'),
+        g: ctx.env.GID ?? (ctx.env.USER === 'root' ? '0' : '1000'),
         h: info.kind === 'directory' ? '2' : '1',
         b: String(Math.ceil(info.size / 512)),
         B: '512',
@@ -1941,6 +1995,9 @@ const stat: CommandHandler = async (ctx) => {
 
 export const fileCommands: Record<string, CommandHandler> = {
   cat,
+  chgrp: chown,
+  chmod,
+  chown,
   ls,
   mkdir,
   rm,
@@ -1954,7 +2011,6 @@ export const fileCommands: Record<string, CommandHandler> = {
   dirname,
   realpath,
   readlink: realpath,
-  chmod,
   mktemp,
   du,
   stat,

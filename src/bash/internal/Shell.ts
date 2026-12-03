@@ -1025,6 +1025,18 @@ export class Runner {
     return resolvePath(this.state.cwd, path)
   }
 
+  async findOnPath(name: string): Promise<string | undefined> {
+    if (!name || name.includes('/')) return undefined
+    const raw = this.get('PATH') || '/usr/local/bin:/usr/bin:/bin'
+    for (const dir of raw.split(':')) {
+      const base = dir || this.state.cwd
+      const candidate = resolvePath(this.state.cwd, base.replace(/\/+$/, '') + '/' + name)
+      const stat = await this.host.fs.stat(candidate)
+      if (stat?.kind === 'file') return candidate
+    }
+    return undefined
+  }
+
   prefix(): string {
     return (
       (this.state.vars.get('BASH_SOURCE')?.[0] ?? this.state.arg0) +
@@ -2079,6 +2091,21 @@ export class Runner {
           '\n',
       )
       return stat ? 126 : 127
+    }
+    if (!this.host.machine) {
+      const onPath = await this.findOnPath(name)
+      if (onPath) {
+        const stat = await this.host.fs.stat(onPath)
+        if (stat?.kind === 'file') {
+          const wasm = this.host.commands.get('wasm')
+          if (wasm && stat.size >= 8) {
+            const head = await this.host.fs.read(onPath)
+            if (head[0] === 0 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d)
+              return this.external(name, wasm, [onPath, ...args], io)
+          }
+          return this.source(onPath, args, io, true, name)
+        }
+      }
     }
     if (this.host.fallback) throw new MachineError(name + ': command not found' + missing(name))
     io.stderr.write(this.prefix() + name + ': command not found' + missing(name) + '\n')
@@ -4120,15 +4147,21 @@ export const BUILTINS: Record<string, Builtin> = {
           ['[', 'echo', 'false', 'kill', 'printf', 'pwd', 'test', 'true'].includes(name)
         )
           io.stdout.write('/usr/bin/' + name + '\n')
-        else status = 1
+        else {
+          const onPath = await this.findOnPath(name)
+          if (onPath) io.stdout.write(onPath + '\n')
+          else status = 1
+        }
         continue
       }
       if (KEYWORDS.has(name)) kinds.push('keyword')
       if (this.state.functions.has(name)) kinds.push('function')
       if (BUILTINS[name] || SHELL_BUILTINS.has(name) || DECLARATIONS.has(name))
         kinds.push('builtin')
+      const onPath = this.host.commands.has(name) ? undefined : await this.findOnPath(name)
       if (
         this.host.commands.has(name) ||
+        onPath !== undefined ||
         (every && ['[', 'echo', 'false', 'kill', 'printf', 'pwd', 'test', 'true'].includes(name))
       )
         kinds.push('file')
@@ -4139,13 +4172,17 @@ export const BUILTINS: Record<string, Builtin> = {
       }
       for (const kind of every ? kinds : kinds.slice(0, 1)) {
         if (paths) {
-          if (kind === 'file') io.stdout.write('/usr/bin/' + name + '\n')
+          if (kind === 'file') io.stdout.write((onPath ?? '/usr/bin/' + name) + '\n')
           continue
         }
         if (terse) io.stdout.write(kind + '\n')
         else if (kind === 'file')
-          for (const dir of every ? ['/usr/bin/', '/bin/'] : ['/usr/bin/'])
-            io.stdout.write(name + ' is ' + dir + name + '\n')
+          for (const loc of onPath
+            ? [onPath]
+            : every
+              ? ['/usr/bin/' + name, '/bin/' + name]
+              : ['/usr/bin/' + name])
+            io.stdout.write(name + ' is ' + loc + '\n')
         else
           io.stdout.write(
             kind === 'function'
@@ -4175,7 +4212,11 @@ export const BUILTINS: Record<string, Builtin> = {
         )
           io.stdout.write(name + '\n')
         else if (this.host.commands.has(name)) io.stdout.write('/usr/bin/' + name + '\n')
-        else status = 1
+        else {
+          const onPath = await this.findOnPath(name)
+          if (onPath) io.stdout.write(onPath + '\n')
+          else status = 1
+        }
       }
       return status
     }
@@ -4195,7 +4236,11 @@ export const BUILTINS: Record<string, Builtin> = {
     let status = 0
     for (const name of args.filter((arg) => !arg.startsWith('-'))) {
       if (this.host.commands.has(name) || BUILTINS[name]) io.stdout.write('/usr/bin/' + name + '\n')
-      else status = 1
+      else {
+        const onPath = await this.findOnPath(name)
+        if (onPath) io.stdout.write(onPath + '\n')
+        else status = 1
+      }
     }
     return status
   },

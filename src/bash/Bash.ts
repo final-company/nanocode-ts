@@ -15,6 +15,7 @@ import { extraCommands } from './internal/commands/extra.ts'
 import { fileCommands, mkdirs } from './internal/commands/files.ts'
 import { gitCommands } from './internal/commands/git.ts'
 import { jq } from './internal/commands/jq.ts'
+import { openssl } from './internal/commands/openssl.ts'
 import { patch } from './internal/commands/patch.ts'
 import { pythonCommands } from './internal/commands/python.ts'
 import { sed } from './internal/commands/sed.ts'
@@ -138,6 +139,7 @@ const builtinCommands: Record<string, Command.Handler> = {
   jq,
   curl,
   wget,
+  openssl,
   patch,
   unzip,
   zip,

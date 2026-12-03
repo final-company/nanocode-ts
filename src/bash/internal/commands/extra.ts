@@ -1089,18 +1089,38 @@ const which: CommandHandler = async (ctx) => {
   const parsed = options(ctx.args, { flags: 'as' })
   let status = 0
   for (const name of parsed.operands) {
+    if (name.includes('/')) {
+      const resolved = ctx.resolve(name)
+      const info = await ctx.fs.stat(resolved)
+      if (info?.kind === 'file') {
+        if (!parsed.flags.has('s')) ctx.stdout.write(name + '\n')
+      } else status = 1
+      continue
+    }
     const found = await ctx.exec('type -t ' + quote(name))
     const kind = found.stdout.trim()
-    if (found.status !== 0 || !kind || kind === 'function' || kind === 'alias') {
+    let hit: string | undefined
+    if (found.status === 0 && kind && kind !== 'function' && kind !== 'alias') {
+      if (!((kind === 'builtin' && !BINARIES.has(name)) || SHELL_ONLY.has(name)))
+        hit = '/usr/bin/' + name
+    }
+    if (!hit) {
+      for (const dir of (ctx.env.PATH ?? '/usr/local/bin:/usr/bin:/bin')
+        .split(':')
+        .filter(Boolean)) {
+        const candidate = (dir === '/' ? '' : dir.replace(/\/+$/, '')) + '/' + name
+        const info = await ctx.fs.stat(candidate)
+        if (info?.kind === 'file') {
+          hit = candidate
+          break
+        }
+      }
+    }
+    if (!hit) {
       status = 1
       continue
     }
-    if ((kind === 'builtin' && !BINARIES.has(name)) || SHELL_ONLY.has(name)) {
-      status = 1
-      continue
-    }
-    if (!parsed.flags.has('s'))
-      ctx.stdout.write((name.startsWith('/') ? name : '/usr/bin/' + name) + '\n')
+    if (!parsed.flags.has('s')) ctx.stdout.write(hit + '\n')
   }
   return status
 }
@@ -4871,10 +4891,27 @@ const id: CommandHandler = (ctx) => {
     long: { user: 'u', group: 'g', groups: 'G', name: 'n', real: 'r' },
   })
   const user = ctx.env.USER ?? 'user'
+  const uid = ctx.env.UID ?? (user === 'root' ? '0' : '1000')
+  const gid = ctx.env.GID ?? (user === 'root' ? '0' : '1000')
   const f = parsed.flags
-  if (f.has('u')) ctx.stdout.write((f.has('n') ? user : '1000') + '\n')
-  else if (f.has('g') || f.has('G')) ctx.stdout.write((f.has('n') ? user : '1000') + '\n')
-  else ctx.stdout.write('uid=1000(' + user + ') gid=1000(' + user + ') groups=1000(' + user + ')\n')
+  if (f.has('u')) ctx.stdout.write((f.has('n') ? user : uid) + '\n')
+  else if (f.has('g') || f.has('G')) ctx.stdout.write((f.has('n') ? user : gid) + '\n')
+  else
+    ctx.stdout.write(
+      'uid=' +
+        uid +
+        '(' +
+        user +
+        ') gid=' +
+        gid +
+        '(' +
+        user +
+        ') groups=' +
+        gid +
+        '(' +
+        user +
+        ')\n',
+    )
   return 0
 }
 

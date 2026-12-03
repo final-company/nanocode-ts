@@ -1046,9 +1046,37 @@ declare namespace performNow {
   }
 }
 
+function isWasmFile(host: Host, path: string): boolean {
+  const sync = host.options.fs.sync
+  if (!sync) return false
+  try {
+    const stat = sync.stat(path)
+    if (!stat || stat.kind !== 'file' || stat.size < 8) return false
+    const head = sync.read(path)
+    return head[0] === 0 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d
+  } catch {
+    return false
+  }
+}
+
+function resolvePathWasm(host: Host, name: string): string | undefined {
+  if (!host.options.commands.has('wasm')) return undefined
+  if (name.includes('/')) {
+    const resolved = FileSystem.resolvePath(host.options.cwd, name)
+    return name.endsWith('.wasm') || isWasmFile(host, resolved) ? name : undefined
+  }
+  for (const dir of (host.options.env.PATH ?? '/usr/local/bin:/usr/bin:/bin')
+    .split(':')
+    .filter(Boolean)) {
+    const candidate = (dir === '/' ? '' : dir.replace(/\/+$/, '')) + '/' + name
+    if (isWasmFile(host, candidate)) return candidate
+  }
+  return undefined
+}
+
 function has(host: Host, name: string): boolean {
-  if (name.includes('/')) return name.endsWith('.wasm') && host.options.commands.has('wasm')
-  return host.options.commands.has(name)
+  if (name.includes('/')) return resolvePathWasm(host, name) !== undefined
+  return host.options.commands.has(name) || resolvePathWasm(host, name) !== undefined
 }
 
 function abort(proc: Proc): void {
@@ -1177,7 +1205,9 @@ async function command(instance: Instance, call: command.Call): Promise<number> 
   const options = host.options
   const x = instance.exports
   const first = call.argv[0] ?? ''
-  const path = first.includes('/')
+  const direct = !first.includes('/') && options.commands.has(first)
+  const wasmTarget = direct ? undefined : resolvePathWasm(host, first)
+  const path = wasmTarget !== undefined
   const name = path ? 'wasm' : first
   const handler = options.commands.get(name)
   if (!handler) return 127
@@ -1250,7 +1280,7 @@ async function command(instance: Instance, call: command.Call): Promise<number> 
   }
 
   const context: Shell.CommandContext = {
-    args: path ? call.argv : call.argv.slice(1),
+    args: path ? [wasmTarget, ...call.argv.slice(1)] : call.argv.slice(1),
     cwd: call.cwd,
     get env() {
       return environment()
