@@ -2245,7 +2245,7 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
         log::{AtRisk, Codec, ThinkingRetention},
         migrate,
     };
-    use nanocode_durability_core::{Fact, Marker};
+    use nanocode_durability_core::{Fact, Marker, StoredFact};
 
     let migrated = store::log_migrated().await.map_err(text)?;
     let host: Arc<dyn nanocode_turnlog::LogHost> =
@@ -2257,34 +2257,53 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
     )
     .await
     .map_err(text)?;
-    let (facts, source_turns, source_inputs, source_statuses): (Vec<_>, Vec<String>, u64, u64) =
+    let (facts, source_inputs, source_statuses): (Vec<_>, u64, u64) =
         adoption
-            .read(|fold| {
-                let facts: Vec<_> = fold.facts().map(|(seq, fact)| (seq, fact.clone())).collect();
-                let turns: Vec<String> = fold.turns().iter().map(|t| t.id.clone()).collect();
-                let inputs = facts
-                    .iter()
-                    .filter(|(_, f)| matches!(f, Fact::Input(_)))
-                    .count() as u64;
-                let statuses = facts
-                    .iter()
-                    .filter(|(_, f)| matches!(f, Fact::Marker(Marker::Status { .. })))
-                    .count() as u64;
-                (facts, turns, inputs, statuses)
-            })
-            .await;
+            .facts_from(
+                0,
+                (Vec::<(u64, StoredFact)>::new(), 0u64, 0u64),
+                |(facts, inputs, statuses), seq, _state, fact| {
+                    if matches!(fact, Fact::Input(_)) {
+                        *inputs += 1;
+                    }
+                    if matches!(fact, Fact::Marker(Marker::Status { .. })) {
+                        *statuses += 1;
+                    }
+                    facts.push((seq, fact.clone()));
+                },
+            )
+            .await
+            .map_err(text)?;
     if facts.is_empty() {
         return Ok(json!({"migrated": false, "reason": "no facts"}));
     }
     let source_count = facts.len() as u64;
+    let source_turns: Vec<String> = {
+        let mut turns = Vec::new();
+        for (_, fact) in &facts {
+            if let Fact::Input(input) = fact {
+                if !turns.iter().any(|t: &String| *t == input.turn) {
+                    turns.push(input.turn.clone());
+                }
+            }
+        }
+        turns
+    };
     let tools_list = migrate::tool_names(&facts);
-    let digests: Vec<_> = facts
-        .iter()
-        .filter_map(|(_, fact)| match fact {
-            Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
-            _ => None,
-        })
-        .collect();
+    let digests: Vec<_> = {
+        let mut digests = Vec::new();
+        for (_, fact) in &facts {
+            if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
+                digests.push(*digest);
+            }
+            for d in nanocode_durability_core::referenced(std::iter::once(fact)) {
+                if !digests.contains(&d) {
+                    digests.push(d);
+                }
+            }
+        }
+        digests
+    };
     let blobs = if digests.is_empty() {
         std::collections::BTreeMap::new()
     } else {
@@ -2302,6 +2321,21 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
             self.0.of(tool)
         }
     }
+    let source_input_hashes: Vec<u64> = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Input(input) => {
+                let bytes = match &input.value {
+                    nanocode_durability_core::Value::Inline(json) => json.get().as_bytes(),
+                    _ => return None,
+                };
+                Some(bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+                    (h ^ *b as u64).wrapping_mul(0x100000001b3)
+                }))
+            }
+            _ => None,
+        })
+        .collect();
     let tools: Arc<dyn nanocode::gates::Tools> = Arc::new(MigrationTools(effects.clone()));
     let result = migrate::migrate_facts(facts, blobs, Arc::clone(&gate_store), &session_id, tools)
         .await
@@ -2329,35 +2363,46 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
         workspace: None,
     }));
     let verify_log = verify_facts.log(&session_id);
-    let (verified_count, verified_turns, verified_inputs, verified_statuses) = verify_log
-        .visit(|iter| {
-            let mut count = 0u64;
-            let mut turns: Vec<String> = Vec::new();
-            let mut inputs = 0u64;
-            let mut statuses = 0u64;
-            for fact in iter {
-                count += 1;
-                match fact {
-                    Fact::Input(input) => {
-                        inputs += 1;
-                        if !turns.iter().any(|t| *t == input.turn) {
-                            turns.push(input.turn.clone());
+    let (verified_count, verified_turns, verified_inputs, verified_statuses, replay_input_hashes) =
+        verify_log
+            .visit(|iter| {
+                let mut count = 0u64;
+                let mut turns: Vec<String> = Vec::new();
+                let mut inputs = 0u64;
+                let mut statuses = 0u64;
+                let mut hashes: Vec<u64> = Vec::new();
+                for fact in iter {
+                    count += 1;
+                    match fact {
+                        Fact::Input(input) => {
+                            inputs += 1;
+                            if !turns.iter().any(|t| *t == input.turn) {
+                                turns.push(input.turn.clone());
+                            }
+                            if let nanocode_durability_core::Value::Inline(json) = &input.value {
+                                let bytes = json.get().as_bytes();
+                                hashes.push(bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+                                    (h ^ *b as u64).wrapping_mul(0x100000001b3)
+                                }));
+                            }
                         }
+                        Fact::Marker(Marker::Status { .. }) => statuses += 1,
+                        _ => {}
                     }
-                    Fact::Marker(Marker::Status { .. }) => statuses += 1,
-                    _ => {}
                 }
-            }
-            (count, turns, inputs, statuses)
-        })
-        .await
-        .map_err(text)?;
+                (count, turns, inputs, statuses, hashes)
+            })
+            .await
+            .map_err(text)?;
+    let inputs_match = source_input_hashes == replay_input_hashes;
     let verified = verified_count == source_count
         && verified_inputs == source_inputs
-        && verified_statuses == source_statuses;
+        && verified_statuses == source_statuses
+        && inputs_match;
     Ok(json!({
         "migrated": true,
         "verified": verified,
+        "inputs_match": inputs_match,
         "facts": result.facts,
         "gates": result.gates,
         "source": {
