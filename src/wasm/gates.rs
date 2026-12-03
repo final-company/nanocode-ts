@@ -4,7 +4,7 @@ use nanocode::{
     durability::{SessionStore, StoreError},
     gates::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
-        GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Window,
+        GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
         log::{
             AtRisk, Block, Codec, Dictionary, LEVEL_MIN, Level, SqlGates, Status, ThinkingRetention,
         },
@@ -47,6 +47,18 @@ impl Extract for HostExtract {
         self.inner().ok()?.intended(blocks, block)
     }
 
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        self.inner().ok()?.native(blocks, block)
+    }
+
+    fn tools(&self) -> Option<&[String]> {
+        self.inner().ok()?.tools()
+    }
+
+    fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
+        self.inner()?.unlisted(id, tool, input)
+    }
+
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         self.inner()?.result(output)
     }
@@ -74,6 +86,11 @@ impl Extract for HostExtract {
     fn decided(&self, decision: &RawValue) -> Decided {
         self.inner()
             .map_or(Decided::Template, |inner| inner.decided(decision))
+    }
+
+    fn spliced(&self, decision: &RawValue) -> Vec<serde_json::Value> {
+        self.inner()
+            .map_or_else(|_| Vec::new(), |inner| inner.spliced(decision))
     }
 
     fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {

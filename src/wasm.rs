@@ -667,6 +667,8 @@ enum Command {
     HandClosed {},
     #[cfg(not(nanocode_gates_only))]
     MigrateOneLog {
+        #[serde(default)]
+        scope: Option<String>,
         session_id: String,
     },
     Configure {
@@ -2282,7 +2284,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
 }
 
 #[cfg(feature = "full")]
-async fn migrate_onelog(session_id: String) -> Result<Value, String> {
+async fn migrate_onelog(scope: Option<String>, session_id: String) -> Result<Value, String> {
     use nanocode::gates::{
         GateConfig, GateFacts, Messages, Policy, Window,
         log::{AtRisk, Codec, ThinkingRetention},
@@ -2295,7 +2297,7 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
         Arc::new(nanocode_turnlog::SqlLog::new(Arc::new(store::WorkerStore::log()), &migrated));
     let adoption = nanocode_turnlog::adopt::read_all(
         &host,
-        &session_id,
+        scope.as_deref().unwrap_or(&session_id),
         nanocode_turnlog::adopt::Reading::Below(u64::MAX),
     )
     .await
@@ -2380,6 +2382,18 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
         })
         .collect();
     let tools: Arc<dyn nanocode::gates::Tools> = Arc::new(MigrationTools(effects.clone()));
+    let mut source_history = MigrationHistory::default();
+    for (_, fact) in &facts {
+        source_history.record(fact);
+    }
+    let (source_history, source_unfinished) = source_history.finish();
+    if !source_unfinished.is_empty() {
+        return Ok(json!({
+            "migrated": false,
+            "reason": "unfinished turns",
+            "unfinished": source_unfinished,
+        }));
+    }
     let result = migrate::migrate_facts(facts, blobs, Arc::clone(&gate_store), &session_id, tools)
         .await
         .map_err(text)?;
@@ -2389,8 +2403,14 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
             result.facts
         ));
     }
-    let verify_extract: Arc<dyn nanocode::gates::Extract> =
-        Arc::new(Messages::new(tools_list));
+    let listed = if nanocode::gates::log::formats::writable()
+        >= nanocode::gates::log::formats::VERSION
+    {
+        tools_list
+    } else {
+        Vec::new()
+    };
+    let verify_extract: Arc<dyn nanocode::gates::Extract> = Arc::new(Messages::new(listed));
     let verify_tools: Arc<dyn nanocode::gates::Tools> =
         Arc::new(MigrationTools(effects));
     let verify_facts = Arc::new(GateFacts::new(GateConfig {
@@ -2406,7 +2426,7 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
         workspace: None,
     }));
     let verify_log = verify_facts.log(&session_id);
-    let (verified_count, verified_turns, verified_inputs, verified_statuses, replay_input_hashes) =
+    let (verified_count, verified_turns, verified_inputs, verified_statuses, replay_input_hashes, replay_history) =
         verify_log
             .visit(|iter| {
                 let mut count = 0u64;
@@ -2414,7 +2434,9 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
                 let mut inputs = 0u64;
                 let mut statuses = 0u64;
                 let mut hashes: Vec<u64> = Vec::new();
+                let mut history = MigrationHistory::default();
                 for fact in iter {
+                    history.record(fact);
                     count += 1;
                     match fact {
                         Fact::Input(input) => {
@@ -2433,19 +2455,30 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
                         _ => {}
                     }
                 }
-                (count, turns, inputs, statuses, hashes)
+                (count, turns, inputs, statuses, hashes, history.finish().0)
             })
             .await
             .map_err(text)?;
     let inputs_match = source_input_hashes == replay_input_hashes;
-    let verified = verified_count == source_count
-        && verified_inputs == source_inputs
-        && verified_statuses == source_statuses
-        && inputs_match;
+    let mismatch = source_history
+        .iter()
+        .zip(replay_history.iter())
+        .position(|(source, replay)| source != replay)
+        .or((source_history.len() != replay_history.len())
+            .then(|| source_history.len().min(replay_history.len())));
+    let verified = verified_inputs == source_inputs && inputs_match && mismatch.is_none();
     Ok(json!({
         "migrated": true,
         "verified": verified,
         "inputs_match": inputs_match,
+        "history": {
+            "entries": source_history.len(),
+            "mismatch": mismatch.map(|at| json!({
+                "at": at,
+                "source": source_history.get(at),
+                "replay": replay_history.get(at),
+            })),
+        },
         "facts": result.facts,
         "gates": result.gates,
         "source": {
@@ -2463,11 +2496,93 @@ async fn migrate_onelog(session_id: String) -> Result<Value, String> {
     }))
 }
 
+#[cfg(feature = "full")]
+#[derive(Default)]
+struct MigrationHistory {
+    entries: Vec<String>,
+    statuses: Vec<(String, String)>,
+    turns: Vec<String>,
+}
+
+#[cfg(feature = "full")]
+impl MigrationHistory {
+    fn record(&mut self, fact: &nanocode_durability_core::StoredFact) {
+        use nanocode_durability_core::{Fact, Marker, TurnStatus, Value};
+
+        let hashed = |value: &Value| match value {
+            Value::Inline(json) => format!(
+                "{:016x}",
+                json.get().bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                })
+            ),
+            Value::Blob(_) => "blob".to_owned(),
+        };
+        match fact {
+            Fact::Input(input) => {
+                if !self.turns.contains(&input.turn) {
+                    self.turns.push(input.turn.clone());
+                }
+                self.entries.push(format!(
+                    "input {} {:?} {}",
+                    input.turn,
+                    input.kind,
+                    hashed(&input.value)
+                ));
+            }
+            Fact::ModelOut(out) => self.entries.push(format!("model {}", out.turn)),
+            Fact::Intent(intent) => self.entries.push(format!(
+                "intent {} {} {}",
+                intent.turn.as_deref().unwrap_or(""),
+                intent.call_id,
+                intent.tool
+            )),
+            Fact::EffectResult(result) => self.entries.push(format!(
+                "result {} {}",
+                result.call_id,
+                hashed(&result.output)
+            )),
+            Fact::Marker(Marker::Status { turn, status }) => {
+                let label = match status {
+                    TurnStatus::Running => "running".to_owned(),
+                    TurnStatus::Cancelling => "cancelling".to_owned(),
+                    TurnStatus::Interrupted { .. } => "interrupted".to_owned(),
+                    TurnStatus::Retrying { .. } => "retrying".to_owned(),
+                    TurnStatus::Finished { outcome, .. } => format!("finished {outcome:?}"),
+                };
+                match self.statuses.iter_mut().find(|(seen, _)| seen == turn) {
+                    Some(entry) => entry.1 = label,
+                    None => self.statuses.push((turn.clone(), label)),
+                }
+            }
+            Fact::Base(_) | Fact::Decision(_) | Fact::Marker(_) => {}
+        }
+    }
+
+    fn finish(mut self) -> (Vec<String>, Vec<String>) {
+        let unfinished = self
+            .turns
+            .iter()
+            .filter(|turn| {
+                !self
+                    .statuses
+                    .iter()
+                    .any(|(seen, label)| seen == *turn && label.starts_with("finished"))
+            })
+            .cloned()
+            .collect();
+        for (turn, label) in self.statuses {
+            self.entries.push(format!("status {turn} {label}"));
+        }
+        (self.entries, unfinished)
+    }
+}
+
 // The migration reads the session's turn log, which only the full module
 // links; a gates module refuses the session rather than open it without its
 // history, and the full module migrates it on its next open.
 #[cfg(not(feature = "full"))]
-async fn migrate_onelog(session_id: String) -> Result<Value, String> {
+async fn migrate_onelog(_scope: Option<String>, session_id: String) -> Result<Value, String> {
     Err(format!(
         "session {session_id} still holds a turn log (nanocode_log) with no gate log; \
          nanocode_wasm_gates.wasm does not migrate it, so open it once with nanocode_wasm.wasm"
@@ -2935,7 +3050,9 @@ fn execute(command: Command) -> Executed {
         #[cfg(feature = "full")]
         Command::HandClosed {} => executed(hand::closed()),
         #[cfg(not(nanocode_gates_only))]
-        Command::MigrateOneLog { session_id } => executed(migrate_onelog(session_id)),
+        Command::MigrateOneLog { scope, session_id } => {
+            executed(migrate_onelog(scope, session_id))
+        }
         Command::Configure {
             at_risk,
             blob_threshold,

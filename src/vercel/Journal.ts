@@ -18,8 +18,11 @@ export type Transaction = {
 }
 
 type Batch = ({ transactions: Transaction[] } | { packed: Uint8Array } | { base91: string }) & {
+  base?: Base
   settled?: true
 }
+
+export type Base = { gates: { retained_turns: number } }
 
 type Packed = { transactions: Transaction[]; sizes: number[] }
 
@@ -95,9 +98,14 @@ export type Journal = Contracts.SqlHost & {
   hold(): Hold
   readonly idle: boolean
   place(ids: readonly string[]): void
+  rebase(options: { base: Base; drop: readonly string[] }): Promise<void>
   readonly retained: Retained | undefined
   settle(): Promise<void>
   readonly stats: Stats
+}
+
+export class BaseMismatchError extends Error {
+  override name = 'Journal.BaseMismatchError'
 }
 
 export function batchKey(n: number): string {
@@ -262,6 +270,18 @@ export function count(state: SessionState): number {
   return inputs(state).length
 }
 
+export function base(state: SessionState): Base | undefined {
+  return newest(inputs(state)).base
+}
+
+function newest(batches: Batch[]): { at: number; base?: Base | undefined } {
+  for (let n = batches.length - 1; n >= 0; n--) {
+    const found = batches[n]!.base
+    if (found) return { at: n, base: found }
+  }
+  return { at: 0 }
+}
+
 export function settled(state: SessionState, options: settled.Options): boolean {
   const input = state.effects.get(batchKey(options.batches - 1))?.input as Batch | undefined
   return input?.settled === true
@@ -282,9 +302,14 @@ export function committed(state: SessionState): Transaction[][] {
 
 export function open(state: SessionState, replicas?: Replicas): Opened {
   const batches = inputs(state)
+  const start = newest(batches).at
   const kept = replicas?.take(state.runId)
   const reused = (() => {
     if (!kept) return undefined
+    if (start > 0 && kept.batches <= start) {
+      release(kept)
+      return undefined
+    }
     if (kept.batches > batches.length) {
       replicas?.keep(kept)
       return undefined
@@ -300,8 +325,8 @@ export function open(state: SessionState, replicas?: Replicas): Opened {
     reused.retained = undefined
   }
   const replica = reused ?? {
-    batches: 0,
-    digests: [],
+    batches: start,
+    digests: Array.from({ length: start }, () => ''),
     runId: state.runId,
     sql: LocalSql.create([]),
   }
@@ -400,6 +425,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
   const durability = options.durability ?? 'on'
   const batchMs = durability === 'on' ? (options.batchMs ?? defaultBatchMs) : 0
   const markSettled = options.markSettled ?? true
+  let deferred = options.deferred === true
   const { replayed, replica } = open(ctx.state(), options.replicas)
   const sql = replica.sql
   const retained = replica.retained
@@ -501,11 +527,16 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
     transactions: Transaction[],
     placed: string[],
     settled: boolean,
+    base?: Base,
   ): Promise<void> => {
     const n = replica.batches
     const started = performance.now()
     const packed = pack(transactions)
-    const input = { base91: encode91(packed), ...(settled ? { settled } : {}) } satisfies Batch
+    const input = {
+      base91: encode91(packed),
+      ...(base ? { base } : {}),
+      ...(settled ? { settled } : {}),
+    } satisfies Batch
     const holder = armed && !armed.opened ? armed : undefined
     const output = holder
       ? await new Promise<unknown>((resolve, reject) => {
@@ -564,9 +595,17 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
           entry.transaction ? [entry.transaction] : [],
         )
         const settles = taking.some((entry) => entry.settle)
-        const waiting = placements.findIndex(
-          (placement) => placement.after > committedTransactions + transactions.length,
-        )
+        const reach = options.places
+          ? transactions.reduce(
+              (at, transaction, n) =>
+                options.places!(transaction) ? committedTransactions + n : at,
+              -1,
+            )
+          : committedTransactions + transactions.length
+        const waiting =
+          settles && queue.length === 0
+            ? -1
+            : placements.findIndex((placement) => placement.after > reach)
         const ready = waiting === -1 ? placements.length : waiting
         const settled = settles && queue.length === 0 && ready === placements.length
         const placed =
@@ -602,7 +641,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       if (closed) return
       closed = true
       hurry?.()
-      if (options.replicas && !failure && !flushing && queue.length === 0) {
+      if (options.replicas && !deferred && !failure && !flushing && queue.length === 0) {
         replica.retained = closing.retain
         options.replicas.keep(replica)
         return
@@ -654,6 +693,35 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
     place(ids) {
       placements.push({ after: enqueuedTransactions, ids })
     },
+    async rebase(rebasing) {
+      if (!deferred) throw new Error('the SQL journal rebases only a deferred replica')
+      if (failure) throw failure.error
+      sql.run(
+        rebasing.drop.map((name) => [`DROP TABLE IF EXISTS "${name.replaceAll('"', '""')}"`]),
+        'schema',
+      )
+      const transactions = sql.snapshot()
+      const version = sql.version()
+      const check = LocalSql.create([transactions])
+      try {
+        if (check.digest() !== sql.digest())
+          throw new BaseMismatchError(
+            'the SQL journal base batch does not read back as the replica',
+          )
+      } finally {
+        check.close()
+      }
+      try {
+        await commit(transactions, [], false, rebasing.base)
+        if (sql.version() !== version)
+          throw new Fatal('nanocode: the replica changed while its base batch was committed')
+      } catch (error) {
+        failure = { error }
+        ctx.halt?.(error)
+        throw error
+      }
+      deferred = false
+    },
     retained,
     settle: () => enqueue(undefined, true),
     stats,
@@ -684,6 +752,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
 
       if (wrote) stats.transactions++
       else stats.reads++
+      if (deferred) return wrote ? Promise.resolve(rows) : rows
       if (!wrote && durability !== 'strict') return Promise.resolve(rows)
       if (!wrote && !flushing && queue.length === 0) return rows
 
@@ -702,9 +771,11 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
 export declare namespace create {
   type Options = {
     batchMs?: number | undefined
+    deferred?: boolean | undefined
     durability?: Durability | undefined
     fold?: boolean | undefined
     markSettled?: boolean | undefined
+    places?: ((transaction: Transaction) => boolean) | undefined
     replicas?: Replicas | undefined
   }
 }
