@@ -232,6 +232,7 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
         code_mode: options.codeMode ?? false,
         endpoint: options.endpoint ?? defaultEndpoint(provider),
         ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
+        ...(options.logQuery ? { log_query: true } : {}),
         ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
         model: options.model,
         provider,
@@ -267,6 +268,7 @@ export declare namespace runTurn {
     endpoint?: string | undefined
     instructions?: string | undefined
     live?: Contracts.HostOptions['live'] | undefined
+    logQuery?: boolean | undefined
     maxTokens?: number | undefined
     memoryBudget?: number | undefined
     metadata?: Record<string, unknown> | undefined
@@ -491,6 +493,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           dispatch,
           ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
           ...(live === undefined ? {} : { live }),
+          ...(options.logQuery ? { logQuery: true } : {}),
           memoryBudget,
           model,
           prompt,
@@ -581,6 +584,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                 ...(options.instructions === undefined
                   ? {}
                   : { instructions: options.instructions }),
+                ...(options.logQuery ? { log_query: true } : {}),
                 model,
                 provider,
                 scope,
@@ -696,6 +700,7 @@ export declare namespace create {
     egress(env: E): App.PrivateBinding
     idleMs?: number | undefined
     instructions?: string | undefined
+    logQuery?: boolean | undefined
     maxWarmSessions?: number | undefined
     memoryBudget?: number | undefined
     retainedTurns?: number | undefined
