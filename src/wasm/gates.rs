@@ -64,6 +64,10 @@ impl Extract for HostExtract {
         self.inner()?.arguments(input)
     }
 
+    fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
+        self.inner()?.unlisted_arguments(native)
+    }
+
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         self.inner()?.result(output)
     }
