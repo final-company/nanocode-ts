@@ -187,7 +187,9 @@ type RunnerRef<E extends App.Env> = {
   pendingSteers: Lease.PendingSteer[]
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
   scope: string
+  steerAcks: Map<string, number[]>
   stub: AgentSessionStub
+  takenSteers: Set<number>
   watched: boolean
 }
 
@@ -999,26 +1001,53 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (sideband.pending_steers.length > 0) {
       const seen = new Set(ref.pendingSteers.map((steer) => steer.id))
       for (const steer of sideband.pending_steers) {
-        if (!seen.has(steer.id)) ref.pendingSteers.push(steer)
+        if (!seen.has(steer.id) && !ref.takenSteers.has(steer.id)) ref.pendingSteers.push(steer)
       }
     }
+  }
+
+  // A queued steer leaves pending_steers only once the turn that holds it has finished,
+  // since neither a steer into a running turn nor a follow-up turn is durable before then.
+  function takeSteer(ref: RunnerRef<E>, requestId: string, id: number): void {
+    ref.takenSteers.add(id)
+    ref.steerAcks.set(requestId, [...(ref.steerAcks.get(requestId) ?? []), id])
+  }
+
+  async function ackSteers(ref: RunnerRef<E>, ids: readonly number[]): Promise<void> {
+    if (ids.length > 0)
+      await ref.stub.ackSteers({ epoch: ref.epoch, ids: [...ids] }).catch(() => undefined)
+  }
+
+  async function ackFinished(ref: RunnerRef<E>, requestId: string): Promise<void> {
+    const ids = ref.steerAcks.get(requestId)
+    if (!ids) return
+    ref.steerAcks.delete(requestId)
+    await ackSteers(ref, ids)
   }
 
   async function drainSteers(
     runtime: AgentRuntime.AgentRuntime,
     ref: RunnerRef<E>,
+    scope: string,
+    activeId: string,
   ): Promise<Lease.PendingSteer[]> {
     const unhandled: Lease.PendingSteer[] = []
     if (ref.pendingSteers.length === 0) return unhandled
     const batch = ref.pendingSteers.splice(0)
-    const acked: number[] = []
+    const done: number[] = []
     for (const steer of batch) {
+      const existing = await runtime.turn(scope, steer.request_id).catch(() => null)
+      if (existing) {
+        if (unfinishedStatuses.has(existing.report.status))
+          takeSteer(ref, steer.request_id, steer.id)
+        else done.push(steer.id)
+        continue
+      }
       const applied = await runtime.steer(steer.request_id, steer.prompt).catch(() => false)
-      if (applied) acked.push(steer.id)
+      if (applied) takeSteer(ref, activeId, steer.id)
       else unhandled.push(steer)
     }
-    if (acked.length > 0)
-      await ref.stub.ackSteers({ epoch: ref.epoch, ids: acked }).catch(() => undefined)
+    await ackSteers(ref, done)
     return unhandled
   }
 
@@ -1064,24 +1093,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
 
         const driven = await runtime.drive(activeId)
-        const unhandledSteers = await drainSteers(runtime, ref)
+        const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
+        if (driven.finished) await ackFinished(ref, activeId)
 
         if (driven.retry) throw new Error('turn requires reopen')
         if (driven.finished) {
           if (ref.pendingSteers.length > 0) {
             const followups = ref.pendingSteers.splice(0)
-            const acked: number[] = []
             for (const steer of followups) {
               await runtime.submit(scope, {
                 metadata: descriptor,
                 prompt: steer.prompt,
                 request_id: steer.request_id,
               })
-              acked.push(steer.id)
+              takeSteer(ref, steer.request_id, steer.id)
             }
-            if (acked.length > 0)
-              await ref.stub.ackSteers({ epoch: ref.epoch, ids: acked }).catch(() => undefined)
             continue
           }
           const settled = await runtime.settle()
@@ -1099,6 +1126,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             prompt: steer.prompt,
             request_id: steer.request_id,
           })
+          ref.takenSteers.add(steer.id)
           acked.push(steer.id)
           if (submitted.submitted === 'accepted') {
             for (;;) {
@@ -1461,7 +1489,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
       published: () => {},
       scope,
+      steerAcks: new Map(),
       stub,
+      takenSteers: new Set(),
       watched: begun.sideband?.watched ?? false,
     }
 
@@ -1977,7 +2007,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       pendingSteers: [],
       published: () => {},
       scope,
+      steerAcks: new Map(),
       stub,
+      takenSteers: new Set(),
       watched: false,
     }
     return openRuntime({
