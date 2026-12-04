@@ -36,6 +36,8 @@ export const defaultProvidedPackages: ReadonlySet<string> = new Set([
   'pandas',
   'pillow',
   'pip',
+  'pydantic',
+  'pydantic-core',
   'pyparsing',
   'pysha3',
   'python-dateutil',

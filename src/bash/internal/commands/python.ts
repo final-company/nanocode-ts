@@ -643,7 +643,12 @@ async function executeRust(
     })
     if (!ran) return host ? 'host' : 'EAGAIN'
     if (ran.ended === 'cancelled') return 'EINTR'
-    if (host && ran.missing.some((missing) => host.has(missing))) return 'host'
+    const hasFile = (target: string): boolean => {
+      if (!target) return false
+      const resolved = target.startsWith('/') ? target : (child.cwd === '/' ? '/' : child.cwd + '/') + target
+      return files.stat(resolved)?.kind === 'file'
+    }
+    if (host && ran.missing.some((missing) => host.has(missing) || hasFile(missing))) return 'host'
     if (ran.ended === 'exited' && ran.status === notFound && ran.missing.includes(name))
       return 'ENOENT'
     if (ran.ended === 'exited')

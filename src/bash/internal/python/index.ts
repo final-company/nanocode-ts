@@ -11,6 +11,7 @@ import * as Crypto from './crypto.ts'
 import * as Extra from './extra.ts'
 import * as Gemmi from './gemmi.ts'
 import * as Lxml from './lxml.ts'
+import * as Pydantic from './pydantic.ts'
 import * as Pytest from './pytest.ts'
 import * as ScipyCore from './scipy-core.ts'
 import * as ScipyNum from './scipy-num.ts'
@@ -72,6 +73,13 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     name: 'gemmi',
     summary: 'Embedded CIF reader and crystallographic unit cell symmetry expander',
     version: '0.7.5',
+  },
+  {
+    aliases: ['pydantic-core'],
+    files: Pydantic.files,
+    name: 'pydantic',
+    summary: 'Embedded pure-Python Pydantic v2 and pydantic_core shim',
+    version: '2.10.6',
   },
   {
     aliases: ['statsmodels'],

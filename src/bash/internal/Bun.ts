@@ -994,12 +994,25 @@ function minifyLine(line: string): string {
   return out
 }
 
+function blankComments(source: string): string {
+  const spans = scanSpans(source)
+  let out = ''
+  for (const sp of spans) {
+    if (sp.kind === 'comment') {
+      out += sp.text.replace(/[^\n]/g, ' ')
+    } else {
+      out += sp.text
+    }
+  }
+  return out
+}
+
 function rewriteModuleLines(
   stripped: string,
   isEntry: boolean,
   externalImports: string[],
 ): { lines: readonly { origCol: number; origLine: number; text: string }[] } {
-  const rawLines = stripped.split('\n')
+  const rawLines = blankComments(stripped).split('\n')
   const out: { origCol: number; origLine: number; text: string }[] = []
   let idx = 0
   while (idx < rawLines.length) {

@@ -153,6 +153,52 @@ const printenv: CommandHandler = (ctx) => {
   return status
 }
 
+const runuser: CommandHandler = async (ctx) => {
+  let user = 'root'
+  let shellCmd: string | undefined
+  let i = 0
+  while (i < ctx.args.length) {
+    const arg = ctx.args[i]!
+    if (arg === '--') {
+      i++
+      break
+    }
+    if (arg === '-u' || arg === '-g' || arg === '-s') {
+      if (arg === '-u' && i + 1 < ctx.args.length) user = ctx.args[i + 1]!
+      i += 2
+      continue
+    }
+    if (arg === '-c' && i + 1 < ctx.args.length) {
+      shellCmd = ctx.args[i + 1]!
+      i += 2
+      continue
+    }
+    if (arg === '-l' || arg === '-p' || arg === '-m' || arg === '-') {
+      i++
+      continue
+    }
+    if (arg.startsWith('-')) {
+      i++
+      continue
+    }
+    break
+  }
+  const cmd = shellCmd !== undefined ? ['sh', '-c', shellCmd] : ctx.args.slice(i)
+  if (!cmd.length) return 0
+  const prevUid = ctx.env['VIRTUAL_UID']
+  const prevUser = ctx.env['USER']
+  ctx.env['VIRTUAL_UID'] = user === 'root' || user === '0' ? '0' : '65534'
+  ctx.env['USER'] = user
+  try {
+    return await ctx.run(cmd)
+  } finally {
+    if (prevUid === undefined) delete ctx.env['VIRTUAL_UID']
+    else ctx.env['VIRTUAL_UID'] = prevUid
+    if (prevUser === undefined) delete ctx.env['USER']
+    else ctx.env['USER'] = prevUser
+  }
+}
+
 const nohup: CommandHandler = async (ctx) => {
   if (!ctx.args.length) throw new CommandError('missing operand', 125)
   return ctx.run(ctx.args)
@@ -299,6 +345,7 @@ export const systemCommands: Record<string, CommandHandler> = {
   nohup,
   printenv,
   ps,
+  runuser,
   sponge,
   uuidgen,
 }
