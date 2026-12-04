@@ -264,6 +264,51 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A turn older than the retained window reads from the gate log after a restart', async () => {
+    const oldDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-old-'))
+    let worker = await startWorkerd(oldDir, { MODEL_DELAY_FIXED_MS: '0' })
+    try {
+      const session = 'old-turns'
+      const read = async (requestId: string) => {
+        const response = await fetch(worker.base + '/sessions/' + session + '/turns/' + requestId, {
+          headers: authHeaders,
+        })
+        return { body: await response.text(), status: response.status }
+      }
+
+      for (let k = 1; k <= 18; k++) {
+        const res = await postTurn(worker.base, session, {
+          prompt: 'old turn ' + k,
+          request_id: 'old' + k,
+        })
+        Assert.equal(res.status, 200)
+        Assert.ok(!res.body.includes('event: error'), res.body)
+      }
+      const warmOld = await read('old1')
+      const warmNew = await read('old18')
+      Assert.equal(warmOld.status, 200)
+      Assert.equal(warmNew.status, 200)
+
+      await stopWorkerd(worker)
+      worker = await launchWorkerd(oldDir, Path.join(oldDir, 'config.capnp'))
+
+      const coldOld = await read('old1')
+      const coldMiddle = await read('old9')
+      const coldNew = await read('old18')
+      Assert.equal(coldOld.status, 200, coldOld.body)
+      Assert.equal(coldMiddle.status, 200, coldMiddle.body)
+      Assert.equal(coldNew.status, 200, coldNew.body)
+      Assert.deepEqual(JSON.parse(coldOld.body), { request_id: 'old1', status: 'completed' })
+      Assert.equal(coldOld.body, warmOld.body)
+      Assert.equal(coldMiddle.body, coldOld.body.replace('old1', 'old9'))
+      Assert.equal(coldNew.body, coldOld.body.replace('old1', 'old18'))
+      Assert.equal((await read('old-unknown')).status, 404)
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(oldDir, { force: true, recursive: true })
+    }
+  })
+
   test('Plans payer enforcement rejects unsubscribed plan payer and allows subscribed', async () => {
     const denied = await postTurn(
       running.base,

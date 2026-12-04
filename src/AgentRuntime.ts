@@ -1813,7 +1813,7 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
-          if (soleWriter(sql)) {
+          if (soleWriter(sql) && hostOptions.log_migrated !== true) {
             const sessionId = cold?.config?.session_id ?? opening?.session_id ?? ''
             const scope = cold?.config?.scope ?? opening?.scope
             const provider = cold?.config?.provider ?? opening?.provider

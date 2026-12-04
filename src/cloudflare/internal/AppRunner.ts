@@ -907,6 +907,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ...(app.gateSnapshots ? { gate_snapshots: true } : {}),
       live: (events) => ref.live(events),
       log_migrate_unfinished: true,
+      ...(openOptions.readOnly ? { log_migrated: true } : {}),
       log_requeue: (turns) => [
         [Lease.pendingTurnsTable],
         ...turns.map(
