@@ -2492,8 +2492,7 @@ fn harnessed(
                 hand: None,
                 first: None,
                 item_id: None,
-                session_id: None,
-            }),
+                session_id: None,            }),
         ));
         if let (Some(item), Some(workspace)) = (item, workspace) {
             context = true;
@@ -2509,8 +2508,7 @@ fn harnessed(
                     hand: None,
                     first: None,
                     item_id: None,
-                    session_id: None,
-                }),
+                    session_id: None,                }),
             ));
         }
     }
