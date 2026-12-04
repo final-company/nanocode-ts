@@ -767,6 +767,10 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     )
     private leased?: number
     private retiring?: Promise<void>
+    private runner?: Lease.Held
+    private readonly runnerCancels = new Map<string, Set<(cancel: Lease.Cancel) => void>>()
+    private readonly runnerWaiters = new Set<() => void>()
+    private writing = 0
     private readonly tables = new Set<string>()
     private readonly modelDiagnostics: { scope: string; value: unknown }[] = []
     private readonly modelChains = new Map<string, ModelChain>()
@@ -956,7 +960,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.counts.requests++
       const arrived = Date.now()
       const started = performance.now()
-      const response = await this.serve(request)
+      const writing = options.driver === 'worker' && request.method !== 'GET'
+      if (writing) this.writing++
+      const response = await this.serve(request).finally(() => {
+        if (writing) this.writing--
+      })
       if (response.webSocket || response.status === 101) return response
       const timed = new Response(response.body, response)
       timed.headers.append(
@@ -1127,6 +1135,13 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             undefined,
             descriptor,
           )
+        }
+        if (options.driver === 'worker' && request.method !== 'GET') {
+          if (parts[2] === 'cancel' && parts.length === 4) {
+            const forwarded = await this.forwardCancel(decodeURIComponent(parts[3]!))
+            if (forwarded) return this.cancelReply(forwarded)
+          } else await this.awaitRunner()
+          this.claim()
         }
         await this.planned(scope, descriptor)
         if (parts[2] === 'socket') return this.watch(scope, url, request, descriptor)
@@ -2003,6 +2018,8 @@ ${input.request_id}`
     async alarm(): Promise<void> {
       if (this.deleted) return
       this.counts.alarms++
+      const held = this.runnerDue()
+      if (held !== undefined) return await this.ctx.storage.setAlarm(held)
       if (this.metadata.get('child_notices')) void this.childNotify()
       if (
         this.handoff &&
@@ -4735,29 +4752,68 @@ ${input.request_id}`
       return this.handoff.deliver(part)
     }
 
-    begin(request: { scope: string }): Lease.Begun {
+    beat(request: { epoch: number }): Lease.Beat {
       if (this.deleted) throw new Error('session deleted')
-      if (this.pumping || this.queue === 'pending') return { kind: 'busy' }
+      return this.renewed(request.epoch) ?? this.beatOf()
+    }
+
+    async begin(request: Lease.Begin): Promise<Lease.Begun> {
+      if (this.deleted) throw new Error('session deleted')
+      if (this.busy()) return { kind: 'busy' }
+      const turn =
+        request.turn === undefined ? undefined : await this.workerTurn(request.scope, request.turn)
+      if (turn === null) return { kind: 'refused' }
+      if (this.busy()) return { kind: 'busy' }
+      const delay = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
       const leased = this.metadata.transaction(() => ({
         epoch: Lease.take(this.metadata),
         session_id: this.sessionId(request.scope),
       }))
+      this.runner = { beat: Date.now(), epoch: leased.epoch }
       this.fence()
+      const watchers = this.watched()
+      if (!watchers)
+        this.eventHub = EventHub.create(
+          () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
+          () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
+        )
+      const armed = await this.ctx.storage.getAlarm()
+      if (armed === null || armed > Date.now() + delay)
+        await this.ctx.storage.setAlarm(Date.now() + delay)
       return {
         ...leased,
         kind: 'leased',
         metadata: Lease.bound(this.metadata, request),
+        recovery_ms: delay,
+        ...(turn === undefined ? {} : { turn }),
         value_limit: valueLimit,
+        watchers,
       }
+    }
+
+    cancelled(request: Lease.Cancelled): Lease.Beat {
+      if (this.deleted) throw new Error('session deleted')
+      const stale = this.renewed(request.epoch)
+      if (stale) return stale
+      const waiting = this.runnerCancels.get(request.request_id)
+      this.runnerCancels.delete(request.request_id)
+      for (const answer of waiting ?? [])
+        answer({
+          ...(request.dequeued === undefined ? {} : { dequeued: request.dequeued }),
+          turn: request.turn,
+        })
+      return this.beatOf()
     }
 
     blobGet(request: Lease.get.Request): Lease.get.ReturnType {
       if (this.deleted) throw new Error('session deleted')
-      return Lease.get(this.blobs, {
+      const found = Lease.get(this.blobs, {
         ...request,
         metadata: this.metadata,
         storage: this.ctx.storage,
       })
+      if (found.kind === 'blob') this.renewed(request.epoch)
+      return found
     }
 
     blobPut(request: Lease.put.Request): Lease.put.ReturnType {
@@ -4767,15 +4823,214 @@ ${input.request_id}`
         metadata: this.metadata,
         storage: this.ctx.storage,
       })
-      if (put.kind === 'stored') this.fence()
+      if (put.kind === 'stored') {
+        this.renewed(request.epoch)
+        this.fence()
+      }
       return put
+    }
+
+    async end(request: Lease.End): Promise<Lease.Ended> {
+      if (this.deleted) throw new Error('session deleted')
+      const stale = Lease.check(this.metadata, request)
+      if (stale) return stale
+      this.runner = undefined
+      if (request.outcome === 'pending') {
+        this.queue = 'unknown'
+        if (!this.pumping) {
+          this.counts.direct_starts++
+          this.ctx.waitUntil(this.held(this.pump(true)))
+        }
+      } else if (
+        !this.pumping &&
+        !this.metadata.first('background:') &&
+        this.metadata.get('child_notices') === undefined
+      )
+        await this.ctx.storage.deleteAlarm()
+      this.release()
+      return { kind: 'ended' }
+    }
+
+    live(request: Lease.Lived): Lease.Beat {
+      if (this.deleted) throw new Error('session deleted')
+      const stale = this.renewed(request.epoch)
+      if (stale) return stale
+      this.lived(ownerScope, request.events)
+      return this.beatOf()
+    }
+
+    publish(request: Lease.Published): Lease.Beat {
+      if (this.deleted) throw new Error('session deleted')
+      const stale = this.renewed(request.epoch)
+      if (stale) return stale
+      this.published(ownerScope, request.events, request.bytes)
+      return this.beatOf()
     }
 
     sqlTransaction(request: Lease.transaction.Request): Lease.transaction.ReturnType {
       if (this.deleted) throw new Error('session deleted')
       const result = Lease.transaction(this.store, { ...request, metadata: this.metadata })
+      if (result.kind === 'rows') this.renewed(request.epoch)
       if (result.kind === 'rows' && request.access !== 'read') this.fence()
       return result
+    }
+
+    private async awaitRunner(): Promise<void> {
+      for (let due = this.runnerDue(); due !== undefined; due = this.runnerDue()) {
+        let release!: () => void
+        const released = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        this.runnerWaiters.add(release)
+        const timer = setTimeout(release, due - Date.now())
+        await released
+        clearTimeout(timer)
+        this.runnerWaiters.delete(release)
+      }
+    }
+
+    private beatOf(): Lease.Beat {
+      return { cancels: [...this.runnerCancels.keys()], kind: 'held', watchers: this.watched() }
+    }
+
+    private busy(): boolean {
+      return (
+        this.pumping ||
+        this.queue === 'pending' ||
+        this.writing > 0 ||
+        this.runnerWaiters.size > 0 ||
+        this.runnerDue() !== undefined
+      )
+    }
+
+    private cancelReply(cancel: Lease.Cancel): Response {
+      if (!cancel.turn) return json({ error: 'request not found' }, 404)
+      const running = cancel.turn.report.status === 'running'
+      if (!running && !cancel.dequeued) return json(cancel.turn.report)
+      return json(cancel.turn.report, running ? 202 : 200)
+    }
+
+    private claim(): void {
+      if (this.leased !== undefined && Lease.current(this.metadata) === this.leased) return
+      this.runner = undefined
+      this.leased = Lease.take(this.metadata)
+      this.fence()
+      this.release()
+    }
+
+    private async forwardCancel(id: string): Promise<Lease.Cancel | undefined> {
+      if (this.runnerDue() === undefined) return undefined
+      let answer!: (cancel: Lease.Cancel) => void
+      const answered = new Promise<Lease.Cancel>((resolve) => {
+        answer = resolve
+      })
+      const waiting = this.runnerCancels.get(id) ?? new Set()
+      waiting.add(answer)
+      this.runnerCancels.set(id, waiting)
+      const cancel = await Promise.race([answered, this.awaitRunner().then(() => undefined)])
+      waiting.delete(answer)
+      if (!waiting.size && this.runnerCancels.get(id) === waiting) this.runnerCancels.delete(id)
+      return cancel
+    }
+
+    private renewed(epoch: number): Lease.Stale | undefined {
+      const stale = Lease.check(this.metadata, { epoch })
+      if (!stale) this.runner = { beat: Date.now(), epoch }
+      return stale
+    }
+
+    private release(): void {
+      for (const release of this.runnerWaiters) release()
+      this.runnerWaiters.clear()
+    }
+
+    private runnerDue(): number | undefined {
+      if (!this.runner) return undefined
+      const due = Lease.due(this.runner, {
+        delay: policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
+        metadata: this.metadata,
+        now: Date.now(),
+      })
+      if (due === undefined) {
+        this.runner = undefined
+        this.release()
+      }
+      return due
+    }
+
+    private watched(): boolean {
+      return this.ctx.getWebSockets(watchTag).length > 0 || this.eventHub.listening()
+    }
+
+    private async workerTurn(
+      scope: string,
+      turn: NonNullable<Lease.Begin['turn']>,
+    ): Promise<Lease.Turn | null> {
+      const base = turn.descriptor
+      const input = turn.input as any
+      if (
+        options.driver !== 'worker' ||
+        scope !== ownerScope ||
+        options.remoteSubagents ||
+        options.workspace !== false ||
+        base.hand_token !== undefined ||
+        base.read_only ||
+        !this.current(base)
+      )
+        return null
+      if (
+        this.metadata.get('authority') !==
+          JSON.stringify({ account_id: base.account_id, session_name: base.session_name }) ||
+        (options.recordSession && this.metadata.get('recorded') === undefined) ||
+        this.metadata.get(this.sessionKey(scope)) === undefined ||
+        this.metadata.get(`model_provider:${scope}`) === undefined ||
+        this.hands.get(scope)?.size ||
+        this.metadata.first('background:') ||
+        this.metadata.get('child_notices') !== undefined
+      )
+        return null
+      if (
+        typeof input?.request_id !== 'string' ||
+        !input.request_id.trim() ||
+        typeof input.prompt !== 'string' ||
+        !input.prompt.trim() ||
+        this.invalidTurn(input) ||
+        input.steer ||
+        input.hand !== undefined ||
+        input.images !== undefined
+      )
+        return null
+      const subagents = this.metadata.get(`subagents:${scope}`)
+      if ((subagents === undefined ? options.subagents : subagents === 'true') !== false)
+        return null
+      await this.planned(scope, base)
+      const descriptor = this.bound(scope, base)
+      const fixed = [
+        ['claude_orchestration', descriptor.claude_orchestration],
+        ['codex_orchestration', descriptor.codex_orchestration],
+        ['executor', descriptor.executor_id ?? ''],
+        ['model', descriptor.model],
+        ['payer', descriptor.payer],
+        ['provider', descriptor.provider],
+        ['subagents', descriptor.subagents],
+      ] as const
+      if (
+        this.executorEnabled(descriptor) ||
+        fixed.some(([name, value]) => input[name] !== undefined && input[name] !== value) ||
+        (descriptor.payer === 'plan' && !descriptor.subscription)
+      )
+        return null
+      this.shapeTurn(descriptor, input)
+      descriptor.thinking = input.thinking
+      descriptor.web_search = input.web_search
+      descriptor.project_instructions = input.project_instructions || undefined
+      return {
+        ...(descriptor.provider === 'codex' || options.harnesses === 'both'
+          ? { date: this.sessionDate(scope) }
+          : {}),
+        descriptor,
+        opening: this.opening(this.metadata.get(this.sessionKey(scope))!, descriptor),
+      }
     }
 
     private fence(): void {
@@ -5502,6 +5757,7 @@ export declare namespace create {
     cellInterruptChecks?: number
     cellMemoryBytes?: number
     cellYieldMs?: number
+    driver?: 'object' | 'worker'
     subagentPageLimit?: number
     subagents?: boolean
     remoteSubagents?: boolean

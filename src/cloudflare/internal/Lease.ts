@@ -1,19 +1,44 @@
 import type * as Contracts from '../../Contracts.ts'
+import type * as App from '../App.ts'
 import type * as Sql from '../Sql.ts'
 import type * as Blobs from './Blobs.ts'
 import type * as Metadata from './Metadata.ts'
+
+export type Beat = Stale | { cancels: string[]; kind: 'held'; watchers: boolean }
+
+export type Begin = { scope: string; turn?: { descriptor: App.SessionDescriptor; input: unknown } }
 
 export type Begun =
   | {
       epoch: number
       kind: 'leased'
       metadata: Record<string, string>
+      recovery_ms: number
       session_id: string
+      turn?: Turn
       value_limit: number
+      watchers: boolean
     }
   | { kind: 'busy' }
+  | { kind: 'refused' }
+
+export type Cancelled = Cancel & { epoch: number; request_id: string }
+
+export type Cancel = { dequeued?: boolean; turn: Contracts.TurnView | null }
+
+export type End = { epoch: number; outcome: 'pending' | 'settled' }
+
+export type Ended = Stale | { kind: 'ended' }
+
+export type Held = { beat: number; epoch: number }
+
+export type Lived = { epoch: number; events: Contracts.LoggedEvent[] }
+
+export type Published = Lived & { bytes: number[] }
 
 export type Stale = { epoch: number; kind: 'stale' }
+
+export type Turn = { date?: string; descriptor: App.SessionDescriptor; opening: string }
 
 export const epochKey = 'runner_epoch'
 
@@ -42,8 +67,26 @@ export declare namespace bound {
   type Options = { scope: string }
 }
 
+export function check(metadata: Metadata.Metadata, options: check.Options): Stale | undefined {
+  const epoch = current(metadata)
+  return epoch === options.epoch ? undefined : { epoch, kind: 'stale' }
+}
+
+export declare namespace check {
+  type Options = { epoch: number }
+}
+
 export function current(metadata: Metadata.Metadata): number {
   return Number(metadata.get(epochKey) ?? '0')
+}
+
+export function due(held: Held, options: due.Options): number | undefined {
+  const at = held.beat + options.delay
+  return current(options.metadata) === held.epoch && options.now < at ? at : undefined
+}
+
+export declare namespace due {
+  type Options = { delay: number; metadata: Metadata.Metadata; now: number }
 }
 
 export function get(blobs: Blobs.Blobs, options: get.Options): get.ReturnType {
