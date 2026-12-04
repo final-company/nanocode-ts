@@ -6,6 +6,8 @@ const cellsPrefix = new TextEncoder().encode('\0nanocode-cells\0')
 
 const checkBytes = 8
 
+const emptyBody = new Uint8Array()
+
 const encoder = new TextEncoder()
 
 const hashBytes = 32
@@ -49,10 +51,12 @@ const sqlText = {
     'SELECT CAST(seq AS TEXT), body FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq >= CAST(?2 AS INTEGER) AND seq <= CAST(?3 AS INTEGER) ORDER BY seq',
   putTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
+  readGateSpill:
+    'SELECT CAST(seq AS TEXT), body FROM mws_spill WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND piece < 0 ORDER BY seq, piece',
   readHead:
     'SELECT CAST(h.epoch AS TEXT), CAST(coalesce(g.seq, 0) AS TEXT), CAST(h.root AS TEXT), CAST(g.check_word AS TEXT), h.id FROM mws_head h LEFT JOIN (SELECT seq, check_word FROM mws_gate WHERE session = CAST(?1 AS INTEGER) ORDER BY seq DESC LIMIT 1) g WHERE h.session = CAST(?1 AS INTEGER)',
   readSpill:
-    'SELECT CAST(seq AS TEXT), body FROM mws_spill WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) ORDER BY seq, piece',
+    'SELECT CAST(seq AS TEXT), body FROM mws_spill WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND piece >= 0 ORDER BY seq, piece',
   readTables:
     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('mws_head', 'mws_spill')",
   readTemplate: 'SELECT body FROM mws_template WHERE digest = ?1',
@@ -278,14 +282,15 @@ export function create(options: create.Options = {}): create.ReturnType {
 
         const check = gateCheck(request.gate)
         const fixed = i64TextMax * 3
-        if (fixed + request.gate.length > valueLimit)
+        const room = valueLimit - fixed
+        const gateSpilled = fixed + request.gate.length > valueLimit
+        const inlineGate = gateSpilled ? 0 : request.gate.length
+        const chunksSpilled =
+          request.chunks.length > 0 && fixed + inlineGate + request.chunks.length > valueLimit
+        if ((gateSpilled || chunksSpilled) && room <= 0)
           throw new Error(
-            `a gate of ${request.gate.length} bytes exceeds the host's ${valueLimit}-byte row limit`,
+            `the host's ${valueLimit}-byte row limit leaves no room for a spilled piece`,
           )
-
-        const spilled =
-          request.chunks.length > 0 &&
-          fixed + request.gate.length + request.chunks.length > valueLimit
 
         return this.ctx.storage.transactionSync((): Contracts.GateAppended => {
           const current = this.#head(key)
@@ -301,34 +306,46 @@ export function create(options: create.Options = {}): create.ReturnType {
             return { head: gateHead(current), status: 'fenced' }
 
           const nextRoot = request.compaction ? request.seq : current.root
-          const inlineChunks = request.chunks.length === 0 || spilled ? null : blob(request.chunks)
+          const inlineBody = gateSpilled ? blob(emptyBody) : blob(request.gate)
+          const inlineChunks =
+            request.chunks.length === 0 || chunksSpilled ? null : blob(request.chunks)
           this.ctx.storage.sql.exec(
             sqlText.insertGate,
             signed(key),
             String(request.seq),
             signed(check),
-            blob(request.gate),
+            inlineBody,
             inlineChunks,
           )
-          if (spilled) {
+          if (gateSpilled || chunksSpilled) {
             if (!this.#hasSpill) {
               this.ctx.storage.sql.exec(spillSchema)
               this.#hasSpill = true
             }
-            const room = valueLimit - i64TextMax * 3
-            if (room <= 0)
-              throw new Error(
-                `the host's ${valueLimit}-byte row limit leaves no room for a chunk piece`,
-              )
-            for (let piece = 0; piece * room < request.chunks.length; piece++) {
-              const slice = request.chunks.subarray(piece * room, (piece + 1) * room)
-              this.ctx.storage.sql.exec(
-                sqlText.insertSpill,
-                signed(key),
-                String(request.seq),
-                String(piece),
-                blob(slice),
-              )
+            if (gateSpilled) {
+              const count = Math.ceil(request.gate.length / room)
+              for (let index = 0; index < count; index++) {
+                const slice = request.gate.subarray(index * room, (index + 1) * room)
+                this.ctx.storage.sql.exec(
+                  sqlText.insertSpill,
+                  signed(key),
+                  String(request.seq),
+                  String(index - count),
+                  blob(slice),
+                )
+              }
+            }
+            if (chunksSpilled) {
+              for (let piece = 0; piece * room < request.chunks.length; piece++) {
+                const slice = request.chunks.subarray(piece * room, (piece + 1) * room)
+                this.ctx.storage.sql.exec(
+                  sqlText.insertSpill,
+                  signed(key),
+                  String(request.seq),
+                  String(piece),
+                  blob(slice),
+                )
+              }
             }
           }
           if (nextRoot !== current.root)
@@ -596,9 +613,10 @@ export function create(options: create.Options = {}): create.ReturnType {
 
     #ensureCore(): void {
       if (this.#initialized) return
+      if (this.#ready(false)) return
       for (const statement of coreSchema) this.ctx.storage.sql.exec(statement)
       this.#initialized = true
-      this.#hasSpill ??= false
+      this.#hasSpill = false
     }
 
     #head(key: bigint): HeadRow | undefined {
@@ -615,17 +633,40 @@ export function create(options: create.Options = {}): create.ReturnType {
       if (start > head.last) return { gates: [], head }
 
       const gates: Uint8Array[] = []
+      const spilled: { index: number; seq: number }[] = []
       let expected = start
       for (const columns of this.ctx.storage.sql
         .exec(sqlText.liveAfter, signed(key), String(start), String(head.last))
         .raw()) {
         const seq = integer(columns[0])
         if (seq !== expected) throw new Error(`the live gates skip from ${expected} to ${seq}`)
-        gates.push(bytes(columns[1]))
+        const body = bytes(columns[1])
+        if (body.length === 0) spilled.push({ index: gates.length, seq })
+        gates.push(body)
         expected++
       }
       if (expected !== head.last + 1)
         throw new Error(`the live gates end at ${expected - 1} below the head's ${head.last}`)
+
+      if (spilled.length > 0) {
+        if (!this.#hasSpill) throw new Error('a spilled gate row is missing')
+        const wanted = `[${spilled.map((entry) => entry.seq).join(',')}]`
+        const parts = new Map<number, Uint8Array[]>()
+        for (const columns of this.ctx.storage.sql
+          .exec(sqlText.readGateSpill, signed(key), wanted)
+          .raw()) {
+          const seq = integer(columns[0])
+          const list = parts.get(seq) ?? []
+          list.push(bytes(columns[1]))
+          parts.set(seq, list)
+        }
+        for (const entry of spilled) {
+          const pieces = parts.get(entry.seq)
+          if (!pieces || pieces.length === 0)
+            throw new Error(`spilled gate ${entry.seq} is missing`)
+          gates[entry.index] = concat(pieces)
+        }
+      }
       return { gates, head }
     }
 

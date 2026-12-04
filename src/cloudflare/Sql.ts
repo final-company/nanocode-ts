@@ -34,7 +34,7 @@ export type Host = Contracts.SqlHost & {
   ): Contracts.SqlValue[][][]
 }
 
-export const valueLimitBytes = 8_388_608
+export const valueLimitBytes = 2_097_152
 
 const integerBytes = BigInt64Array.BYTES_PER_ELEMENT
 

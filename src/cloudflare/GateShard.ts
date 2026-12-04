@@ -94,16 +94,21 @@ function segmentStatements(seg: number) {
     flush: `INSERT INTO ${rows} (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ?2, ?3, nullif(?4, x''))`,
     frames: `SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[2]') AS TEXT), CAST(json_extract(j.value, '$[3]') AS TEXT) FROM ${rows} s, json_each(s.dir) j WHERE s.id > (SELECT coalesce(max(id), 0) FROM ${rows}) - CAST(?1 AS INTEGER) ORDER BY s.id`,
     last: `SELECT CAST(coalesce(max(id), 0) AS TEXT) FROM ${rows}`,
-    live: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')), CAST(json_extract(s.dir, ?1 || '[0]') AS TEXT) FROM ${rows} s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id`,
-    pieces: `SELECT CAST(row AS TEXT), CAST(session AS TEXT), body FROM ${spill} WHERE row >= CAST(?1 AS INTEGER) AND row <= CAST(?2 AS INTEGER) ORDER BY row, session, piece`,
+    live: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), CASE WHEN json_extract(s.dir, ?1 || '[4]') > 0 THEN substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')) ELSE x'' END, CAST(json_extract(s.dir, ?1 || '[0]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[5]') AS TEXT) FROM ${rows} s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id`,
+    pieces: `SELECT CAST(row AS TEXT), CAST(session AS TEXT), CAST(piece AS TEXT), body FROM ${spill} WHERE row >= CAST(?1 AS INTEGER) AND row <= CAST(?2 AS INTEGER) ORDER BY row, session, piece`,
     rows: `SELECT CAST(id AS TEXT), body, dir FROM ${rows} WHERE id > CAST(?1 AS INTEGER) AND id <= CAST(?2 AS INTEGER) ORDER BY id`,
     spill: `INSERT INTO ${spill} (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)`,
-    spilled: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM ${rows} s JOIN ${spill} p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece`,
+    spilled: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM ${rows} s JOIN ${spill} p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND p.piece >= 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece`,
+    spilledGates: `${walk}SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM ${rows} s JOIN ${spill} p ON p.row = s.id AND p.session = CAST(?4 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[4]') = 0 AND p.piece < 0 ORDER BY s.id, p.piece`,
     tips: `SELECT CAST(id AS TEXT), tips FROM ${rows} WHERE id > (SELECT coalesce(max(id), 0) FROM ${rows}) - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1`,
   }
 }
 
 type AgentTip = { check: bigint; last: number; root: number; row: number }
+
+type Spill = { chunks: boolean; gate: boolean }
+
+type Spilled = { body: Uint8Array; gate: boolean; key: bigint }
 
 type Frame = {
   check: bigint
@@ -114,7 +119,7 @@ type Frame = {
   root: number
   seq: number
   settle(appended: Contracts.GateAppended): void
-  spilled: boolean
+  spilled: Spill
 }
 
 type Row = {
@@ -122,7 +127,7 @@ type Row = {
   bodyLength: number
   dir: string
   id: number
-  spills: [bigint, Uint8Array][]
+  spills: Spilled[]
   tips: Uint8Array
 }
 
@@ -343,14 +348,15 @@ function gateCheck(gate: Uint8Array): bigint {
   return check
 }
 
-function spills(request: Contracts.GateAppend, policy: Policy): boolean {
+function spills(request: Contracts.GateAppend, policy: Policy): Spill {
   const fixed = rowFixedMax + dirEntryMax
-  const gate = request.gate.length
-  if (fixed + gate > policy.valueLimit)
-    throw new Error(
-      `a gate of ${gate} bytes exceeds the host's ${policy.valueLimit}-byte row limit`,
-    )
-  return fixed + gate + request.chunks.length > policy.valueLimit
+  if (fixed > policy.valueLimit)
+    throw new Error(`the host's ${policy.valueLimit}-byte row limit leaves no room for a shard row`)
+  const gate = fixed + request.gate.length > policy.valueLimit
+  const inlineGate = gate ? 0 : request.gate.length
+  const chunks =
+    request.chunks.length > 0 && fixed + inlineGate + request.chunks.length > policy.valueLimit
+  return { chunks, gate }
 }
 
 function open(state: Building, options: { forced: boolean; id: number }): Row {
@@ -373,12 +379,13 @@ function bound(row: Row): number {
 
 function entry(row: Row, options: { frame: Frame; key: bigint; prev: number }): string {
   const frame = options.frame
-  const off = row.bodyLength + 1
+  const off = frame.spilled.gate ? 0 : row.bodyLength + 1
   const length = frame.gate.length
+  const chunkBase = frame.spilled.gate ? row.bodyLength + 1 : off + length
   const [chunkOff, chunkLength] = (() => {
     if (frame.chunks.length === 0) return [0, 0]
-    if (frame.spilled) return [0, frame.chunks.length]
-    return [off + length, frame.chunks.length]
+    if (frame.spilled.chunks) return [0, frame.chunks.length]
+    return [chunkBase, frame.chunks.length]
   })()
   const separator = row.dir === '' ? '' : ','
   return `${separator}"${signed(options.key)}":[${options.prev},${frame.seq},${frame.root},${signed(frame.check)},${off},${length},${chunkOff},${chunkLength}]`
@@ -386,10 +393,13 @@ function entry(row: Row, options: { frame: Frame; key: bigint; prev: number }): 
 
 function place(row: Row, options: { frame: Frame; key: bigint; text: string; tips: Tips }) {
   const frame = options.frame
-  row.body.push(frame.gate)
-  row.bodyLength += frame.gate.length
-  if (frame.spilled) row.spills.push([options.key, frame.chunks])
+  if (frame.spilled.gate) row.spills.push({ body: frame.gate, gate: true, key: options.key })
   else {
+    row.body.push(frame.gate)
+    row.bodyLength += frame.gate.length
+  }
+  if (frame.spilled.chunks) row.spills.push({ body: frame.chunks, gate: false, key: options.key })
+  else if (frame.chunks.length > 0) {
     row.body.push(frame.chunks)
     row.bodyLength += frame.chunks.length
   }
@@ -435,9 +445,28 @@ function build(
         )
 
       const text = entry(row, { frame, key, prev: state.tips.get(key)?.row ?? 0 })
-      const size = frame.gate.length + (frame.spilled ? 0 : frame.chunks.length)
+      const size =
+        (frame.spilled.gate ? 0 : frame.gate.length) +
+        (frame.spilled.chunks ? 0 : frame.chunks.length)
       if ((row.dir === '' && row.tips.length === 0) || fits(row, size + text.length)) {
         place(row, { frame, key, text, tips: state })
+        break
+      }
+
+      if (row.dir === '' && options.policy.tipsEvery === 1) {
+        const forced: Frame = {
+          ...frame,
+          spilled: {
+            chunks: frame.chunks.length > 0,
+            gate: true,
+          },
+        }
+        const forcedText = entry(row, { frame: forced, key, prev: state.tips.get(key)?.row ?? 0 })
+        if (!fits(row, forcedText.length))
+          throw new Error(
+            `the shard's tips of ${state.tips.size} sessions exceed the host's row limit`,
+          )
+        place(row, { frame: forced, key, text: forcedText, tips: state })
         break
       }
 
@@ -467,7 +496,7 @@ function concat(parts: readonly Uint8Array[]): Uint8Array {
 
 function pieceRoom(policy: Policy, options: { key: bigint; row: number }): number {
   const limit = policy.valueLimit
-  const room = limit - (String(options.row).length + i64TextMax * 2 + options.key.toString().length)
+  const room = limit - (String(options.row).length + signed(options.key).length + i64TextMax)
   if (room <= 0)
     throw new Error(`the host's ${limit}-byte row limit leaves no room for a chunk piece`)
   return room
@@ -477,10 +506,26 @@ function write(storage: DurableObjectStorage, options: { built: Built; policy: P
   const built = options.built
   const pieces: [number, bigint, number, Uint8Array][] = []
   for (const row of built.rows)
-    for (const [key, chunks] of row.spills) {
-      const room = pieceRoom(options.policy, { key, row: row.id })
-      for (let piece = 0; piece * room < chunks.length; piece++)
-        pieces.push([row.id, key, piece, chunks.subarray(piece * room, (piece + 1) * room)])
+    for (const spilled of row.spills) {
+      const room = pieceRoom(options.policy, { key: spilled.key, row: row.id })
+      if (spilled.gate) {
+        const count = Math.ceil(spilled.body.length / room)
+        for (let index = 0; index < count; index++)
+          pieces.push([
+            row.id,
+            spilled.key,
+            index - count,
+            spilled.body.subarray(index * room, (index + 1) * room),
+          ])
+      } else {
+        for (let piece = 0; piece * room < spilled.body.length; piece++)
+          pieces.push([
+            row.id,
+            spilled.key,
+            piece,
+            spilled.body.subarray(piece * room, (piece + 1) * room),
+          ])
+      }
     }
 
   const segment = segmentStatements(built.seg)
@@ -598,7 +643,9 @@ function segmentOf(all: readonly Segment[], row: number): Segment {
 
 type Spilling = { body: Uint8Array; dir: string; id: number }
 
-function encodePack(rows: readonly Spilling[], pieces: Map<string, Uint8Array[]>) {
+type PackPieces = { chunks: Map<string, Uint8Array[]>; gates: Map<string, Uint8Array[]> }
+
+function encodePack(rows: readonly Spilling[], pieces: PackPieces) {
   const slices = new Map<
     bigint,
     { first: number; frames: Uint8Array[]; last: number; prev: number }
@@ -624,11 +671,14 @@ function encodePack(rows: readonly Spilling[], pieces: Map<string, Uint8Array[]>
       const chunkOff = field(6)
       const chunkLength = field(7)
 
-      const gate = row.body.subarray(off - 1, off - 1 + length)
+      const gate =
+        off > 0
+          ? row.body.subarray(off - 1, off - 1 + length)
+          : concat(pieces.gates.get(`${row.id}:${name}`) ?? [])
       const chunks = (() => {
         if (chunkOff > 0) return row.body.subarray(chunkOff - 1, chunkOff - 1 + chunkLength)
         if (chunkLength === 0) return emptyTail
-        return concat(pieces.get(`${row.id}:${name}`) ?? [])
+        return concat(pieces.chunks.get(`${row.id}:${name}`) ?? [])
       })()
       if (gate.length !== length || chunks.length !== chunkLength)
         throw new Error(`row ${row.id} is shorter than its frame of session ${name}`)
@@ -1448,13 +1498,43 @@ export function create(options: create.Options): create.ReturnType {
       const tables = segmentStatements(segment.seg)
       const params = [path(options.key), String(options.row), String(options.stop)]
       const frames: Piece[] = []
+      const expectedLengths = new Map<number, number>()
       let found: { earliest: number; prev: number } | undefined
+      let hasSpilledGates = false
       for (const columns of sql.exec(tables.live, ...params).raw()) {
         const seq = integer(columns[0])
+        const gate = bytes(columns[1])
+        const length = integer(columns[3])
         found ??= { earliest: seq, prev: integer(columns[2]) }
-        frames.push({ chunks: emptyTail, gate: bytes(columns[1]), seq })
+        if (gate.length === 0) {
+          hasSpilledGates = true
+          expectedLengths.set(seq, length)
+        } else if (gate.length !== length)
+          throw new Error(`gate ${seq} answered ${gate.length} of ${length} bytes`)
+        frames.push({ chunks: emptyTail, gate, seq })
       }
       if (!found) throw new Error(`row ${options.row} holds no frame of the session`)
+
+      if (hasSpilledGates && !options.seqs) {
+        const gateParts = new Map<number, Uint8Array[]>()
+        for (const columns of sql.exec(tables.spilledGates, ...params, signed(options.key)).raw()) {
+          const seq = integer(columns[0])
+          const parts = gateParts.get(seq) ?? []
+          parts.push(bytes(columns[1]))
+          gateParts.set(seq, parts)
+        }
+        for (const frame of frames) {
+          const expectedLength = expectedLengths.get(frame.seq)
+          if (expectedLength === undefined) continue
+          const parts = gateParts.get(frame.seq)
+          const gate = parts ? concat(parts) : emptyTail
+          if (gate.length !== expectedLength)
+            throw new Error(
+              `spilled gate ${frame.seq} answered ${gate.length} of ${expectedLength} bytes`,
+            )
+          frame.gate = gate
+        }
+      }
       if (!options.seqs) return { ...found, frames }
 
       const wanted = `[${[...options.seqs].sort((a, b) => a - b).join(',')}]`
@@ -1568,15 +1648,17 @@ export function create(options: create.Options): create.ReturnType {
         const high = rows.at(-1)
         if (!low || !high) throw new Error(`segment ${segment.seg} holds no rows after ${after}`)
 
-        const pieces = new Map<string, Uint8Array[]>()
+        const chunkPieces = new Map<string, Uint8Array[]>()
+        const gatePieces = new Map<string, Uint8Array[]>()
         for (const columns of sql.exec(tables.pieces, String(low.id), String(high.id)).raw()) {
           const name = `${integer(columns[0])}:${text(columns[1])}`
-          const parts = pieces.get(name) ?? []
-          parts.push(bytes(columns[2]))
-          pieces.set(name, parts)
+          const target = integer(columns[2]) < 0 ? gatePieces : chunkPieces
+          const parts = target.get(name) ?? []
+          parts.push(bytes(columns[3]))
+          target.set(name, parts)
         }
 
-        const pack = encodePack(rows, pieces)
+        const pack = encodePack(rows, { chunks: chunkPieces, gates: gatePieces })
         const name = `${segment.seg}-${index}`
         await packs.bucket.put(`${packs.prefix}/${name}`, pack.bytes)
         made.push({ at: pack.at, first: low.id, last: high.id, length: pack.length, name })
