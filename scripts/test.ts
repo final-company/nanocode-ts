@@ -96,6 +96,7 @@ try {
         'test/session-writes.test.ts',
         'test/split-brain-repair.test.ts',
         'test/test-fixtures.test.ts',
+        'test/vercel-carry.test.ts',
       ],
       {
         cwd: Wasm.root,

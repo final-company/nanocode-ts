@@ -1,4 +1,4 @@
-import type { SessionState } from 'durable-harness'
+import type { DriveContext, SessionState } from 'durable-harness'
 import * as AgentRuntime from '../AgentRuntime.ts'
 import type * as Contracts from '../Contracts.ts'
 import * as Gateway from './Gateway.ts'
@@ -16,6 +16,7 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
   if (!session?.gates)
     throw new Error('the session is not on the gate log yet, so its next drive migrates it')
 
+  if (options.world) await Journal.load(options.world, state)
   const journal = Journal.read(state, options.replicas)
   const runtime = await AgentRuntime.instantiate(
     await (options.module ?? Wasm.load)(),
@@ -71,5 +72,6 @@ export declare namespace open {
   type Options = {
     module?: (() => Promise<WebAssembly.Module>) | undefined
     replicas?: Journal.Replicas | undefined
+    world?: DriveContext['world'] | undefined
   }
 }
