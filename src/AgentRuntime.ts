@@ -34,7 +34,8 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   const length = left.byteLength
   if (length !== right.byteLength) return false
   if (left === right) return true
-  const aligned = (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0 ? length >>> 2 : 0
+  const aligned =
+    (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0 ? length >>> 2 : 0
   if (aligned > 0) {
     const a = new Uint32Array(left.buffer, left.byteOffset, aligned)
     const b = new Uint32Array(right.buffer, right.byteOffset, aligned)
@@ -214,16 +215,12 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     take: (slot: number) => {
       const target = pushed.get(slot)
       pushed.delete(slot)
-      if (!target) return new Uint8Array(0)
-      return target.pooled
-        ? target.bytes.slice(0, target.offset)
-        : target.bytes.subarray(0, target.offset)
+      return target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0)
     },
   }
 }
 
 const snapshots = new WeakMap<WebAssembly.Module, Map<bigint, Uint8Array>>()
-const maxCachedSnapshots = 8
 
 export async function localEngine(
   module: WebAssembly.Module,
@@ -239,11 +236,11 @@ export async function localEngine(
   let exports: Exports | undefined
   let sql: ((statements: Uint8Array) => Uint8Array) | undefined
   let reply: Uint8Array = new Uint8Array(0)
-  let closed = false
   const stored = snapshots.get(module) ?? new Map<bigint, Uint8Array>()
   snapshots.set(module, stored)
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(exports!.memory.buffer, pointer, length)
+  let inlineBuffer: Uint8Array | undefined
   const pusher = createBodyPusher(bytes)
   const imports = {
     body_begin: (slot: number, length: number) => pusher.begin(slot, length),
@@ -262,7 +259,12 @@ export async function localEngine(
       body: number,
       bodyLength: number,
     ) => {
-      host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice())
+      const src = bytes(body, bodyLength)
+      if (!inlineBuffer || inlineBuffer.byteLength < bodyLength)
+        inlineBuffer = new Uint8Array(bodyLength)
+      const dst = new Uint8Array(inlineBuffer.buffer, 0, bodyLength)
+      dst.set(src)
+      host.dispatch(id, bytes(pointer, length), dst)
     },
     dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
       host.dispatch(id, bytes(pointer, length), pusher.take(slot)),
@@ -280,13 +282,7 @@ export async function localEngine(
       bytes(pointer, length).set(stored.get(setup)!)
     },
     snapshot_write: (setup: bigint, pointer: number, length: number) => {
-      stored.delete(setup)
       stored.set(setup, bytes(pointer, length).slice())
-      while (stored.size > maxCachedSnapshots) {
-        const oldest = stored.keys().next().value
-        if (oldest === undefined) break
-        stored.delete(oldest)
-      }
     },
   }
   const resume = {
@@ -303,32 +299,24 @@ export async function localEngine(
   const wasm = instance.exports as unknown as Exports
   exports = wasm
   return {
-    close() {
-      closed = true
-      exports = undefined
-      sql = undefined
-      reply = new Uint8Array(0)
-    },
     get memoryBytes() {
-      return closed || !exports ? 0 : exports.memory.buffer.byteLength
+      return wasm.memory.buffer.byteLength
     },
     enter(call, id, length, fill) {
-      if (closed || !exports) return
       if (call && fill) {
-        const pointer = exports.allocate(length)
-        fill(new Uint8Array(exports.memory.buffer, pointer, length))
-        exports[call](id, pointer, length)
+        const pointer = wasm.allocate(length)
+        fill(new Uint8Array(wasm.memory.buffer, pointer, length))
+        wasm[call](id, pointer, length)
       }
-      exports.poll()
+      wasm.poll()
     },
     resume(input, read) {
-      if (closed || !exports) throw new Error('the WASM engine is closed')
       sql = read
       try {
-        const pointer = exports.allocate(input.byteLength)
-        new Uint8Array(exports.memory.buffer, pointer, input.byteLength).set(input)
-        const at = exports.resume(pointer, input.byteLength)
-        return new Uint8Array(exports.memory.buffer, at, exports.output_length()).slice()
+        const pointer = wasm.allocate(input.byteLength)
+        new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+        const at = wasm.resume(pointer, input.byteLength)
+        return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
       } finally {
         sql = undefined
         reply = new Uint8Array(0)
@@ -1357,10 +1345,6 @@ async function create(
           await internal.shard(request.key).putTemplate({
             body: body.slice(request.digest),
             digest: body.slice(0, request.digest),
-            ...(request.epoch === undefined ? {} : { epoch: request.epoch }),
-            ...(request.session === undefined
-              ? {}
-              : { session: internal.gateSession(request.session) }),
           })
           return null
         }
@@ -3184,8 +3168,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
       active.pusher.push(slot, pointer, length),
     body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
       active.pusher.pushCache(slot, lo, hi, pointer, length),
-    body_push_cached: (slot: number, lo: number, hi: number) =>
-      active.pusher.pushCached(slot, lo, hi),
+    body_push_cached: (slot: number, lo: number, hi: number) => active.pusher.pushCached(slot, lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       active.host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (

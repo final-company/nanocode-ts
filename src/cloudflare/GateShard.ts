@@ -16,19 +16,18 @@ const frameHeaderBytes = Uint32Array.BYTES_PER_ELEMENT + Uint8Array.BYTES_PER_EL
 
 const moreFragments = 1
 
-const sqliteRowOverhead = 256
+const epoch = 1
 
 const hashBytes = 32
 
 const snapshotPrefix = new TextEncoder().encode('\u0000nanocode-snapshot\u0000')
-const spilledTemplateMarker = new Uint8Array([0, 0x6e, 0x63, 0x74, 0x73, 0x70, 0x69, 0x6c])
 
 const i64TextMax = '-9223372036854775808'.length
 
 const dirEntryMax =
   i64TextMax + '"":[]'.length + dirFields * i64TextMax + (dirFields - 1) + ','.length
 
-const rowFixedMax = i64TextMax + '{}'.length + sqliteRowOverhead
+const rowFixedMax = i64TextMax + '{}'.length
 
 const varintLow = 0x7f
 
@@ -39,10 +38,8 @@ const version = 2
 const segmentStates = { expired: 2, live: 0, packed: 1 } as const
 
 const schema = [
-  'CREATE TABLE IF NOT EXISTS mws_shard_session (session INTEGER PRIMARY KEY, id TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 1)',
+  'CREATE TABLE IF NOT EXISTS mws_shard_session (session INTEGER PRIMARY KEY, id TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID',
-  'CREATE TABLE IF NOT EXISTS mws_template_spill (digest BLOB NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (digest, piece)) WITHOUT ROWID',
-  'CREATE TABLE IF NOT EXISTS mws_shard_tip (session INTEGER PRIMARY KEY, last INTEGER NOT NULL, root INTEGER NOT NULL, row_id INTEGER NOT NULL, check_word INTEGER NOT NULL) WITHOUT ROWID',
   'DROP TABLE IF EXISTS mws_shard',
   'DROP TABLE IF EXISTS mws_shard_spill',
   'CREATE TABLE IF NOT EXISTS mws_shard_segment (seg INTEGER PRIMARY KEY, first INTEGER NOT NULL, opened INTEGER NOT NULL, state INTEGER NOT NULL)',
@@ -52,24 +49,14 @@ const schema = [
 ] as const
 
 const statements = {
-  allOwners: 'SELECT CAST(session AS TEXT), id, CAST(epoch AS TEXT) FROM mws_shard_session',
-  allTips:
-    'SELECT CAST(session AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT), CAST(row_id AS TEXT), CAST(check_word AS TEXT) FROM mws_shard_tip',
-  bumpEpoch: 'UPDATE mws_shard_session SET epoch = epoch + 1 WHERE session = CAST(?1 AS INTEGER)',
-  deleteOwner: 'DELETE FROM mws_shard_session WHERE session = CAST(?1 AS INTEGER)',
-  deleteTemplate: 'DELETE FROM mws_template WHERE digest = ?1',
-  deleteTemplateSpill: 'DELETE FROM mws_template_spill WHERE digest = ?1',
-  deleteTip: 'DELETE FROM mws_shard_tip WHERE session = CAST(?1 AS INTEGER)',
   expired: 'UPDATE mws_shard_segment SET state = 2 WHERE seg = CAST(?1 AS INTEGER)',
   firstSegment:
     'INSERT INTO mws_shard_segment (seg, first, opened, state) VALUES (1, 1, CAST(?1 AS INTEGER), 0) ON CONFLICT (seg) DO NOTHING',
   createFormats:
     'CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)',
   enrol:
-    'INSERT INTO mws_shard_session (session, id, epoch) VALUES (CAST(?1 AS INTEGER), ?2, 1) ON CONFLICT (session) DO NOTHING',
+    'INSERT INTO mws_shard_session (session, id) VALUES (CAST(?1 AS INTEGER), ?2) ON CONFLICT (session) DO NOTHING',
   forget: 'DELETE FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER)',
-  insertTemplateSpill:
-    'INSERT INTO mws_template_spill (digest, piece, body) VALUES (?1, CAST(?2 AS INTEGER), ?3)',
   open: 'INSERT INTO mws_shard_segment (seg, first, opened, state) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), 0)',
   pack: 'INSERT INTO mws_shard_pack (first, last, seg, name, at, length) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER))',
   packOf:
@@ -82,14 +69,10 @@ const statements = {
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING',
   upsertTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body',
-  upsertTip:
-    'INSERT INTO mws_shard_tip (session, last, root, row_id, check_word) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), CAST(?5 AS INTEGER)) ON CONFLICT (session) DO UPDATE SET last = excluded.last, root = excluded.root, row_id = excluded.row_id, check_word = excluded.check_word',
   readFormat: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
-  readTemplateSpill: 'SELECT body FROM mws_template_spill WHERE digest = ?1 ORDER BY piece',
   segments:
     'SELECT CAST(seg AS TEXT), CAST(first AS TEXT), CAST(opened AS TEXT), CAST(state AS TEXT) FROM mws_shard_segment ORDER BY seg',
-  session:
-    'SELECT id, CAST(epoch AS TEXT) FROM mws_shard_session WHERE session = CAST(?1 AS INTEGER)',
+  session: 'SELECT id FROM mws_shard_session WHERE session = CAST(?1 AS INTEGER)',
   template: 'SELECT body FROM mws_template WHERE digest = ?1',
   writeFormat:
     'INSERT INTO nanocode_formats (component, version) VALUES (?1, CAST(?2 AS INTEGER)) ON CONFLICT (component) DO UPDATE SET version = excluded.version',
@@ -122,8 +105,6 @@ function segmentStatements(seg: number) {
 }
 
 type AgentTip = { check: bigint; last: number; root: number; row: number }
-
-type Owner = { epoch: number; id: string }
 
 type Spill = { chunks: boolean; gate: boolean }
 
@@ -162,10 +143,9 @@ type Built = Tips & {
   rolled: Segment | undefined
   rows: Row[]
   seg: number
-  updatedTips: [bigint, AgentTip][]
 }
 
-type Warm = Tips & { lastRow: number; owners: Map<bigint, Owner>; segments: Segment[] }
+type Warm = Tips & { lastRow: number; segments: Segment[] }
 
 type Bucket = {
   delete(keys: string[]): Promise<void>
@@ -244,7 +224,7 @@ function path(key: bigint): string {
   return `$."${signed(key)}"`
 }
 
-function head(tip: AgentTip, epoch = 1): Contracts.GateHead {
+function head(tip: AgentTip): Contracts.GateHead {
   return { epoch, last: tip.last, root: tip.root }
 }
 
@@ -289,6 +269,19 @@ function takeWord(source: Uint8Array, at: Offset): bigint | undefined {
   const view = new DataView(source.buffer, source.byteOffset + at.offset, checkBytes)
   at.offset += checkBytes
   return view.getBigUint64(0, true)
+}
+
+function encodeTips(tips: Map<bigint, AgentTip>): Uint8Array {
+  const out: number[] = []
+  putVar(out, tips.size)
+  for (const [key, tip] of [...tips].sort(byKey)) {
+    putWord(out, key)
+    putVar(out, tip.last)
+    putVar(out, tip.root)
+    putVar(out, tip.row)
+    putWord(out, tip.check)
+  }
+  return Uint8Array.from(out)
 }
 
 function decodeTips(source: Uint8Array): Map<bigint, AgentTip> {
@@ -376,7 +369,7 @@ function open(state: Building, options: { forced: boolean; id: number }): Row {
     dir: '',
     id,
     spills: [],
-    tips: new Uint8Array(),
+    tips: due ? encodeTips(state.tips) : new Uint8Array(),
   }
 }
 
@@ -444,7 +437,6 @@ function build(
   }
   const rows: Row[] = []
   let row = open(state, { forced: rolled !== undefined, id: warm.lastRow + 1 })
-  const updatedTips: [bigint, AgentTip][] = []
   for (const [key, frame] of options.frames) {
     for (;;) {
       if (!fits(row, 0))
@@ -458,7 +450,6 @@ function build(
         (frame.spilled.chunks ? 0 : frame.chunks.length)
       if ((row.dir === '' && row.tips.length === 0) || fits(row, size + text.length)) {
         place(row, { frame, key, text, tips: state })
-        updatedTips.push([key, state.tips.get(key)!])
         break
       }
 
@@ -476,7 +467,6 @@ function build(
             `the shard's tips of ${state.tips.size} sessions exceed the host's row limit`,
           )
         place(row, { frame: forced, key, text: forcedText, tips: state })
-        updatedTips.push([key, state.tips.get(key)!])
         break
       }
 
@@ -491,16 +481,7 @@ function build(
     flushed.bytes += each.bodyLength + each.dir.length + each.tips.length
     if (each.tips.length > 0) flushed.tips++
   }
-  return {
-    flushed,
-    lastRow: row.id,
-    rolled,
-    rows,
-    seg,
-    tips: state.tips,
-    tipsRow: state.tipsRow,
-    updatedTips,
-  }
+  return { flushed, lastRow: row.id, rolled, rows, seg, tips: state.tips, tipsRow: state.tipsRow }
 }
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {
@@ -515,9 +496,7 @@ function concat(parts: readonly Uint8Array[]): Uint8Array {
 
 function pieceRoom(policy: Policy, options: { key: bigint; row: number }): number {
   const limit = policy.valueLimit
-  const room =
-    limit -
-    (String(options.row).length + signed(options.key).length + i64TextMax + sqliteRowOverhead)
+  const room = limit - (String(options.row).length + signed(options.key).length + i64TextMax)
   if (room <= 0)
     throw new Error(`the host's ${limit}-byte row limit leaves no room for a chunk piece`)
   return room
@@ -570,15 +549,6 @@ function write(storage: DurableObjectStorage, options: { built: Built; policy: P
       )
     for (const [row, key, piece, body] of pieces)
       storage.sql.exec(segment.spill, String(row), signed(key), String(piece), blob(body))
-    for (const [key, tip] of built.updatedTips)
-      storage.sql.exec(
-        statements.upsertTip,
-        signed(key),
-        String(tip.last),
-        String(tip.root),
-        String(tip.row),
-        signed(tip.check),
-      )
   })
   return pieces.length
 }
@@ -590,26 +560,7 @@ function migrate(storage: DurableObjectStorage) {
     const current = stored.done ? 0 : integer(stored.value[0])
     if (current > version)
       throw new Error(`${component} is stored at format ${current}, after the known ${version}`)
-    if (current === version) {
-      const cols = new Set(
-        [...storage.sql.exec('PRAGMA table_info(mws_shard_session)').raw()].map((row) =>
-          String(row[1]),
-        ),
-      )
-      storage.transactionSync(() => {
-        if (!cols.has('epoch'))
-          storage.sql.exec(
-            'ALTER TABLE mws_shard_session ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1',
-          )
-        storage.sql.exec(
-          'CREATE TABLE IF NOT EXISTS mws_template_spill (digest BLOB NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (digest, piece)) WITHOUT ROWID',
-        )
-        storage.sql.exec(
-          'CREATE TABLE IF NOT EXISTS mws_shard_tip (session INTEGER PRIMARY KEY, last INTEGER NOT NULL, root INTEGER NOT NULL, row_id INTEGER NOT NULL, check_word INTEGER NOT NULL) WITHOUT ROWID',
-        )
-      })
-      return
-    }
+    if (current === version) return
   }
 
   storage.transactionSync(() => {
@@ -631,11 +582,8 @@ function segments(storage: DurableObjectStorage): Segment[] {
 
 function load(storage: DurableObjectStorage, every: number): Warm {
   const all = segments(storage)
-  const owners = new Map<bigint, Owner>()
-  for (const row of storage.sql.exec(statements.allOwners).raw())
-    owners.set(unsigned(text(row[0])), { epoch: integer(row[2]), id: text(row[1]) })
   const current = all.at(-1)
-  if (!current) return { lastRow: 0, owners, segments: all, tips: new Map(), tipsRow: 0 }
+  if (!current) return { lastRow: 0, segments: all, tips: new Map(), tipsRow: 0 }
   if (current.state !== segmentStates.live)
     throw new Error(`the shard's newest segment ${current.seg} is not live`)
 
@@ -645,22 +593,10 @@ function load(storage: DurableObjectStorage, every: number): Warm {
   if (lastRow < current.first && current.seg !== 1)
     throw new Error(`segment ${current.seg} holds no row from its first ${current.first}`)
 
-  const tips = new Map<bigint, AgentTip>()
-  for (const row of storage.sql.exec(statements.allTips).raw()) {
-    tips.set(unsigned(text(row[0])), {
-      check: unsigned(text(row[4])),
-      last: integer(row[1]),
-      root: integer(row[2]),
-      row: integer(row[3]),
-    })
-  }
-  if (tips.size > 0 || lastRow === 0)
-    return { lastRow, owners, segments: all, tips, tipsRow: lastRow }
-
   const tipped = storage.sql.exec(segment.tips, window).raw().next()
   const frames = storage.sql.exec(segment.frames, window).raw()
 
-  const [tipsRow, legacyTips] = (() => {
+  const [tipsRow, tips] = (() => {
     if (!tipped.done) return [integer(tipped.value[0]), decodeTips(bytes(tipped.value[1]))] as const
     if (current.seg === 1 && lastRow < every) return [0, new Map<bigint, AgentTip>()] as const
     throw new Error(`segment ${current.seg} holds no tips within its last ${every} rows`)
@@ -673,14 +609,14 @@ function load(storage: DurableObjectStorage, every: number): Warm {
     if (typeof key !== 'string' || typeof check !== 'string')
       throw new Error('a shard frame holds no session key')
     if (row >= tipsRow)
-      legacyTips.set(unsigned(key), {
+      tips.set(unsigned(key), {
         check: unsigned(check),
         last: integer(columns[2]),
         root: integer(columns[3]),
         row,
       })
   }
-  return { lastRow, owners, segments: all, tips: legacyTips, tipsRow }
+  return { lastRow, segments: all, tips, tipsRow }
 }
 
 function text(value: unknown): string {
@@ -1001,12 +937,7 @@ async function answer(shard: Contracts.GateShard, wire: Wire): Promise<Wire> {
     case 'putTemplate': {
       const digest = count(request.digest, 'digest length')
       if (digest > tail.length) throw new Error('a gate shard template is truncated')
-      await shard.putTemplate({
-        body: tail.slice(digest),
-        digest: tail.slice(0, digest),
-        ...(request.epoch === undefined ? {} : { epoch: count(request.epoch, 'epoch') }),
-        ...(request.session === undefined ? {} : { session: wireSession(request.session) }),
-      })
+      await shard.putTemplate({ body: tail.slice(digest), digest: tail.slice(0, digest) })
       return { json: null, tail: emptyTail }
     }
     case 'template': {
@@ -1099,7 +1030,6 @@ export function connect(
       if (!socket)
         throw new ClosedError(`the gate shard refused the WebSocket with status ${response.status}`)
 
-      let closed = false
       socket.accept()
       socket.binaryType = 'arraybuffer'
       socket.addEventListener('message', (event) => {
@@ -1111,21 +1041,13 @@ export function connect(
         }
       })
       socket.addEventListener('close', (event) => {
-        closed = true
         if (link.state === 'open' && link.socket === socket)
           drop(new ClosedError(`the gate shard socket closed with code ${event.code}`))
       })
       socket.addEventListener('error', () => {
-        closed = true
         if (link.state === 'open' && link.socket === socket)
           drop(new ClosedError('the gate shard socket failed'))
       })
-      if (
-        closed ||
-        socket.readyState === WebSocket.CLOSED ||
-        socket.readyState === WebSocket.CLOSING
-      )
-        throw new ClosedError('the gate shard socket closed during handshake')
       return socket
     }
 
@@ -1164,16 +1086,7 @@ export function connect(
         }, replyMs)
         calls.set(id, { deadline, parts: [], reject, resolve })
       })
-      try {
-        socket.send(frame)
-      } catch (error) {
-        const entry = calls.get(id)
-        if (entry) {
-          calls.delete(id)
-          clearTimeout(entry.deadline)
-        }
-        throw error instanceof Error ? error : new ClosedError(String(error))
-      }
+      socket.send(frame)
       return reply
     }
 
@@ -1244,12 +1157,7 @@ export function connect(
 
       async putTemplate(request) {
         const wire = {
-          json: {
-            digest: request.digest.length,
-            ...(request.epoch === undefined ? {} : { epoch: request.epoch }),
-            op: 'putTemplate',
-            ...(request.session === undefined ? {} : { session: sessionJson(request.session) }),
-          },
+          json: { digest: request.digest.length, op: 'putTemplate' },
           tail: concat([request.digest, request.body]),
         }
         const payload = fitting(wire)
@@ -1259,11 +1167,7 @@ export function connect(
       },
 
       async template(digest) {
-        const wire = { json: { op: 'template' }, tail: digest }
-        const payload = fitting(wire)
-        if (!payload) return stub.template(digest)
-
-        const reply = await send(payload)
+        const reply = await call({ json: { op: 'template' }, tail: digest })
         return reply.json === true ? reply.tail.slice() : null
       },
 
@@ -1341,24 +1245,21 @@ export function create(options: create.Options): create.ReturnType {
       }
     }
 
-    async append(request: Contracts.GateAppend): Promise<Contracts.GateAppended> {
+    append(request: Contracts.GateAppend): Promise<Contracts.GateAppended> {
       const warm = this.#warm()
       const key = checked(request.session)
-      const owner = warm.owners.get(key)
-      if (!owner) throw new Error('the session was never claimed')
-      if (owner.id !== request.session.id) throw collides(request.session)
       if (
         request.epoch !== request.head.epoch ||
-        request.head.epoch !== owner.epoch ||
+        request.head.epoch !== epoch ||
         request.seq !== request.head.last + 1
       )
-        return { head: this.#fenced(request.session), status: 'fenced' }
+        return Promise.resolve({ head: this.#fenced(request.session), status: 'fenced' })
 
       const spilled = spills(request, policy)
       const check = gateCheck(request.gate)
       const tip = warm.tips.get(key) ?? noTip
       if (this.#pending.has(key) || tip.last !== request.head.last)
-        return { head: head(tip, owner.epoch), status: 'fenced' }
+        return Promise.resolve({ head: head(tip), status: 'fenced' })
 
       let finish = () => {}
       const done = new Promise<void>((resolve) => {
@@ -1392,8 +1293,6 @@ export function create(options: create.Options): create.ReturnType {
 
       const key = checked(request.session)
       await this.#settled(key)
-      const owner = this.#ownerRow(key)
-      if (owner !== undefined && owner.id !== request.session.id) throw collides(request.session)
       const tip = this.#durable(key)
       if (!tip) throw new Error('a chunk row is missing')
 
@@ -1412,43 +1311,14 @@ export function create(options: create.Options): create.ReturnType {
 
     async claim(session: Contracts.GateSession): Promise<Contracts.GateHead> {
       const key = checked(session)
-      const owner = this.ctx.storage.transactionSync((): Owner => {
-        const existing = this.#ownerRow(key)
-        if (!existing) {
-          this.ctx.storage.sql.exec(statements.enrol, signed(key), session.id)
-          return { epoch: 1, id: session.id }
-        }
-        if (existing.id !== session.id) throw collides(session)
-        this.ctx.storage.sql.exec(statements.bumpEpoch, signed(key))
-        return { epoch: existing.epoch + 1, id: existing.id }
+      const owner = this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(statements.enrol, signed(key), session.id)
+        return this.#owner(key)
       })
-      this.#warm().owners.set(key, owner)
+      if (owner !== session.id) throw collides(session)
 
       await this.#settled(key)
-      return head(this.#durable(key) ?? noTip, owner.epoch)
-    }
-
-    async forget(session: Contracts.GateSession): Promise<void> {
-      const key = checked(session)
-      await this.#settled(key)
-      const warm = this.#warm()
-      const existing = this.#ownerRow(key)
-      if (!existing) return
-      if (existing.id !== session.id) throw collides(session)
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(statements.deleteTip, signed(key))
-        this.ctx.storage.sql.exec(statements.deleteOwner, signed(key))
-        const idBytes = new TextEncoder().encode(session.id)
-        for (const prefix of [snapshotPrefix, cellsPrefix]) {
-          const digest = new Uint8Array(prefix.length + idBytes.length)
-          digest.set(prefix, 0)
-          digest.set(idBytes, prefix.length)
-          this.ctx.storage.sql.exec(statements.deleteTemplate, blob(digest))
-          this.ctx.storage.sql.exec(statements.deleteTemplateSpill, blob(digest))
-        }
-      })
-      warm.tips.delete(key)
-      warm.owners.delete(key)
+      return head(this.#durable(key) ?? noTip)
     }
 
     async fetch(request: Request): Promise<Response> {
@@ -1480,15 +1350,15 @@ export function create(options: create.Options): create.ReturnType {
     async live(session: Contracts.GateSession): Promise<Contracts.GateLive> {
       const key = checked(session)
       await this.#settled(key)
-      const owner = this.#ownerRow(key)
-      if (owner === undefined) throw new Error('the session was never claimed')
-      if (owner.id !== session.id) throw collides(session)
       const tip = this.#durable(key)
       if (!tip) {
-        return { gates: [], head: head(noTip, owner.epoch) }
+        const owner = this.#owner(key)
+        if (owner === session.id) return { gates: [], head: head(noTip) }
+        if (owner !== undefined) throw collides(session)
+        throw new Error('the session was never claimed')
       }
 
-      const at = head(tip, owner.epoch)
+      const at = head(tip)
       const gates: Uint8Array[] = []
       let expected = first(at)
       for (const piece of await this.#chain(key, { seqs: undefined, tip })) {
@@ -1504,73 +1374,17 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     putTemplate(request: Contracts.GateTemplate): void {
-      const upsert =
+      const statement =
         hasPrefix(request.digest, snapshotPrefix) || hasPrefix(request.digest, cellsPrefix)
-      const overhead = request.digest.length + i64TextMax + sqliteRowOverhead
-      const room = policy.valueLimit - overhead
-      this.ctx.storage.transactionSync(() => {
-        if (request.session !== undefined) {
-          const key = checked(request.session)
-          const owner = this.#ownerRow(key)
-          if (!owner) throw new Error('the session was never claimed')
-          if (owner.id !== request.session.id) throw collides(request.session)
-          if (request.epoch !== undefined && owner.epoch !== request.epoch)
-            throw new Error(
-              `template write fenced: epoch ${request.epoch} !== current epoch ${owner.epoch}`,
-            )
-        }
-        if (
-          overhead + request.body.length <= policy.valueLimit &&
-          !equal(request.body, spilledTemplateMarker)
-        ) {
-          this.ctx.storage.sql.exec(
-            upsert ? statements.upsertTemplate : statements.putTemplate,
-            blob(request.digest),
-            blob(request.body),
-          )
-          if (upsert)
-            this.ctx.storage.sql.exec(statements.deleteTemplateSpill, blob(request.digest))
-          return
-        }
-        if (room <= 0)
-          throw new Error(
-            `the host's ${policy.valueLimit}-byte row limit leaves no room for a spilled template`,
-          )
-        if (!upsert) {
-          const existing = this.ctx.storage.sql
-            .exec(statements.template, blob(request.digest))
-            .raw()
-            .next()
-          if (!existing.done) return
-        }
-        this.ctx.storage.sql.exec(statements.deleteTemplateSpill, blob(request.digest))
-        this.ctx.storage.sql.exec(
-          statements.upsertTemplate,
-          blob(request.digest),
-          blob(spilledTemplateMarker),
-        )
-        for (let piece = 0; piece * room < request.body.length; piece++) {
-          const slice = request.body.subarray(piece * room, (piece + 1) * room)
-          this.ctx.storage.sql.exec(
-            statements.insertTemplateSpill,
-            blob(request.digest),
-            String(piece),
-            blob(slice),
-          )
-        }
-      })
+          ? statements.upsertTemplate
+          : statements.putTemplate
+      this.ctx.storage.sql.exec(statement, blob(request.digest), blob(request.body))
     }
 
     template(digest: Uint8Array): Uint8Array | null {
       const rows = [...this.ctx.storage.sql.exec(statements.template, blob(digest)).raw()]
       if (rows.length > 1) throw new Error('mws_template answered more than one row')
-      if (!rows[0]) return null
-      const raw = bytes(rows[0][0])
-      if (!equal(raw, spilledTemplateMarker)) return raw
-      const parts: Uint8Array[] = []
-      for (const row of this.ctx.storage.sql.exec(statements.readTemplateSpill, blob(digest)).raw())
-        parts.push(bytes(row[0]))
-      return parts.length > 0 ? concat(parts) : raw
+      return rows[0] ? bytes(rows[0][0]) : null
     }
 
     async tip(session: Contracts.GateSession): Promise<Contracts.GateTip | null> {
@@ -1580,12 +1394,13 @@ export function create(options: create.Options): create.ReturnType {
 
     #tipNow(session: Contracts.GateSession): Contracts.GateTip | null {
       const key = checked(session)
-      const owner = this.#ownerRow(key)
-      if (owner === undefined) return null
-      if (owner.id !== session.id) throw collides(session)
       const tip = this.#durable(key)
-      if (tip) return { check: tip.check, head: head(tip, owner.epoch) }
-      return { check: null, head: head(noTip, owner.epoch) }
+      if (tip) return { check: tip.check, head: head(tip) }
+
+      const owner = this.#owner(key)
+      if (owner === undefined) return null
+      if (owner !== session.id) throw collides(session)
+      return { check: null, head: head(noTip) }
     }
 
     webSocketClose(socket: WebSocket, code: number, reason: string) {
@@ -1598,13 +1413,7 @@ export function create(options: create.Options): create.ReturnType {
         return
       }
 
-      let frame: { id: number; more: boolean; part: Uint8Array }
-      try {
-        frame = framed(message)
-      } catch {
-        socket.close(1002, 'a gate shard request frame is malformed')
-        return
-      }
+      const frame = framed(message)
       if (frame.more) {
         socket.close(1009, 'a gate shard request arrived in fragments')
         return
@@ -1643,7 +1452,6 @@ export function create(options: create.Options): create.ReturnType {
         const spilled = write(this.ctx.storage, { built, policy })
         this.#loaded = {
           lastRow: built.lastRow,
-          owners: warm.owners,
           segments: built.rolled ? [...warm.segments, built.rolled] : warm.segments,
           tips: built.tips,
           tipsRow: built.tipsRow,
@@ -1798,19 +1606,18 @@ export function create(options: create.Options): create.ReturnType {
       if (!packs || this.#maintaining) return
 
       this.#maintaining = (async () => {
-        const snapshot = [...this.#warm().segments]
-        for (const segment of snapshot.slice(0, -1))
-          if (segment.state === segmentStates.live) await this.#spill(packs, segment.seg)
+        const all = this.#warm().segments
+        for (const segment of all.slice(0, -1))
+          if (segment.state === segmentStates.live) await this.#spill(packs, segment)
 
-        const refreshed = [...this.#warm().segments]
-        for (const [index, segment] of refreshed.entries()) {
-          const next = refreshed[index + 1]
+        for (const [index, segment] of all.entries()) {
+          const next = all[index + 1]
           if (
-            (segment.state === segmentStates.packed || segment.state === segmentStates.expired) &&
+            segment.state === segmentStates.packed &&
             next &&
             next.opened + packs.retainMs <= Date.now()
           )
-            await this.#expire(packs, segment.seg)
+            await this.#expire(packs, segment)
         }
       })()
         .catch((error: unknown) => {
@@ -1821,13 +1628,11 @@ export function create(options: create.Options): create.ReturnType {
         })
     }
 
-    async #spill(packs: Packs, segId: number) {
-      const initial = this.#warm().segments.find((item) => item.seg === segId)
-      if (!initial || initial.state !== segmentStates.live) return
+    async #spill(packs: Packs, segment: Segment) {
       const sql = this.ctx.storage.sql
-      const tables = segmentStatements(initial.seg)
+      const tables = segmentStatements(segment.seg)
       const made: { at: number; first: number; last: number; length: number; name: string }[] = []
-      let after = initial.first - 1
+      let after = segment.first - 1
       for (let index = 0; ; index++) {
         const bound = sql.exec(tables.bound, String(after), String(packs.packBytes)).raw().next()
         if (bound.done) break
@@ -1841,7 +1646,7 @@ export function create(options: create.Options): create.ReturnType {
         }))
         const low = rows[0]
         const high = rows.at(-1)
-        if (!low || !high) throw new Error(`segment ${initial.seg} holds no rows after ${after}`)
+        if (!low || !high) throw new Error(`segment ${segment.seg} holds no rows after ${after}`)
 
         const chunkPieces = new Map<string, Uint8Array[]>()
         const gatePieces = new Map<string, Uint8Array[]>()
@@ -1854,7 +1659,7 @@ export function create(options: create.Options): create.ReturnType {
         }
 
         const pack = encodePack(rows, { chunks: chunkPieces, gates: gatePieces })
-        const name = `${initial.seg}-${index}`
+        const name = `${segment.seg}-${index}`
         await packs.bucket.put(`${packs.prefix}/${name}`, pack.bytes)
         made.push({ at: pack.at, first: low.id, last: high.id, length: pack.length, name })
         after = high.id
@@ -1866,31 +1671,29 @@ export function create(options: create.Options): create.ReturnType {
             statements.pack,
             String(pack.first),
             String(pack.last),
-            String(initial.seg),
+            String(segment.seg),
             pack.name,
             String(pack.at),
             String(pack.length),
           )
-        sql.exec(statements.packed, String(initial.seg))
+        sql.exec(statements.packed, String(segment.seg))
         for (const statement of tables.drop) sql.exec(statement)
       })
-      const liveSegment = this.#loaded?.segments.find((item) => item.seg === segId)
-      if (liveSegment) liveSegment.state = segmentStates.packed
+      segment.state = segmentStates.packed
     }
 
-    async #expire(packs: Packs, segId: number) {
+    async #expire(packs: Packs, segment: Segment) {
       const sql = this.ctx.storage.sql
       const names = this.ctx.storage.transactionSync(() => {
-        sql.exec(statements.expired, String(segId))
-        return [...sql.exec(statements.packsOf, String(segId)).raw()].map(
+        sql.exec(statements.expired, String(segment.seg))
+        return [...sql.exec(statements.packsOf, String(segment.seg)).raw()].map(
           (columns) => `${packs.prefix}/${text(columns[0])}`,
         )
       })
-      const liveSegment = this.#loaded?.segments.find((item) => item.seg === segId)
-      if (liveSegment) liveSegment.state = segmentStates.expired
+      segment.state = segmentStates.expired
       if (names.length > 0) await packs.bucket.delete(names)
 
-      sql.exec(statements.forget, String(segId))
+      sql.exec(statements.forget, String(segment.seg))
     }
 
     #durable(key: bigint): AgentTip | undefined {
@@ -1903,15 +1706,11 @@ export function create(options: create.Options): create.ReturnType {
       return tip.head
     }
 
-    #ownerRow(key: bigint): Owner | undefined {
-      const warm = this.#loaded?.owners.get(key)
-      if (warm) return warm
+    #owner(key: bigint): string | undefined {
       const row = this.ctx.storage.sql.exec(statements.session, signed(key)).raw().next()
       if (row.done) return undefined
-      const id = row.value[0]
-      if (typeof id !== 'string') throw new Error('a session id is not text')
-      const owner = { epoch: integer(row.value[1]), id }
-      this.#loaded?.owners.set(key, owner)
+      const owner = row.value[0]
+      if (typeof owner !== 'string') throw new Error('a session id is not text')
       return owner
     }
 
@@ -1920,10 +1719,7 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     #warm(): Warm {
-      if (!this.#loaded) {
-        this.#loaded = load(this.ctx.storage, policy.tipsEvery)
-        this.#maintain()
-      }
+      this.#loaded ??= load(this.ctx.storage, policy.tipsEvery)
       return this.#loaded
     }
   }

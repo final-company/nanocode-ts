@@ -43,7 +43,6 @@ export function bytes(values: readonly Contracts.SqlValue[]): number {
   for (const value of values) {
     if (typeof value === 'string') total += Utf8.length(value)
     else if (value instanceof ArrayBuffer) total += value.byteLength
-    else if (ArrayBuffer.isView(value)) total += value.byteLength
     else if (typeof value === 'number') total += integerBytes
   }
   return total
@@ -65,9 +64,7 @@ export function create(storage: Storage, options: create.Options = {}): Host {
               ? value.length * 3
               : value instanceof ArrayBuffer
                 ? value.byteLength
-                : ArrayBuffer.isView(value)
-                  ? value.byteLength
-                  : integerBytes
+                : integerBytes
         if (most <= valueLimit) continue
 
         const bound = bytes(values)

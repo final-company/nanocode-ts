@@ -10,10 +10,8 @@ export type CommitOptions = {
 }
 
 export type Host = Contracts.SqlHost & {
-  clearStaleError(): void
   commitNext(commit: CommitOptions): void
   readonly epoch: number
-  lastStaleError(): StaleLeaseError | undefined
   readonly sole_writer: true
   readonly value_limit: number
   transaction(
@@ -77,41 +75,28 @@ export function create(
 
   const current = typeof stub === 'function' ? stub : () => stub
   let pendingCommit: CommitOptions | undefined
-  let staleError: StaleLeaseError | undefined
-
-  const mergeCommit = (
-    base: CommitOptions | undefined,
-    next: CommitOptions | undefined,
-  ): CommitOptions | undefined => {
-    if (!base && !next) return undefined
-    return {
-      ...(base?.alarm_ms === undefined ? {} : { alarm_ms: base.alarm_ms }),
-      ...(base?.bind === undefined && next?.bind === undefined
-        ? {}
-        : { bind: { ...base?.bind, ...next?.bind } }),
-      ...(base?.clear_pending_turn === undefined
-        ? {}
-        : { clear_pending_turn: base.clear_pending_turn }),
-      ...(base?.session_id === undefined ? {} : { session_id: base.session_id }),
-      ...(next?.alarm_ms === undefined ? {} : { alarm_ms: next.alarm_ms }),
-      ...(next?.clear_pending_turn === undefined
-        ? {}
-        : { clear_pending_turn: next.clear_pending_turn }),
-      ...(next?.session_id === undefined ? {} : { session_id: next.session_id }),
-    }
-  }
 
   return {
-    clearStaleError() {
-      staleError = undefined
-    },
     commitNext(commit: CommitOptions) {
-      pendingCommit = mergeCommit(pendingCommit, commit)
+      pendingCommit = {
+        ...(pendingCommit?.alarm_ms === undefined ? {} : { alarm_ms: pendingCommit.alarm_ms }),
+        ...(pendingCommit?.bind === undefined && commit.bind === undefined
+          ? {}
+          : { bind: { ...pendingCommit?.bind, ...commit.bind } }),
+        ...(pendingCommit?.clear_pending_turn === undefined
+          ? {}
+          : { clear_pending_turn: pendingCommit.clear_pending_turn }),
+        ...(pendingCommit?.session_id === undefined
+          ? {}
+          : { session_id: pendingCommit.session_id }),
+        ...(commit.alarm_ms === undefined ? {} : { alarm_ms: commit.alarm_ms }),
+        ...(commit.clear_pending_turn === undefined
+          ? {}
+          : { clear_pending_turn: commit.clear_pending_turn }),
+        ...(commit.session_id === undefined ? {} : { session_id: commit.session_id }),
+      }
     },
     epoch: options.epoch,
-    lastStaleError() {
-      return staleError
-    },
     sole_writer: true,
     async transaction(kind, operation, statements, access) {
       const writesGate =
@@ -125,8 +110,20 @@ export function create(
       const clearPending = writesGate ? attached?.clear_pending_turn : undefined
       const alarmMs =
         attached?.alarm_ms === null ? (writesGate ? null : undefined) : attached?.alarm_ms
-      const sentBind = attached?.bind
-      const sentSessionId = attached?.session_id
+      const result = await current().sqlTransaction({
+        ...(access === undefined ? {} : { access }),
+        ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
+        ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
+        ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
+        epoch: options.epoch,
+        kind,
+        operation,
+        ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
+        statements,
+      })
+      if (result.kind === 'stale')
+        throw new StaleLeaseError({ current: result.epoch, epoch: options.epoch })
+      if (result.kind === 'error') rethrowSqlError(result)
       if (attached !== undefined) {
         if (writesGate || (attached.clear_pending_turn === undefined && attached.alarm_ms !== null))
           pendingCommit = undefined
@@ -138,42 +135,6 @@ export function create(
               : { clear_pending_turn: attached.clear_pending_turn }),
           }
         }
-      }
-      const restore = () => {
-        if (attached === undefined) return
-        const consumed: CommitOptions = {
-          ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
-          ...(sentBind === undefined ? {} : { bind: sentBind }),
-          ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
-          ...(sentSessionId === undefined ? {} : { session_id: sentSessionId }),
-        }
-        pendingCommit = mergeCommit(consumed, pendingCommit)
-      }
-      let result: Lease.transaction.ReturnType
-      try {
-        result = await current().sqlTransaction({
-          ...(access === undefined ? {} : { access }),
-          ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
-          ...(sentBind === undefined ? {} : { bind: sentBind }),
-          ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
-          epoch: options.epoch,
-          kind,
-          operation,
-          ...(sentSessionId === undefined ? {} : { session_id: sentSessionId }),
-          statements,
-        })
-      } catch (error) {
-        restore()
-        throw error
-      }
-      if (result.kind === 'stale') {
-        restore()
-        staleError = new StaleLeaseError({ current: result.epoch, epoch: options.epoch })
-        throw staleError
-      }
-      if (result.kind === 'error') {
-        restore()
-        rethrowSqlError(result)
       }
       if (result.sideband !== undefined) options.onSideband?.(result.sideband)
       return result.rows

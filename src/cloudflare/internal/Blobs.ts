@@ -3,13 +3,9 @@ import * as Sql from '../Sql.ts'
 const createTable =
   'CREATE TABLE IF NOT EXISTS blob_parts (key TEXT NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (key, part)) WITHOUT ROWID'
 
-const rowOverhead = 256
-
 export type Blobs = {
-  delete(key: string): void
   get(key: string): Uint8Array | null
   put(key: string, bytes: Uint8Array): void
-  replace(key: string, bytes: Uint8Array): void
 }
 
 export function create(storage: Sql.Storage, options: create.Options = {}): Blobs {
@@ -27,51 +23,40 @@ export function create(storage: Sql.Storage, options: create.Options = {}): Blob
     return created
   }
 
-  const write = (key: string, bytes: Uint8Array, overwrite: boolean): void => {
-    let createdNow = false
-    storage.transactionSync(() => {
-      if (!exists()) {
-        storage.sql.exec(createTable)
-        createdNow = true
-      }
-      if (overwrite) {
-        storage.sql.exec('DELETE FROM blob_parts WHERE key = ?', key)
-      } else if (
-        [...storage.sql.exec('SELECT 1 FROM blob_parts WHERE key = ? LIMIT 1', key).raw()].length
-      )
-        return
-
-      const keyed = Sql.bytes([key, 0]) + rowOverhead
-      const room = partBytes - keyed
-      if (room <= 0)
-        throw new Sql.TooLargeError({
-          bytes: keyed,
-          max: partBytes,
-          query: 'INSERT INTO blob_parts',
-        })
-
-      for (let offset = 0, part = 0; offset < bytes.length || part === 0; offset += room, part++) {
-        storage.sql.exec(
-          'INSERT INTO blob_parts (key, part, bytes) VALUES (?, ?, ?)',
-          key,
-          part,
-          bytes.slice(offset, offset + room).buffer,
-        )
-      }
-    })
-    if (createdNow) created = true
-  }
-
   return {
-    delete(key) {
-      if (!exists()) return
-      storage.sql.exec('DELETE FROM blob_parts WHERE key = ?', key)
-    },
     put(key, bytes) {
-      write(key, bytes, false)
-    },
-    replace(key, bytes) {
-      write(key, bytes, true)
+      storage.transactionSync(() => {
+        if (!exists()) {
+          storage.sql.exec(createTable)
+          created = true
+        }
+        if (
+          [...storage.sql.exec('SELECT 1 FROM blob_parts WHERE key = ? LIMIT 1', key).raw()].length
+        )
+          return
+
+        const keyed = Sql.bytes([key, 0])
+        const room = partBytes - keyed
+        if (room <= 0)
+          throw new Sql.TooLargeError({
+            bytes: keyed,
+            max: partBytes,
+            query: 'INSERT INTO blob_parts',
+          })
+
+        for (
+          let offset = 0, part = 0;
+          offset < bytes.length || part === 0;
+          offset += room, part++
+        ) {
+          storage.sql.exec(
+            'INSERT INTO blob_parts (key, part, bytes) VALUES (?, ?, ?)',
+            key,
+            part,
+            bytes.slice(offset, offset + room).buffer,
+          )
+        }
+      })
     },
     get(key) {
       if (!exists()) return null

@@ -14,8 +14,6 @@ const hashBytes = 32
 
 const i64TextMax = '-9223372036854775808'.length
 
-const sqliteRowOverhead = 256
-
 const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
 
 const varintLow = 0x7f
@@ -31,25 +29,12 @@ const coreSchema = [
 const spillSchema =
   'CREATE TABLE IF NOT EXISTS mws_spill (session INTEGER NOT NULL, seq INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (session, seq, piece)) WITHOUT ROWID'
 
-const templateSpillSchema =
-  'CREATE TABLE IF NOT EXISTS mws_template_spill (digest BLOB NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (digest, piece)) WITHOUT ROWID'
-
-const spilledTemplateMarker = new Uint8Array([0, 0x6e, 0x63, 0x74, 0x73, 0x70, 0x69, 0x6c])
-
 const sqlText = {
   bumpEpoch: 'UPDATE mws_head SET epoch = epoch + 1 WHERE session = CAST(?1 AS INTEGER)',
   chunked:
     'SELECT CAST(seq AS TEXT), chunks FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND chunks IS NOT NULL ORDER BY seq',
   counts:
     'SELECT (SELECT count(*) FROM mws_head), (SELECT count(*) FROM mws_gate), (SELECT count(*) FROM mws_template WHERE substr(digest, 1, length(?1)) = ?1), (SELECT count(*) FROM mws_template)',
-  countsForSession:
-    'SELECT (SELECT count(*) FROM mws_head WHERE session = CAST(?1 AS INTEGER)), (SELECT count(*) FROM mws_gate WHERE session = CAST(?1 AS INTEGER)), (SELECT count(*) FROM mws_template WHERE digest = ?2), (SELECT count(*) FROM mws_template WHERE digest IN (?2, ?3))',
-  deleteSessionGates: 'DELETE FROM mws_gate WHERE session = CAST(?1 AS INTEGER)',
-  deleteSessionHead: 'DELETE FROM mws_head WHERE session = CAST(?1 AS INTEGER)',
-  deleteSessionSpills: 'DELETE FROM mws_spill WHERE session = CAST(?1 AS INTEGER)',
-  deleteTemplate: 'DELETE FROM mws_template WHERE digest = ?1',
-  deleteTemplateSpill: 'DELETE FROM mws_template_spill WHERE digest = ?1',
-  findSessionById: 'SELECT CAST(session AS TEXT) FROM mws_head WHERE id = ?1 LIMIT 1',
   importGate:
     'INSERT OR IGNORE INTO mws_gate (session, seq, check_word, body, chunks) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, ?5)',
   importHead:
@@ -62,8 +47,6 @@ const sqlText = {
     'INSERT INTO mws_head (session, epoch, root, id) VALUES (CAST(?1 AS INTEGER), 1, 0, ?2)',
   insertSpill:
     'INSERT INTO mws_spill (session, seq, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)',
-  insertTemplateSpill:
-    'INSERT INTO mws_template_spill (digest, piece, body) VALUES (?1, CAST(?2 AS INTEGER), ?3)',
   liveAfter:
     'SELECT CAST(seq AS TEXT), body FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq >= CAST(?2 AS INTEGER) AND seq <= CAST(?3 AS INTEGER) ORDER BY seq',
   putTemplate:
@@ -75,9 +58,8 @@ const sqlText = {
   readSpill:
     'SELECT CAST(seq AS TEXT), body FROM mws_spill WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND piece >= 0 ORDER BY seq, piece',
   readTables:
-    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('mws_head', 'mws_spill', 'mws_template_spill')",
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('mws_head', 'mws_spill')",
   readTemplate: 'SELECT body FROM mws_template WHERE digest = ?1',
-  readTemplateSpill: 'SELECT body FROM mws_template_spill WHERE digest = ?1 ORDER BY piece',
   updateRoot: 'UPDATE mws_head SET root = CAST(?2 AS INTEGER) WHERE session = CAST(?1 AS INTEGER)',
   upsertTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body',
@@ -140,15 +122,12 @@ export type Stats = {
 
 export type Client = Contracts.GateShard & {
   destroy(): void | Promise<void>
-  forget(session: Contracts.GateSession): void | Promise<void>
-  forgetById(id: string): void | Promise<void>
   importSession(request: ImportSession): ImportedSession | Promise<ImportedSession>
   liveAfter(request: LiveAfter): Contracts.GateLive | Promise<Contracts.GateLive>
   open(session: Contracts.GateSession): Opened | Promise<Opened>
   putSnapshot(request: PutSnapshot): boolean | Promise<boolean>
   snapshot(session: Contracts.GateSession): Uint8Array | null | Promise<Uint8Array | null>
-  stats(session?: Contracts.GateSession): Stats | Promise<Stats>
-  statsById(id: string): Stats | Promise<Stats>
+  stats(): Stats | Promise<Stats>
 }
 
 export type Store = DurableObject<unknown> & Client
@@ -284,21 +263,12 @@ function gateHead(row: HeadRow): Contracts.GateHead {
   return { epoch: row.epoch, last: row.last, root: row.root }
 }
 
-function cellsKey(id: string): Uint8Array {
-  const idBytes = encoder.encode(id)
-  const out = new Uint8Array(cellsPrefix.length + idBytes.length)
-  out.set(cellsPrefix, 0)
-  out.set(idBytes, cellsPrefix.length)
-  return out
-}
-
 export function create(options: create.Options = {}): create.ReturnType {
   const valueLimit = positive(options.valueLimit ?? Sql.valueLimitBytes, 'valueLimit')
 
   class GateStore extends DurableObject<unknown> implements Client {
     #awakeMs = 0
     #hasSpill: boolean | undefined
-    #hasTemplateSpill: boolean | undefined
     #initialized: boolean | undefined
     #rpcCalls = 0
 
@@ -312,7 +282,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         if (!this.#ready(false)) throw new Error('the session was never claimed')
 
         const check = gateCheck(request.gate)
-        const fixed = i64TextMax * 3 + sqliteRowOverhead
+        const fixed = i64TextMax * 3
         const room = valueLimit - fixed
         const gateSpilled = fixed + request.gate.length > valueLimit
         const inlineGate = gateSpilled ? 0 : request.gate.length
@@ -323,8 +293,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             `the host's ${valueLimit}-byte row limit leaves no room for a spilled piece`,
           )
 
-        let createdSpill = false
-        const result = this.ctx.storage.transactionSync((): Contracts.GateAppended => {
+        return this.ctx.storage.transactionSync((): Contracts.GateAppended => {
           const current = this.#head(key)
           if (!current) throw new Error('the session was never claimed')
           if (current.id !== request.session.id) throw collides(request.session)
@@ -352,7 +321,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           if (gateSpilled || chunksSpilled) {
             if (!this.#hasSpill) {
               this.ctx.storage.sql.exec(spillSchema)
-              createdSpill = true
+              this.#hasSpill = true
             }
             if (gateSpilled) {
               const count = Math.ceil(request.gate.length / room)
@@ -387,8 +356,6 @@ export function create(options: create.Options = {}): create.ReturnType {
             status: 'committed',
           }
         })
-        if (createdSpill) this.#hasSpill = true
-        return result
       })
     }
 
@@ -437,60 +404,30 @@ export function create(options: create.Options = {}): create.ReturnType {
     }
 
     claim(session: Contracts.GateSession): Contracts.GateHead {
-      return this.#metered(() => {
-        const flags = { core: false }
-        const result = this.ctx.storage.transactionSync(() => gateHead(this.#claim(session, flags)))
-        this.#applyFlags(flags)
-        return result
-      })
+      return this.#metered(() =>
+        this.ctx.storage.transactionSync(() => gateHead(this.#claim(session))),
+      )
     }
 
     async destroy(): Promise<void> {
       this.#initialized = false
       this.#hasSpill = false
-      this.#hasTemplateSpill = false
       this.#rpcCalls = 0
       this.#awakeMs = 0
       await this.ctx.storage.deleteAll()
     }
 
-    forget(session: Contracts.GateSession): void {
-      this.#metered(() => {
-        const key = checked(session)
-        if (!this.#ready(false)) return
-
-        this.ctx.storage.transactionSync(() => {
-          const current = this.#head(key)
-          if (!current) return
-          if (current.id !== session.id) throw collides(session)
-          this.#forgetKey(key, session.id)
-        })
-      })
-    }
-
-    forgetById(id: string): void {
-      this.#metered(() => {
-        if (!id || !this.#ready(false)) return
-        this.ctx.storage.transactionSync(() => {
-          const found = this.ctx.storage.sql.exec(sqlText.findSessionById, id).raw().next()
-          if (found.done) return
-          this.#forgetKey(unsigned(found.value[0]), id)
-        })
-      })
-    }
-
     importSession(request: ImportSession): ImportedSession {
-      return this.#metered(() => {
-        const flags = { core: false, spill: false, templateSpill: false }
-        const result = this.ctx.storage.transactionSync((): ImportedSession => {
+      return this.#metered(() =>
+        this.ctx.storage.transactionSync((): ImportedSession => {
           const key = checked(request.session)
-          this.#ensureCore(flags)
+          this.#ensureCore()
           const existing = this.#head(key)
           if (existing && existing.id !== request.session.id) throw collides(request.session)
 
           const targetLast =
             request.gates.length === 0 ? 0 : request.gates[request.gates.length - 1]!.seq
-          if (existing && (existing.last > 0 || targetLast === 0))
+          if (existing && existing.last >= targetLast && targetLast > 0)
             return { check: existing.check, head: gateHead(existing), imported: false }
 
           this.ctx.storage.sql.exec(
@@ -501,62 +438,20 @@ export function create(options: create.Options = {}): create.ReturnType {
           )
           if (existing && request.root > existing.root)
             this.ctx.storage.sql.exec(sqlText.updateRoot, signed(key), String(request.root))
-          const fixed = i64TextMax * 3 + sqliteRowOverhead
-          const room = valueLimit - fixed
           for (const gate of request.gates) {
-            const gateSpilled = fixed + gate.body.length > valueLimit
-            const inlineGate = gateSpilled ? 0 : gate.body.length
-            const chunks = gate.chunks ?? emptyBody
-            const chunksSpilled =
-              chunks.length > 0 && fixed + inlineGate + chunks.length > valueLimit
-            if ((gateSpilled || chunksSpilled) && room <= 0)
-              throw new Error(
-                `the host's ${valueLimit}-byte row limit leaves no room for a spilled piece`,
-              )
             this.ctx.storage.sql.exec(
               sqlText.importGate,
               signed(key),
               String(gate.seq),
               gate.check_word,
-              blob(gateSpilled ? emptyBody : gate.body),
-              chunks.length === 0 || chunksSpilled ? null : blob(chunks),
+              blob(gate.body),
+              gate.chunks === null ? null : blob(gate.chunks),
             )
-            if (gateSpilled || chunksSpilled) {
-              if (!this.#hasSpill && !flags.spill) {
-                this.ctx.storage.sql.exec(spillSchema)
-                flags.spill = true
-              }
-              if (gateSpilled) {
-                const count = Math.ceil(gate.body.length / room)
-                for (let index = 0; index < count; index++) {
-                  const slice = gate.body.subarray(index * room, (index + 1) * room)
-                  this.ctx.storage.sql.exec(
-                    sqlText.importSpill,
-                    signed(key),
-                    String(gate.seq),
-                    String(index - count),
-                    blob(slice),
-                  )
-                }
-              }
-              if (chunksSpilled) {
-                for (let piece = 0; piece * room < chunks.length; piece++) {
-                  const slice = chunks.subarray(piece * room, (piece + 1) * room)
-                  this.ctx.storage.sql.exec(
-                    sqlText.importSpill,
-                    signed(key),
-                    String(gate.seq),
-                    String(piece),
-                    blob(slice),
-                  )
-                }
-              }
-            }
           }
           if (request.spills.length > 0) {
-            if (!this.#hasSpill && !flags.spill) {
+            if (!this.#hasSpill) {
               this.ctx.storage.sql.exec(spillSchema)
-              flags.spill = true
+              this.#hasSpill = true
             }
             for (const spill of request.spills) {
               this.ctx.storage.sql.exec(
@@ -569,16 +464,16 @@ export function create(options: create.Options = {}): create.ReturnType {
             }
           }
           for (const template of request.templates) {
-            const upsert =
+            const statement =
               hasPrefix(template.digest, snapshotPrefix) || hasPrefix(template.digest, cellsPrefix)
-            this.#writeTemplate(template.digest, template.body, upsert, flags)
+                ? sqlText.upsertTemplate
+                : sqlText.putTemplate
+            this.ctx.storage.sql.exec(statement, blob(template.digest), blob(template.body))
           }
           const after = this.#head(key)!
           return { check: after.check, head: gateHead(after), imported: true }
-        })
-        this.#applyFlags(flags)
-        return result
-      })
+        }),
+      )
     }
 
     live(session: Contracts.GateSession): Contracts.GateLive {
@@ -598,22 +493,19 @@ export function create(options: create.Options = {}): create.ReturnType {
     }
 
     open(session: Contracts.GateSession): Opened {
-      return this.#metered(() => {
-        const flags = { core: false }
-        const result = this.ctx.storage.transactionSync((): Opened => {
+      return this.#metered(() =>
+        this.ctx.storage.transactionSync((): Opened => {
           const key = checked(session)
-          this.#ensureCore(flags)
+          this.#ensureCore()
           const current = this.#head(key)
           if (current && current.id !== session.id) throw collides(session)
 
           const live = current ? this.#live(key, current, { after: 0, session }) : null
           const snapshot = current ? this.#template(snapshotKey(session.id)) : null
-          const claimed = this.#claim(session, flags)
+          const claimed = this.#claim(session)
           return { check: claimed.check, claimed: gateHead(claimed), live, snapshot }
-        })
-        this.#applyFlags(flags)
-        return result
-      })
+        }),
+      )
     }
 
     putSnapshot(request: PutSnapshot): boolean {
@@ -621,41 +513,32 @@ export function create(options: create.Options = {}): create.ReturnType {
         const key = checked(request.session)
         if (!this.#ready(false)) return false
 
-        const flags = { core: false, spill: false, templateSpill: false }
-        const result = this.ctx.storage.transactionSync(() => {
+        return this.ctx.storage.transactionSync(() => {
           const current = this.#head(key)
           if (!current) return false
           if (current.id !== request.session.id) throw collides(request.session)
           if (request.epoch !== undefined && current.epoch !== request.epoch) return false
 
-          this.#writeTemplate(snapshotKey(request.session.id), request.body, true, flags)
+          this.ctx.storage.sql.exec(
+            sqlText.upsertTemplate,
+            blob(snapshotKey(request.session.id)),
+            blob(request.body),
+          )
           return true
         })
-        this.#applyFlags(flags)
-        return result
       })
     }
 
     putTemplate(request: Contracts.GateTemplate): void {
       this.#metered(() => {
-        const flags = { core: false, spill: false, templateSpill: false }
         this.ctx.storage.transactionSync(() => {
-          this.#ensureCore(flags)
-          const mutable =
+          this.#ensureCore()
+          const statement =
             hasPrefix(request.digest, snapshotPrefix) || hasPrefix(request.digest, cellsPrefix)
-          if (request.session !== undefined) {
-            const key = checked(request.session)
-            const current = this.#head(key)
-            if (!current) throw new Error('the session was never claimed')
-            if (current.id !== request.session.id) throw collides(request.session)
-            if (request.epoch !== undefined && current.epoch !== request.epoch)
-              throw new Error(
-                `template write fenced: epoch ${request.epoch} !== current epoch ${current.epoch}`,
-              )
-          }
-          this.#writeTemplate(request.digest, request.body, mutable, flags)
+              ? sqlText.upsertTemplate
+              : sqlText.putTemplate
+          this.ctx.storage.sql.exec(statement, blob(request.digest), blob(request.body))
         })
-        this.#applyFlags(flags)
       })
     }
 
@@ -671,7 +554,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       })
     }
 
-    stats(session?: Contracts.GateSession): Stats {
+    stats(): Stats {
       const initialized = this.#ready(false)
       if (!initialized) {
         return {
@@ -684,18 +567,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           templates: 0,
         }
       }
-      const row =
-        session === undefined
-          ? this.ctx.storage.sql.exec(sqlText.counts, blob(snapshotPrefix)).raw().next().value
-          : this.ctx.storage.sql
-              .exec(
-                sqlText.countsForSession,
-                signed(checked(session)),
-                blob(snapshotKey(session.id)),
-                blob(cellsKey(session.id)),
-              )
-              .raw()
-              .next().value
+      const row = this.ctx.storage.sql.exec(sqlText.counts, blob(snapshotPrefix)).raw().next().value
       return {
         awake_ms: Math.round(this.#awakeMs * 1000) / 1000,
         database_bytes: this.ctx.storage.sql.databaseSize,
@@ -705,24 +577,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         snapshots: Number(row?.[2] ?? 0),
         templates: Number(row?.[3] ?? 0),
       }
-    }
-
-    statsById(id: string): Stats {
-      const initialized = this.#ready(false)
-      if (!initialized) return this.stats()
-      const found = this.ctx.storage.sql.exec(sqlText.findSessionById, id).raw().next()
-      if (found.done) {
-        return {
-          awake_ms: Math.round(this.#awakeMs * 1000) / 1000,
-          database_bytes: this.ctx.storage.sql.databaseSize,
-          gates: 0,
-          heads: 0,
-          rpc_calls: this.#rpcCalls,
-          snapshots: 0,
-          templates: 0,
-        }
-      }
-      return this.stats({ id, key: unsigned(found.value[0]) })
     }
 
     template(digest: Uint8Array): Uint8Array | null {
@@ -744,19 +598,9 @@ export function create(options: create.Options = {}): create.ReturnType {
       })
     }
 
-    #applyFlags(flags: { core?: boolean; spill?: boolean; templateSpill?: boolean }): void {
-      if (flags.core) {
-        this.#initialized = true
-        this.#hasSpill = this.#hasSpill ?? false
-        this.#hasTemplateSpill = this.#hasTemplateSpill ?? false
-      }
-      if (flags.spill) this.#hasSpill = true
-      if (flags.templateSpill) this.#hasTemplateSpill = true
-    }
-
-    #claim(session: Contracts.GateSession, flags: { core?: boolean }): HeadRow {
+    #claim(session: Contracts.GateSession): HeadRow {
       const key = checked(session)
-      this.#ensureCore(flags)
+      this.#ensureCore()
       const current = this.#head(key)
       if (!current) {
         this.ctx.storage.sql.exec(sqlText.insertHead, signed(key), session.id)
@@ -768,22 +612,12 @@ export function create(options: create.Options = {}): create.ReturnType {
       return { ...current, epoch: current.epoch + 1 }
     }
 
-    #ensureCore(flags: { core?: boolean }): void {
-      if (this.#initialized || flags.core) return
+    #ensureCore(): void {
+      if (this.#initialized) return
       if (this.#ready(false)) return
       for (const statement of coreSchema) this.ctx.storage.sql.exec(statement)
-      flags.core = true
-    }
-
-    #forgetKey(key: bigint, id: string): void {
-      this.ctx.storage.sql.exec(sqlText.deleteSessionGates, signed(key))
-      if (this.#hasSpill) this.ctx.storage.sql.exec(sqlText.deleteSessionSpills, signed(key))
-      this.ctx.storage.sql.exec(sqlText.deleteSessionHead, signed(key))
-      for (const digest of [snapshotKey(id), cellsKey(id)]) {
-        this.ctx.storage.sql.exec(sqlText.deleteTemplate, blob(digest))
-        if (this.#hasTemplateSpill)
-          this.ctx.storage.sql.exec(sqlText.deleteTemplateSpill, blob(digest))
-      }
+      this.#initialized = true
+      this.#hasSpill = false
     }
 
     #head(key: bigint): HeadRow | undefined {
@@ -856,70 +690,17 @@ export function create(options: create.Options = {}): create.ReturnType {
       if (tables.has('mws_head')) {
         this.#initialized = true
         this.#hasSpill = tables.has('mws_spill')
-        this.#hasTemplateSpill = tables.has('mws_template_spill')
         return true
       }
       if (!write) return false
-      const flags = { core: false }
-      this.ctx.storage.transactionSync(() => this.#ensureCore(flags))
-      this.#applyFlags(flags)
+      this.ctx.storage.transactionSync(() => this.#ensureCore())
       return true
     }
 
     #template(digest: Uint8Array): Uint8Array | null {
       const rows = [...this.ctx.storage.sql.exec(sqlText.readTemplate, blob(digest)).raw()]
       if (rows.length > 1) throw new Error('mws_template answered more than one row')
-      if (!rows[0]) return null
-      const raw = bytes(rows[0][0])
-      if (!equal(raw, spilledTemplateMarker) || !this.#hasTemplateSpill) return raw
-      const parts: Uint8Array[] = []
-      for (const row of this.ctx.storage.sql.exec(sqlText.readTemplateSpill, blob(digest)).raw()) {
-        parts.push(bytes(row[0]))
-      }
-      return parts.length > 0 ? concat(parts) : raw
-    }
-
-    #writeTemplate(
-      digest: Uint8Array,
-      body: Uint8Array,
-      upsert: boolean,
-      flags: { templateSpill?: boolean },
-    ): void {
-      const overhead = digest.length + i64TextMax + sqliteRowOverhead
-      const room = valueLimit - overhead
-      if (overhead + body.length <= valueLimit && !equal(body, spilledTemplateMarker)) {
-        this.ctx.storage.sql.exec(
-          upsert ? sqlText.upsertTemplate : sqlText.putTemplate,
-          blob(digest),
-          blob(body),
-        )
-        if (upsert && (this.#hasTemplateSpill || flags.templateSpill))
-          this.ctx.storage.sql.exec(sqlText.deleteTemplateSpill, blob(digest))
-        return
-      }
-      if (room <= 0)
-        throw new Error(
-          `the host's ${valueLimit}-byte row limit leaves no room for a spilled template`,
-        )
-      if (!upsert) {
-        const existing = this.ctx.storage.sql.exec(sqlText.readTemplate, blob(digest)).raw().next()
-        if (!existing.done) return
-      }
-      if (!this.#hasTemplateSpill && !flags.templateSpill) {
-        this.ctx.storage.sql.exec(templateSpillSchema)
-        flags.templateSpill = true
-      }
-      this.ctx.storage.sql.exec(sqlText.deleteTemplateSpill, blob(digest))
-      this.ctx.storage.sql.exec(sqlText.upsertTemplate, blob(digest), blob(spilledTemplateMarker))
-      for (let piece = 0; piece * room < body.length; piece++) {
-        const slice = body.subarray(piece * room, (piece + 1) * room)
-        this.ctx.storage.sql.exec(
-          sqlText.insertTemplateSpill,
-          blob(digest),
-          String(piece),
-          blob(slice),
-        )
-      }
+      return rows[0] ? bytes(rows[0][0]) : null
     }
   }
 

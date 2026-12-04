@@ -62,13 +62,14 @@ export const queueMessageBytes = 65_536
 export function admit(state: State, options: admit.Options): Admission {
   const part = options.part
   if (state.phase === 'applied' || state.phase === 'abandoned') return { kind: 'drop' }
-  if (part.attempt !== state.attempt) return { kind: 'drop' }
-  if (state.phase === 'delivered') return { kind: 'duplicate' }
+  if (state.phase === 'delivered')
+    return part.attempt === state.attempt ? { kind: 'duplicate' } : { kind: 'drop' }
   if (state.phase === 'recorded' || state.phase === 'sent') {
     if (part.offset !== 0 || (part.head === null && part.failure === null))
       return { kind: 'restart' }
     return { kind: 'append', bytes: part.bytes, final: part.final, start: true }
   }
+  if (part.attempt !== state.attempt) return { kind: 'drop' }
   if (part.offset > state.delivered) return { kind: 'restart' }
   const bytes = part.bytes.subarray(state.delivered - part.offset)
   if (!bytes.byteLength && !part.final) return { kind: 'duplicate' }
@@ -98,7 +99,10 @@ export async function consume(
   options: consume.Options,
 ): Promise<consume.ReturnType> {
   const session = options.session
-  const body = message.body !== null ? message.body : await session.handoffBody(message.dispatch)
+  const body =
+    message.body !== null && !options.redelivered
+      ? message.body
+      : await session.handoffBody(message.dispatch)
   if (body === null) return 'dropped'
 
   const part = (offset: number, bytes: Uint8Array, final: boolean, head: Head | null): Part => ({
@@ -326,7 +330,6 @@ export function host(options: host.Options): Host {
   const flights = new Map<string, Flight>()
   const aliases = new Map<string, Flight>()
   const sleeps = new Set<Sleep>()
-  const blobKey = (dispatch: string) => 'handoff:' + dispatch
   const counts: Counts = { claims: 0, deliveries: 0, drops: 0, resends: 0, restarts: 0, sends: 0 }
   let dozing = false
 
@@ -378,7 +381,6 @@ export function host(options: host.Options): Host {
     flight.pulled?.()
     flight.pulled = undefined
     flight.body = undefined
-    if (options.blobs) options.blobs.delete(blobKey(flight.stored.id))
     flight.settle(receipt)
   }
 
@@ -403,17 +405,17 @@ export function host(options: host.Options): Host {
       note: flight.note,
       scope: flight.scope,
     }
-    const isInline = inline({
-      body,
-      dispatch: flight.stored.id,
-      header: flight.header + JSON.stringify(ticket),
-      object,
-    })
-    if (!isInline && options.blobs) options.blobs.put(blobKey(flight.stored.id), body)
     await options.producer().send(
       {
         attempt,
-        body: isInline ? body : null,
+        body: inline({
+          body,
+          dispatch: flight.stored.id,
+          header: flight.header + JSON.stringify(ticket),
+          object,
+        })
+          ? body
+          : null,
         dispatch: flight.stored.id,
         header: flight.header,
         object,
@@ -424,9 +426,7 @@ export function host(options: host.Options): Host {
     )
     counts.sends++
     if (flight.state.phase === 'recorded') flight.state = { phase: 'sent', at: Date.now(), attempt }
-    const target = due(flight)
-    const existing = await storage.getAlarm()
-    if (existing === null || target < existing) await storage.setAlarm(target)
+    if ((await storage.getAlarm()) === null) await storage.setAlarm(due(flight))
   }
 
   const resend = async (flight: Flight): Promise<void> => {
@@ -464,9 +464,7 @@ export function host(options: host.Options): Host {
     rouse,
 
     body(dispatch) {
-      const live = flights.get(dispatch)?.body
-      if (live) return live
-      return options.blobs ? options.blobs.get(blobKey(dispatch)) : null
+      return flights.get(dispatch)?.body ?? null
     },
 
     async deliver(part) {
@@ -580,33 +578,8 @@ export function host(options: host.Options): Host {
         flight.pulled?.()
         flight.pulled = undefined
       }
-      if (!flight.claimed) {
-        try {
-          options.start({ note: flight.note, scope: flight.scope })
-        } catch {
-          settled(flight, 'dropped')
-          return 'dropped'
-        }
-      }
-      if (!admission.final) return 'accepted'
-      if (flight.claimed) return await flight.consumed
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        return await Promise.race([
-          flight.consumed,
-          new Promise<Receipt>((resolve) => {
-            timer = setTimeout(
-              () => {
-                if (!flight.claimed) settled(flight, 'dropped')
-                resolve('dropped')
-              },
-              Math.max(100, options.deadlineMs()),
-            )
-          }),
-        ])
-      } finally {
-        if (timer !== undefined) clearTimeout(timer)
-      }
+      if (!flight.claimed) options.start({ note: flight.note, scope: flight.scope })
+      return admission.final ? await flight.consumed : 'accepted'
     },
 
     async dispatch(request) {
@@ -646,13 +619,7 @@ export function host(options: host.Options): Host {
         if (flight.state.phase === 'recorded') {
           await request.flush()
           await send(flight)
-        } else if (due(flight) <= Date.now()) {
-          if (flight.state.phase === 'sent') await resend(flight)
-          else if (flight.state.phase === 'delivering') {
-            settled(flight, 'dropped')
-            throw new Error('model handoff ' + flight.stored.id + ' stopped delivering')
-          }
-        }
+        } else if (due(flight) <= Date.now()) await resend(flight)
         if (flight.state.phase === 'sent') options.idle()
         response = await flight.response
       } catch (error) {
@@ -709,10 +676,7 @@ export function host(options: host.Options): Host {
         flight.pulled?.()
         flight.pulled = undefined
       }
-      if (earliest !== Infinity) {
-        const existing = await storage.getAlarm()
-        if (existing === null || earliest < existing) await storage.setAlarm(earliest)
-      }
+      if (earliest !== Infinity) await storage.setAlarm(earliest)
       return { kind: 'deferred' }
     },
 
@@ -752,11 +716,6 @@ export declare namespace host {
     signal: AbortSignal
   }
   type Options = {
-    blobs?: {
-      delete(key: string): void
-      get(key: string): Uint8Array | null
-      put(key: string, value: Uint8Array): void
-    }
     awake(): void
     deadlineMs(): number
     idle(): void

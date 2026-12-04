@@ -47,11 +47,9 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Stale | { kind: 'acked' }>
   begin(request: Lease.BeginRequest): Promise<Lease.Begun>
   cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult>
-  checkLease?(request: { epoch: number }): Promise<Lease.CheckLeaseResult>
   clearCancelled(request: {
     epoch: number
     request_id: string
-    scope?: string | undefined
   }): Promise<Lease.Stale | { kind: 'cleared' }>
   clearPartialGates(request: { epoch: number }): Promise<Lease.Stale | { kind: 'cleared' }>
   deliverEvents(
@@ -99,8 +97,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta>
   readOpen(request: { request_id?: string | undefined; scope: string }): Promise<ReadMeta>
-  releaseLease?(request: { epoch: number }): Promise<Lease.ReleaseLeaseResult>
-  renewLease?(request: { epoch: number; lease_ms: number }): Promise<Lease.RenewLeaseResult>
   saveSubagentDirectory(request: {
     body: string
     epoch: number
@@ -116,11 +112,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Stale | { kind: 'updated' }>
   sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType>
   subagentDirectory(request: { scope: string }): Promise<string | null>
-  writeWorkspace?(request: {
-    kind: Contracts.SqlKind
-    operation: string
-    statements: Contracts.Statement[]
-  }): Promise<Lease.read.ReturnType>
 }
 
 export type SessionParams = {
@@ -190,7 +181,6 @@ type HeldSpare = {
 
 type RunnerRef<E extends App.Env> = {
   abort: AbortController
-  activeRequestId?: string | undefined
   attachedHands: Lease.AttachedHand[]
   cancelled: Set<string>
   descriptor: App.SessionDescriptor
@@ -519,28 +509,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         : (env.CLAUDE_MODEL ?? 'claude-opus-5-5')
   }
 
-  let holderId: string | undefined
-  const getHolderId = () => (holderId ??= crypto.randomUUID())
-  const sessionLocks = new Map<string, Promise<void>>()
-  const retiringByKey = new Map<string, Promise<void>>()
-
-  async function serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
-    const previous = sessionLocks.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const current = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const tail = previous.then(() => current)
-    sessionLocks.set(key, tail)
-    await previous
-    try {
-      return await task()
-    } finally {
-      release()
-      if (sessionLocks.get(key) === tail) sessionLocks.delete(key)
-    }
-  }
-
   function warmKey(account: string, name: string, scope: string): string {
     return `${account}\0${name}\0${scope}`
   }
@@ -548,15 +516,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   async function evict(key: string): Promise<void> {
     const held = warm.get(key)
     if (!held) return
-    if (driving.has(key)) return
     warm.delete(key)
-    const previous = retiringByKey.get(key) ?? Promise.resolve()
+    const previous = retiring
     const next = previous
       .catch(() => undefined)
       .then(() => held.runtime.dispose().catch(() => undefined))
-    retiringByKey.set(key, next)
+    retiring = next
     await next
-    if (retiringByKey.get(key) === next) retiringByKey.delete(key)
   }
 
   async function evictAccountSession(account: string, name: string): Promise<void> {
@@ -567,15 +533,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function evictOldest(): Promise<void> {
-    const totalBytes = () => {
-      let sum = 0
-      for (const entry of warm.values()) sum += entry.runtime.memoryBytes
-      return sum
-    }
-    while (
-      (warm.size >= defaultMaxWarmSessions || totalBytes() > 64 * 1024 * 1024) &&
-      warm.size > 0
-    ) {
+    while (warm.size >= defaultMaxWarmSessions && warm.size > 0) {
       let oldestKey: string | undefined
       let oldestAt = Infinity
       for (const [key, entry] of warm) {
@@ -618,25 +576,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     const key = spareKey(spare.request)
     const list = spares.get(key) ?? []
-    if (list.length >= 4) {
-      const evicted = list.shift()
-      try {
-        evicted?.spare.socket.close(1000, 'evicted')
-      } catch {}
-    }
     list.push({ expiresAt: Date.now() + lingerMs, spare })
     spares.set(key, list)
-    if (spares.size > 32) {
-      const oldestKey = spares.keys().next().value
-      if (oldestKey !== undefined && oldestKey !== key) {
-        for (const entry of spares.get(oldestKey) ?? []) {
-          try {
-            entry.spare.socket.close(1000, 'evicted')
-          } catch {}
-        }
-        spares.delete(oldestKey)
-      }
-    }
   }
 
   async function buildShell(
@@ -823,7 +764,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       : undefined
 
     const handExecutors = new Map<string, SessionOptions.HandExecutor>()
-    const pendingHandRecords = new Map<string, Promise<void>>()
     const remoteHandExecutor = (connection: string): SessionOptions.HandExecutor => {
       const existing = handExecutors.get(connection)
       if (existing) return existing
@@ -836,8 +776,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         closed: new Promise<void>(() => {}),
         async dispose() {},
         async execute(request: Contracts.RemoteRequest, id: number) {
-          const pendingRecord = pendingHandRecords.get(connection)
-          if (pendingRecord) await pendingRecord.catch(() => undefined)
           const result = await ref.stub.handExecute({
             connection,
             epoch: ref.epoch,
@@ -867,9 +805,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const host: SessionOptions.Host = {
-      blocked: () =>
-        ref.abort.signal.aborted ||
-        (ref.activeRequestId !== undefined && ref.cancelled.has(ref.activeRequestId)),
+      blocked: () => ref.abort.signal.aborted || ref.cancelled.size > 0,
       chaos(name) {
         if (!app.chaos) return
         void ref.stub.takeCrash().then(
@@ -904,12 +840,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       diagnostic() {},
       dispatched() {},
       dispatching() {},
-      async durable() {
-        if (!ref.stub.checkLease) return
-        const checked = await ref.stub.checkLease({ epoch: ref.epoch })
-        if (checked.kind === 'stale')
-          throw new RemoteSql.StaleLeaseError({ current: checked.epoch, epoch: ref.epoch })
-      },
+      async durable() {},
       egress: () => egress(ref.env),
       finishing: () => ({}),
       grant: () => ref.descriptor.grant,
@@ -929,16 +860,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return attached ? remoteHandExecutor(connection) : undefined
         },
         record(connection: string, request: Contracts.RemoteRequest) {
-          const prev = pendingHandRecords.get(connection) ?? Promise.resolve()
-          const next = prev
+          void ref.stub
+            .handRecord({ connection, epoch: ref.epoch, request, scope: ref.scope })
             .catch(() => undefined)
-            .then(() =>
-              ref.stub
-                .handRecord({ connection, epoch: ref.epoch, request, scope: ref.scope })
-                .then(() => undefined),
-            )
-            .catch(() => undefined)
-          pendingHandRecords.set(connection, next)
         },
         async recover(request: { call_id?: unknown; session_id?: unknown }) {
           const recovered = await ref.stub.handRecover({
@@ -1078,8 +1002,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ref.handVersion = sideband.hand_version
     for (const id of sideband.cancelled) {
       ref.cancelled.add(id)
-      if (ref.activeRequestId !== undefined && id === ref.activeRequestId)
-        ref.abort.abort(new Error('turn cancelled'))
+      ref.abort.abort(new Error('turn cancelled'))
     }
     if (sideband.pending_steers.length > 0) {
       const seen = new Set(ref.pendingSteers.map((steer) => steer.id))
@@ -1189,83 +1112,31 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       resolveDone = resolve
     })
     driving.set(activeKey, driveEntry)
-    const leaseMs = Math.max(5_000, policy(ref.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'))
-    const renewTimer = ref.stub.renewLease
-      ? setInterval(
-          () => {
-            void ref.stub
-              .renewLease?.({ epoch: ref.epoch, lease_ms: leaseMs })
-              .catch(() => undefined)
-          },
-          Math.max(1_000, Math.floor(leaseMs / 3)),
-        )
-      : undefined
 
     try {
       for (;;) {
         const pending = await runtime.pending(scope)
         const next = pending[0]
-        if (!next) {
-          if (ref.pendingSteers.length > 0) {
-            const followups = ref.pendingSteers.splice(0)
-            for (const steer of followups) {
-              await runtime.submit(scope, {
-                metadata: descriptor,
-                prompt: steer.prompt,
-                request_id: steer.request_id,
-              })
-              takeSteer(ref, steer.request_id, steer.id)
-            }
-            continue
-          }
-          break
-        }
-        const pendingIds = new Set(pending.map((item) => item.report.request_id))
-        for (const staleCancel of Array.from(ref.cancelled)) {
-          if (!pendingIds.has(staleCancel)) {
-            ref.cancelled.delete(staleCancel)
-            await ref.stub
-              .clearCancelled({ epoch: ref.epoch, request_id: staleCancel, scope })
-              .catch(() => undefined)
-          }
-        }
+        if (!next) break
         const activeId = next.report.request_id
         driveEntry.requestId = activeId
-        ref.activeRequestId = activeId
         if (ref.cancelled.has(activeId)) {
-          const cancelled = await runtime.cancel(scope, activeId, {}).catch(() => null)
-          if (cancelled) {
-            await ref.stub
-              .clearCancelled({ epoch: ref.epoch, request_id: activeId, scope })
-              .catch(() => undefined)
-            ref.cancelled.delete(activeId)
-            ref.abort = new AbortController()
-            driveEntry.abort = ref.abort
-          }
+          await runtime.cancel(scope, activeId, {}).catch(() => undefined)
+          await ref.stub
+            .clearCancelled({ epoch: ref.epoch, request_id: activeId })
+            .catch(() => undefined)
+          ref.cancelled.delete(activeId)
           continue
         }
 
-        remoteSql.clearStaleError()
         const driven = await runtime.drive(activeId)
         await settleSteering(ref)
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
         if (driven.finished) await ackFinished(ref, activeId)
 
-        if (driven.retry) {
-          const stale = remoteSql.lastStaleError()
-          if (stale) throw stale
-          throw new Error('turn requires reopen')
-        }
+        if (driven.retry) throw new Error('turn requires reopen')
         if (driven.finished) {
-          if (ref.cancelled.has(activeId)) {
-            ref.cancelled.delete(activeId)
-            await ref.stub
-              .clearCancelled({ epoch: ref.epoch, request_id: activeId, scope })
-              .catch(() => undefined)
-            ref.abort = new AbortController()
-            driveEntry.abort = ref.abort
-          }
           if (ref.pendingSteers.length > 0) {
             const followups = ref.pendingSteers.splice(0)
             for (const steer of followups) {
@@ -1280,20 +1151,40 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
           const settled = await runtime.settle()
           if (settled) break
-          continue
         }
-        if (driven.waiting || driven.busy) await new Promise((resolve) => setTimeout(resolve, 10))
+        if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
       }
 
       await settleSteering(ref)
+      if (ref.pendingSteers.length > 0) {
+        const leftover = ref.pendingSteers.splice(0)
+        const acked: number[] = []
+        for (const steer of leftover) {
+          const submitted = await runtime.submit(scope, {
+            metadata: descriptor,
+            prompt: steer.prompt,
+            request_id: steer.request_id,
+          })
+          ref.takenSteers.add(steer.id)
+          acked.push(steer.id)
+          if (submitted.submitted === 'accepted') {
+            for (;;) {
+              const driven = await runtime.drive(steer.request_id)
+              if (driven.retry) throw new Error('turn requires reopen')
+              if (driven.finished) break
+              if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
+            }
+          }
+        }
+        if (acked.length > 0)
+          await ref.stub.ackSteers({ epoch: ref.epoch, ids: acked }).catch(() => undefined)
+      }
 
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
       void remoteSql
       return found.report
     } finally {
-      if (renewTimer !== undefined) clearInterval(renewTimer)
-      ref.activeRequestId = undefined
       driving.delete(activeKey)
       resolveDone()
     }
@@ -1528,8 +1419,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const begun = await stub.begin({
-      ...(acquireOptions.forceBegin ? { force: true } : {}),
-      holder: getHolderId(),
       ...(existing ? { reuse_epoch: existing.epoch } : {}),
       scope,
     })
@@ -1829,241 +1718,85 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const runWithRetry = async (
       onPublished: (events: Contracts.LoggedEvent[], bytes: number[]) => void,
       onLive: (events: Contracts.LoggedEvent[]) => void,
-    ): Promise<{ error?: Response; report?: Contracts.TurnReport; status?: number }> =>
-      serialized(key, async () => {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const acquired = await acquireSession({
-            descriptor,
-            env,
-            forceBegin: false,
-            input,
-            key,
-            scope,
-            stub,
-          })
-          if (acquired.error) return { error: acquired.error }
-          const session = acquired.session!
-          const ref = session.ref
-          const bufferedEvents: Contracts.LoggedEvent[] = []
-          const bufferedBytes: number[] = []
-          let deliverChain: Promise<void> = Promise.resolve()
-          const queueDeliver = (task: () => Promise<void>) => {
-            deliverChain = deliverChain
-              .catch(() => undefined)
-              .then(task)
-              .catch(() => undefined)
-          }
+    ): Promise<{ error?: Response; report?: Contracts.TurnReport; status?: number }> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const acquired = await acquireSession({
+          descriptor,
+          env,
+          forceBegin: attempt > 0,
+          input,
+          key,
+          scope,
+          stub,
+        })
+        if (acquired.error) return { error: acquired.error }
+        const session = acquired.session!
+        const ref = session.ref
+        const bufferedEvents: Contracts.LoggedEvent[] = []
+        const bufferedBytes: number[] = []
+        const wasWatched = ref.watched
 
-          ref.published = (events, bytes) => {
-            onPublished(events, bytes)
-            if (ref.watched) {
-              const pendingPub =
-                bufferedEvents.length > 0 ? bufferedEvents.splice(0).concat(events) : events
-              const pendingBytes =
-                bufferedBytes.length > 0 ? bufferedBytes.splice(0).concat(bytes) : bytes
-              queueDeliver(async () => {
-                const res = await stub.deliverEvents({
-                  epoch: session.epoch,
-                  published: pendingPub,
-                  published_bytes: pendingBytes,
-                  scope,
-                })
+        ref.published = (events, bytes) => {
+          onPublished(events, bytes)
+          if (ref.watched) {
+            void stub
+              .deliverEvents({
+                epoch: session.epoch,
+                published: events,
+                published_bytes: bytes,
+                scope,
+              })
+              .then((res) => {
                 if (res.kind === 'delivered') ref.watched = res.watched
               })
-            } else {
-              for (let index = 0; index < events.length; index++) {
-                bufferedEvents.push(events[index]!)
-                bufferedBytes.push(bytes[index] ?? 0)
-              }
+              .catch(() => undefined)
+          } else {
+            for (let index = 0; index < events.length; index++) {
+              bufferedEvents.push(events[index]!)
+              bufferedBytes.push(bytes[index] ?? 0)
             }
-          }
-          ref.live = (events) => {
-            onLive(events)
-            if (ref.watched) {
-              queueDeliver(async () => {
-                const res = await stub.deliverEvents({ epoch: session.epoch, live: events, scope })
-                if (res.kind === 'delivered') ref.watched = res.watched
-              })
-            }
-          }
-
-          try {
-            const rejected = await session.runtime.admit(
-              requestId,
-              session.metadata.model_provider ?? null,
-              descriptor.provider ?? 'claude',
-            )
-            if (rejected === 'reserved_request_id')
-              return { error: json({ error: 'request_id prefix is reserved' }, 400) }
-            if (rejected === 'provider_changed')
-              return {
-                error: json({ error: 'session provider is immutable; create a new session' }, 409),
-              }
-
-            const images =
-              app.workspace === false ||
-              !Array.isArray(input.images) ||
-              input.images.length === 0 ||
-              (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-                ? []
-                : await Files.promptImages(
-                    SqlFileSystem.create(session.remoteSql, { scope }),
-                    input.images,
-                    { root: app.workspace?.cwd ?? '/workspace' },
-                  )
-
-            const submitted = await session.runtime.submit(scope, {
-              ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-              ...(images.length ? { images } : {}),
-              ...(Number.isSafeInteger(input.instruction_revision)
-                ? { instruction_revision: input.instruction_revision as number }
-                : {}),
-              metadata: descriptor,
-              prompt,
-              request_id: requestId,
-            })
-
-            if (submitted.submitted === 'too_large')
-              return {
-                error: json(
-                  {
-                    bytes: submitted.bytes,
-                    error: tooLarge,
-                    limit: submitted.limit,
-                  },
-                  413,
-                ),
-              }
-            if (submitted.submitted === 'conflict')
-              return {
-                error: json(
-                  { error: 'request_id already belongs to different input or authority' },
-                  409,
-                ),
-              }
-
-            if (submitted.submitted === 'accepted' && !session.recorded && app.recordSession) {
-              session.recorded = true
-              void Promise.resolve(app.recordSession(account, name, env))
-                .then(() => stub.markRecorded({ epoch: session.epoch }))
-                .catch(() => undefined)
-            }
-
-            if (!unfinishedStatuses.has(submitted.turn.report.status)) {
-              await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
-              return { report: submitted.turn.report, status: 200 }
-            }
-
-            const recoveryMs = policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-            const queued = await stub.enqueueTurn({
-              alarm_ms: recoveryMs,
-              bind: metadataBindEntries(scope, descriptor),
-              epoch: session.epoch,
-              input: body,
-              request_id: requestId,
-              scope,
-            })
-            if (queued.kind === 'stale')
-              throw new RemoteSql.StaleLeaseError({ current: queued.epoch, epoch: session.epoch })
-            session.remoteSql.commitNext({ clear_pending_turn: requestId })
-
-            const report = await driveToCompletion({
-              activeKey: key,
-              descriptor,
-              ref,
-              remoteSql: session.remoteSql,
-              requestId,
-              runtime: session.runtime,
-              scope,
-              sessionId: session.sessionId,
-            })
-
-            if (ref.watched && bufferedEvents.length > 0) {
-              const tailEvents = bufferedEvents.splice(0)
-              const tailBytes = bufferedBytes.splice(0)
-              queueDeliver(async () => {
-                await stub.deliverEvents({
-                  epoch: session.epoch,
-                  published: tailEvents,
-                  published_bytes: tailBytes,
-                  scope,
-                })
-              })
-            }
-            await deliverChain
-            await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
-            await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
-
-            session.watched = ref.watched
-            session.lastUsedAt = Date.now()
-            if (session.runtime.memoryBytes > retireBytes) await evict(key)
-            return { report, status: 200 }
-          } catch (error) {
-            await deliverChain.catch(() => undefined)
-            await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
-            await evict(key)
-            if (error instanceof RemoteSql.StaleLeaseError && attempt === 0) continue
-            throw error
           }
         }
-        throw new Error('worker turn retries exhausted')
-      })
+        ref.live = (events) => {
+          onLive(events)
+          if (ref.watched) {
+            void stub
+              .deliverEvents({ epoch: session.epoch, live: events, scope })
+              .then((res) => {
+                if (res.kind === 'delivered') ref.watched = res.watched
+              })
+              .catch(() => undefined)
+          }
+        }
 
-    if (!streaming) {
-      if (ctx) {
-        return serialized(key, async () => {
-          const acquired = await acquireSession({
-            descriptor,
-            env,
-            input,
-            key,
-            scope,
-            stub,
-          })
-          if (acquired.error) return acquired.error
-          const session = acquired.session!
-          const ref = session.ref
+        try {
           const rejected = await session.runtime.admit(
             requestId,
             session.metadata.model_provider ?? null,
             descriptor.provider ?? 'claude',
           )
           if (rejected === 'reserved_request_id')
-            return json({ error: 'request_id prefix is reserved' }, 400)
+            return { error: json({ error: 'request_id prefix is reserved' }, 400) }
           if (rejected === 'provider_changed')
-            return json({ error: 'session provider is immutable; create a new session' }, 409)
-          const recoveryMs = policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-          const preQueued = await stub.enqueueTurn({
-            alarm_ms: recoveryMs,
-            bind: metadataBindEntries(scope, descriptor),
-            epoch: session.epoch,
-            input: body,
-            request_id: requestId,
-            scope,
-          })
-          if (preQueued.kind === 'stale') {
-            await evict(key)
-            return json({ error: 'runner lease moved; retry request' }, 409)
-          }
-          ref.published = (events, bytes) => {
-            if (ref.watched)
-              void stub
-                .deliverEvents({
-                  epoch: session.epoch,
-                  published: events,
-                  published_bytes: bytes,
-                  scope,
-                })
-                .catch(() => undefined)
-          }
-          ref.live = (events) => {
-            if (ref.watched)
-              void stub
-                .deliverEvents({ epoch: session.epoch, live: events, scope })
-                .catch(() => undefined)
-          }
+            return {
+              error: json({ error: 'session provider is immutable; create a new session' }, 409),
+            }
+
+          const images =
+            app.workspace === false ||
+            !Array.isArray(input.images) ||
+            input.images.length === 0 ||
+            (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+              ? []
+              : await Files.promptImages(
+                  SqlFileSystem.create(session.remoteSql, { scope }),
+                  input.images,
+                  { root: app.workspace?.cwd ?? '/workspace' },
+                )
+
           const submitted = await session.runtime.submit(scope, {
             ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+            ...(images.length ? { images } : {}),
             ...(Number.isSafeInteger(input.instruction_revision)
               ? { instruction_revision: input.instruction_revision as number }
               : {}),
@@ -2071,43 +1804,152 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             prompt,
             request_id: requestId,
           })
+
           if (submitted.submitted === 'too_large')
-            return json({ bytes: submitted.bytes, error: tooLarge, limit: submitted.limit }, 413)
+            return {
+              error: json(
+                {
+                  bytes: submitted.bytes,
+                  error: tooLarge,
+                  limit: submitted.limit,
+                },
+                413,
+              ),
+            }
           if (submitted.submitted === 'conflict')
-            return json(
-              { error: 'request_id already belongs to different input or authority' },
-              409,
-            )
-          const unfinished = unfinishedStatuses.has(submitted.turn.report.status)
-          if (unfinished) {
-            session.remoteSql.commitNext({ clear_pending_turn: requestId })
-            const background = driveToCompletion({
-              activeKey: key,
-              descriptor,
-              ref,
-              remoteSql: session.remoteSql,
-              requestId,
-              runtime: session.runtime,
-              scope,
-              sessionId: session.sessionId,
-            })
-              .then(async () => {
-                await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
-                await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
-                session.lastUsedAt = Date.now()
-                if (session.runtime.memoryBytes > retireBytes) await evict(key)
-              })
-              .catch(async () => {
-                await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
-                await evict(key)
-              })
-            ctx.waitUntil(background)
-          } else {
-            await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
-            await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
+            return {
+              error: json(
+                { error: 'request_id already belongs to different input or authority' },
+                409,
+              ),
+            }
+
+          if (submitted.submitted === 'accepted' && !session.recorded && app.recordSession) {
+            session.recorded = true
+            void Promise.resolve(app.recordSession(account, name, env))
+              .then(() => stub.markRecorded({ epoch: session.epoch }))
+              .catch(() => undefined)
           }
-          return json(submitted.turn.report, unfinished ? 202 : 200)
+
+          if (!unfinishedStatuses.has(submitted.turn.report.status)) {
+            return { report: submitted.turn.report, status: 200 }
+          }
+
+          const report = await driveToCompletion({
+            activeKey: key,
+            descriptor,
+            ref,
+            remoteSql: session.remoteSql,
+            requestId,
+            runtime: session.runtime,
+            scope,
+            sessionId: session.sessionId,
+          })
+
+          if (!wasWatched && ref.watched && bufferedEvents.length > 0) {
+            void stub
+              .deliverEvents({
+                epoch: session.epoch,
+                published: bufferedEvents,
+                published_bytes: bufferedBytes,
+                scope,
+              })
+              .catch(() => undefined)
+          }
+
+          session.watched = ref.watched
+          session.lastUsedAt = Date.now()
+          if (session.runtime.memoryBytes > retireBytes) await evict(key)
+          return { report, status: 200 }
+        } catch (error) {
+          await evict(key)
+          if (error instanceof RemoteSql.StaleLeaseError && attempt === 0) continue
+          throw error
+        }
+      }
+      throw new Error('worker turn retries exhausted')
+    }
+
+    if (!streaming) {
+      if (ctx) {
+        const acquired = await acquireSession({
+          descriptor,
+          env,
+          input,
+          key,
+          scope,
+          stub,
         })
+        if (acquired.error) return acquired.error
+        const session = acquired.session!
+        const ref = session.ref
+        ref.published = (events, bytes) => {
+          if (ref.watched)
+            void stub
+              .deliverEvents({
+                epoch: session.epoch,
+                published: events,
+                published_bytes: bytes,
+                scope,
+              })
+              .catch(() => undefined)
+        }
+        ref.live = (events) => {
+          if (ref.watched)
+            void stub
+              .deliverEvents({ epoch: session.epoch, live: events, scope })
+              .catch(() => undefined)
+        }
+        const submitted = await session.runtime.submit(scope, {
+          ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+          ...(Number.isSafeInteger(input.instruction_revision)
+            ? { instruction_revision: input.instruction_revision as number }
+            : {}),
+          metadata: descriptor,
+          prompt,
+          request_id: requestId,
+        })
+        if (submitted.submitted === 'too_large')
+          return json({ bytes: submitted.bytes, error: tooLarge, limit: submitted.limit }, 413)
+        if (submitted.submitted === 'conflict')
+          return json({ error: 'request_id already belongs to different input or authority' }, 409)
+        const unfinished = unfinishedStatuses.has(submitted.turn.report.status)
+        if (unfinished) {
+          const recoveryMs = policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+          const queued = await stub.enqueueTurn({
+            alarm_ms: recoveryMs,
+            bind: metadataBindEntries(scope, descriptor),
+            epoch: session.epoch,
+            input: body,
+            request_id: requestId,
+            scope,
+          })
+          if (queued.kind === 'stale') {
+            await evict(key)
+            return json({ error: 'runner lease moved; retry request' }, 409)
+          }
+          session.remoteSql.commitNext({ clear_pending_turn: requestId })
+          const background = driveToCompletion({
+            activeKey: key,
+            descriptor,
+            ref,
+            remoteSql: session.remoteSql,
+            requestId,
+            runtime: session.runtime,
+            scope,
+            sessionId: session.sessionId,
+          })
+            .then(async () => {
+              await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+              session.lastUsedAt = Date.now()
+              if (session.runtime.memoryBytes > retireBytes) await evict(key)
+            })
+            .catch(async () => {
+              await evict(key)
+            })
+          ctx.waitUntil(background)
+        }
+        return json(submitted.turn.report, unfinished ? 202 : 200)
       }
 
       const outcome = await runWithRetry(
@@ -2252,44 +2094,33 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const acquired = await acquireSession({
         descriptor,
         env,
-        forceBegin: false,
+        forceBegin: true,
         input: seedInput,
         key,
         scope,
         stub,
       })
-      if (acquired.error?.status === 409) return 'busy'
       if (acquired.error || !acquired.session) return 'done'
       const session = acquired.session
       const pending = await session.runtime.pending(scope).catch(() => [])
       if (pending.length === 0 && session.ref.pendingSteers.length === 0) {
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
-        await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
         return 'done'
       }
       const requestId =
         pending[0]?.report.request_id ?? session.ref.pendingSteers[0]?.request_id ?? 'resume'
-      let failed = false
-      try {
-        await driveToCompletion({
-          activeKey: key,
-          descriptor: session.ref.descriptor,
-          ref: session.ref,
-          remoteSql: session.remoteSql,
-          requestId,
-          runtime: session.runtime,
-          scope,
-          sessionId: session.sessionId,
-        })
-      } catch {
-        failed = true
+      await driveToCompletion({
+        activeKey: key,
+        descriptor: session.ref.descriptor,
+        ref: session.ref,
+        remoteSql: session.remoteSql,
+        requestId,
+        runtime: session.runtime,
+        scope,
+        sessionId: session.sessionId,
+      }).catch(async () => {
         await evict(key)
-      } finally {
-        await stub.releaseLease?.({ epoch: session.epoch }).catch(() => undefined)
-      }
-      if (failed) return 'busy'
-      const remaining = await session.runtime.pending(scope).catch(() => [])
-      if (remaining.length > 0 || session.ref.pendingSteers.length > 0) return 'busy'
+      })
       await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
       return 'done'
     } finally {
@@ -2384,24 +2215,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (held && held.runtime.reusable) {
       held.ref.env = env
       held.ref.stub = stub
-      try {
-        page = await held.runtime.page(scope, after, limit)
-      } catch (error) {
-        if (error instanceof RemoteSql.StaleLeaseError) {
-          await evict(key)
-          const meta = await stub.readMeta({ scope })
-          if (!meta.has_gates && !meta.has_legacy_log) {
-            page = { events: [], has_more: false, next_cursor: after }
-          } else {
-            const runtime = await openReadOnlyRuntime(meta, env, params)
-            try {
-              page = await runtime.page(scope, after, limit)
-            } finally {
-              await runtime.dispose().catch(() => undefined)
-            }
-          }
-        } else throw error
-      }
+      page = await held.runtime.page(scope, after, limit)
     } else {
       const meta = await stub.readOpen({ scope })
       if (!meta.has_gates && !meta.has_legacy_log) {
@@ -2528,33 +2342,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await request.body?.cancel().catch(() => undefined)
       return json({ error: 'attachments are at most ' + Files.maxUploadBytes + ' bytes' }, 413)
     }
-    const meta = await stub.readMeta({ scope })
-    const fileSql: Contracts.SqlHost = stub.writeWorkspace
-      ? {
-          sole_writer: true,
-          async transaction(kind, operation, statements, access) {
-            const result =
-              access === 'read'
-                ? await stub.sqlRead({ kind, operation, statements })
-                : await stub.writeWorkspace!({ kind, operation, statements })
-            if (result.kind === 'error') {
-              const err = new Error(result.message)
-              err.name = result.name
-              throw err
-            }
-            return result.rows
-          },
-          value_limit: meta.value_limit,
-        }
-      : RemoteSql.create(stub, {
-          epoch: await (async () => {
-            const begun = await stub.begin({ scope })
-            if (begun.kind === 'busy') throw new Error('session is busy')
-            return begun.epoch
-          })(),
-          valueLimit: meta.value_limit,
-        })
-    const fs = SqlFileSystem.create(fileSql, { scope })
+    const begun = await stub.begin({ scope })
+    if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
+    const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
+    const fs = SqlFileSystem.create(remoteSql, { scope })
     const bytes = new Uint8Array(await request.arrayBuffer())
     const uploaded = await Files.upload(fs, url.searchParams.get('name') ?? '', bytes, {
       dir: root + '/uploads',
