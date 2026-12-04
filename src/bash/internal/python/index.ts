@@ -40,7 +40,7 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     name: 'scipy',
     summary:
       'Embedded numpy-backed SciPy core (stats, spatial, optimize, linalg, sparse, signal, integrate, interpolate, ndimage, special, io, fft, cluster)',
-    version: '1.14.1',
+    version: '1.16.1',
   },
   {
     aliases: ['pycryptodome', 'pycryptodomex'],
@@ -53,7 +53,7 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     files: Lxml.files,
     name: 'lxml',
     summary: 'Embedded lxml.etree and lxml.html over stdlib XML/HTML parsers',
-    version: '5.4.0',
+    version: '6.0.0',
   },
   {
     files: Bio.files,

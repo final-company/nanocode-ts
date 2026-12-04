@@ -692,7 +692,7 @@ async function executeRust(
     return 'EAGAIN'
   }
   const request = (): RustPython.Request => ({
-    argv: ctx.args,
+    argv: effectiveArgv,
     cwd: ctx.cwd,
     depth: ctx.limits.maxCallDepth,
     env: { ...ctx.env, PWD: ctx.cwd },
@@ -711,7 +711,7 @@ async function executeRust(
     RustPython.suspends
       ? RustPython.runAsync(module, {
           files,
-          fresh: known.length > 0,
+          fresh: known.length > 0 || retriedStdlib,
           request: request(),
           retry,
           spawn: suspended,
@@ -721,7 +721,7 @@ async function executeRust(
       : Promise.resolve(
           RustPython.run(module, {
             files,
-            fresh: known.length > 0,
+            fresh: known.length > 0 || retriedStdlib,
             request: request(),
             spawn,
             stopped,
@@ -798,6 +798,8 @@ async function executeRust(
       const ran = spawn(child)
       return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
+  let effectiveArgv: readonly string[] = ctx.args
+  let retriedStdlib = false
   const again = () => {
     if (cache) cache.reset()
     else journal.rollback({ first: 0, changes: 0 })
@@ -826,6 +828,14 @@ async function executeRust(
     await hosted(at, child, key)
     ran = await again()
   }
+  if (!retriedStdlib && !ctx.signal.aborted && needsStdlibUnlock(ran)) {
+    const wrapped = wrapWithSitecustomize(ctx.args)
+    if (wrapped) {
+      retriedStdlib = true
+      effectiveArgv = wrapped
+      ran = await again()
+    }
+  }
   const notImported =
     ran.kind === 'needs'
       ? ran.missing.map((missing) => missing.module.split('.')[0]!)
@@ -853,6 +863,50 @@ async function executeRust(
   }
   for (const missing of ran.missing) ctx.stderr.write(absent(missing) + '\n')
   return 127
+}
+
+const stdlibShims = new Set(['mmap'])
+
+function needsStdlibUnlock(ran: RustPython.Ran): boolean {
+  if (ran.kind === 'needs') return ran.missing.some((m) => stdlibShims.has(m.module.split('.')[0]!))
+  if (ran.kind === 'exited' && ran.status !== 0) {
+    const err = decode(ran.stderr)
+    for (const name of stdlibShims) {
+      if (err.includes("No module named '" + name + "'")) return true
+    }
+    if (err.includes("Pandas requires version '2.0.2' or newer of 'xlrd'")) return true
+  }
+  return false
+}
+
+function wrapWithSitecustomize(args: readonly string[]): string[] | undefined {
+  let i = 0
+  while (i < args.length) {
+    const a = args[i]!
+    if (a === '-c' && i + 1 < args.length) {
+      const code = args[i + 1]!
+      const rest = args.slice(i + 2)
+      const boot = 'import sitecustomize\n' + code
+      return [...args.slice(0, i), '-c', boot, ...rest]
+    }
+    if (a === '-m' && i + 1 < args.length) {
+      const mod = args[i + 1]!
+      const rest = args.slice(i + 2)
+      const boot =
+        "import sitecustomize, runpy, sys; sys.argv = [sys.argv[1], *sys.argv[2:]]; runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)"
+      return [...args.slice(0, i), '-c', boot, mod, ...rest]
+    }
+    if (a === '-' || !a.startsWith('-')) {
+      if (a === '-') return undefined
+      const rest = args.slice(i + 1)
+      const boot =
+        "import os, sitecustomize, runpy, sys; p = sys.argv[1]; sys.argv = [p, *sys.argv[2:]]; d = os.path.dirname(os.path.abspath(p)); (d not in sys.path) and sys.path.insert(0, d); runpy.run_path(p, run_name='__main__')"
+      return [...args.slice(0, i), '-c', boot, a, ...rest]
+    }
+    if (a === '-W' || a === '-X') i += 2
+    else i += 1
+  }
+  return undefined
 }
 
 const sciModules: readonly string[] = ['polars']
