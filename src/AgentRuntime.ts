@@ -30,6 +30,22 @@ const maxTimerMs = 2 ** 31 - 1
 
 const noop = () => {}
 
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  const length = left.byteLength
+  if (length !== right.byteLength) return false
+  if (left === right) return true
+  const aligned =
+    (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0 ? length >>> 2 : 0
+  if (aligned > 0) {
+    const a = new Uint32Array(left.buffer, left.byteOffset, aligned)
+    const b = new Uint32Array(right.buffer, right.byteOffset, aligned)
+    for (let index = 0; index < aligned; index++) if (a[index] !== b[index]) return false
+  }
+  for (let index = aligned << 2; index < length; index++)
+    if (left[index] !== right[index]) return false
+  return true
+}
+
 const binaryOpNames: Record<number, string> = {
   0: 'wake',
   1: 'http_read',
@@ -121,7 +137,28 @@ export async function localEngine(
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(exports!.memory.buffer, pointer, length)
   let bodyBuffer: Uint8Array | undefined
+  const pushedBodies = new Map<number, { bytes: Uint8Array; offset: number }>()
   const imports = {
+    body_begin: (slot: number, length: number) => {
+      if (pushedBodies.size === 0) {
+        if (!bodyBuffer || bodyBuffer.byteLength < length) bodyBuffer = new Uint8Array(length)
+        pushedBodies.set(slot, {
+          bytes: new Uint8Array(bodyBuffer.buffer, 0, length),
+          offset: 0,
+        })
+      } else {
+        pushedBodies.set(slot, { bytes: new Uint8Array(length), offset: 0 })
+      }
+    },
+    body_drop: (slot: number) => {
+      pushedBodies.delete(slot)
+    },
+    body_push: (slot: number, pointer: number, length: number) => {
+      const target = pushedBodies.get(slot)
+      if (!target) return
+      target.bytes.set(bytes(pointer, length), target.offset)
+      target.offset += length
+    },
     dispatch: (id: number, pointer: number, length: number) =>
       host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (
@@ -136,6 +173,15 @@ export async function localEngine(
       const dst = new Uint8Array(bodyBuffer.buffer, 0, bodyLength)
       dst.set(src)
       host.dispatch(id, bytes(pointer, length), dst)
+    },
+    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) => {
+      const target = pushedBodies.get(slot)
+      pushedBodies.delete(slot)
+      host.dispatch(
+        id,
+        bytes(pointer, length),
+        target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0),
+      )
     },
     cancel: (id: number) => host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
@@ -386,6 +432,19 @@ async function create(
       const received = performance.now()
       state.counters.bridge_request_bytes += bytes.byteLength + (body?.byteLength ?? 0)
       state.counters.host_calls++
+      if (id === 0) {
+        const request = JSON.parse(state.decoder.decode(bytes))
+        state.timings.record('bridge.decode', performance.now() - received)
+        if (request.op === 'events') {
+          state.counters.event_batches++
+          state.counters.events += request.events.length
+          state.options.published?.(request.events, request.bytes)
+          internal.notify()
+        } else if (request.op === 'live_events') {
+          state.options.live?.(request.events)
+        }
+        return
+      }
       state.inflight.set(id, noop)
       const tag = bytes.byteLength >= 2 ? bytes[0]! | (bytes[1]! << 8) : 0xffff
       if (tag <= 0x7f) {
@@ -1522,6 +1581,7 @@ async function create(
               request_id: input.request_id,
               resend_turns: resend,
               session_id: cold.session_id,
+              snapshots: hostOptions.gate_snapshots === true,
               tools: cold.tools.map((tool) => ({ effect: tool.effect, name: tool.name })),
             },
             sql: state.sql,
@@ -1588,8 +1648,7 @@ async function create(
         (request.method ?? 'POST') === 'POST' &&
         request.endpoint === speculative.endpoint &&
         JSON.stringify(request.headers) === speculative.headers &&
-        body.byteLength === speculative.body.byteLength &&
-        body.every((byte, index) => byte === speculative.body[index])
+        bytesEqual(body, speculative.body)
       if (!same) {
         speculative.controller.abort()
         state.counters.resumes_missed++
@@ -2898,6 +2957,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
 
   let active: {
     host: Contracts.EngineHost
+    pushed: Map<number, { bytes: Uint8Array; offset: number }>
     stored: Map<bigint, Uint8Array>
     sql: ((statements: Uint8Array) => Uint8Array) | undefined
     reply: Uint8Array
@@ -2916,6 +2976,18 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   }
 
   const imports = {
+    body_begin: (slot: number, length: number) => {
+      active.pushed.set(slot, { bytes: new Uint8Array(length), offset: 0 })
+    },
+    body_drop: (slot: number) => {
+      active.pushed.delete(slot)
+    },
+    body_push: (slot: number, pointer: number, length: number) => {
+      const target = active.pushed.get(slot)
+      if (!target) return
+      target.bytes.set(bytes(pointer, length), target.offset)
+      target.offset += length
+    },
     dispatch: (id: number, pointer: number, length: number) =>
       active.host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (
@@ -2925,6 +2997,15 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
       body: number,
       bodyLength: number,
     ) => active.host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
+    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) => {
+      const target = active.pushed.get(slot)
+      active.pushed.delete(slot)
+      active.host.dispatch(
+        id,
+        bytes(pointer, length),
+        target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0),
+      )
+    },
     cancel: (id: number) => active.host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
@@ -2962,6 +3043,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     host: Contracts.EngineHost,
   ): Promise<Contracts.Engine> => {
     if (!wasm) wasm = (await instance).exports as unknown as Exports
+    const pushed = new Map<number, { bytes: Uint8Array; offset: number }>()
     const stored = new Map<bigint, Uint8Array>()
     const objectId = String(nextId++)
     return {
@@ -2969,7 +3051,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
         return wasm.memory.buffer.byteLength
       },
       enter(call, id, length, fill) {
-        active = { host, stored, sql: undefined, reply: new Uint8Array(0) }
+        active = { host, pushed, stored, sql: undefined, reply: new Uint8Array(0) }
         setObject(objectId)
         if (call && fill) {
           const pointer = wasm.allocate(length)
@@ -2979,7 +3061,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
         wasm.poll()
       },
       resume(input, read) {
-        active = { host, stored, sql: read, reply: new Uint8Array(0) }
+        active = { host, pushed, stored, sql: read, reply: new Uint8Array(0) }
         setObject(objectId)
         try {
           const pointer = wasm.allocate(input.byteLength)

@@ -9,7 +9,9 @@ use nanocode::{
         Started, Submission, Submitted, TurnLog, TurnRecord, TurnState,
     },
 };
-use nanocode_code_mode::{code_mode::CellJournals, embedded::HostFuture};
+#[cfg(feature = "full")]
+use nanocode_code_mode::code_mode::CellJournals;
+use nanocode_code_mode::embedded::HostFuture;
 use nanocode_tool_host::effects::EffectGate;
 use nanocode_turnlog::EffectClass;
 use serde_json::{Map, Value, value::RawValue};
@@ -73,10 +75,10 @@ impl Log {
         }
     }
 
+    #[cfg(feature = "full")]
     pub async fn journals(&self) -> Result<CellJournals, StoreError> {
         match self {
             Self::Gates(_) => Ok(CellJournals::new()),
-            #[cfg(feature = "full")]
             Self::One(log) => log.journals().await,
         }
     }

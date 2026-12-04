@@ -7,7 +7,7 @@ use std::{
 
 use nanocode::{
     backend::Prompt,
-    claude::durability::{Resumed, recovered, recovered_session, spliced_session},
+    claude::durability::{Resumed, recovered, recovered_session, spliced_resumable},
     gates::{
         GateSession, Policy, Resumable, Tools, Window,
         log::{
@@ -47,6 +47,8 @@ struct Request {
     request_id: String,
     resend_turns: u64,
     session_id: String,
+    #[serde(default)]
+    snapshots: bool,
     tools: Vec<HostTool>,
 }
 
@@ -104,6 +106,7 @@ fn streamed(statements: &[SqlQuery<'_>], sink: &mut dyn SqlSink) -> Result<(), S
     let mut at = 0;
     let rows = word(&reply, &mut at)?;
     let mut columns: Vec<Option<std::ops::Range<usize>>> = Vec::new();
+    let mut row: Vec<Option<&[u8]>> = Vec::new();
     for _ in 0..rows {
         let statement = word(&reply, &mut at)? as usize;
         let count = word(&reply, &mut at)?;
@@ -123,10 +126,12 @@ fn streamed(statements: &[SqlQuery<'_>], sink: &mut dyn SqlSink) -> Result<(), S
             columns.push(Some(at..end));
             at = end;
         }
-        let row: Vec<Option<&[u8]>> = columns
-            .iter()
-            .map(|range| range.clone().map(|range| &reply[range]))
-            .collect();
+        row.clear();
+        row.extend(
+            columns
+                .iter()
+                .map(|range| range.clone().map(|range| &reply[range])),
+        );
         sink.row(statement, &row)?;
     }
     Ok(())
@@ -201,10 +206,18 @@ enum Lean {
     Done(Resumed),
 }
 
+fn reader_store(snapshots: bool) -> Result<Arc<dyn GateStore>, String> {
+    let reader = SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?;
+    Ok(Arc::new(if snapshots {
+        reader.with_snapshots()
+    } else {
+        reader
+    }))
+}
+
 #[inline(never)]
 fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Lean, String> {
-    let store: Arc<dyn GateStore> =
-        Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+    let store = reader_store(request.snapshots)?;
     let session = Session::new(request.session_id.clone());
     let gates = ready(GateSession::read(store, session, policy))
         .and_then(|result| result.map_err(|error| format!("{error:?}")))?;
@@ -212,21 +225,13 @@ fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Lean, Stri
     if live.seen(&prompt_id(&request.request_id)) {
         return recovered_turn(gates, request, prompt).map(Lean::Done);
     }
-    let live = live.clone();
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
-    let result = ready(spliced_session(gates, names, &request.request_id, prompt))??;
+    let (result, gates) = ready(spliced_resumable(gates, names, &request.request_id, prompt))??;
     if !matches!(result, Resumed::Rendered { .. }) {
         return Ok(Lean::Declined);
     }
     RESUMED.with_borrow_mut(|cached| {
-        *cached = Some((
-            Resumable {
-                live,
-                templates: Vec::new(),
-                chunks: Vec::new(),
-            },
-            false,
-        ));
+        *cached = Some((gates.into_resumable(), false));
     });
     Ok(Lean::Done(result))
 }
@@ -263,8 +268,7 @@ fn recovered_turn(
 
 #[inline(never)]
 fn full(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
-    let store: Arc<dyn GateStore> =
-        Arc::new(SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?);
+    let store = reader_store(request.snapshots)?;
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
     let (result, resumable) = ready(recovered(
         store,
@@ -344,9 +348,11 @@ pub unsafe extern "C" fn resume(pointer: *mut u8, length: usize) -> usize {
     let mut out = Vec::new();
     match outcome {
         Ok(Outcome::Rendered { body, headers }) => {
+            out.reserve(1 + 4 + headers.len() + body.len());
             out.push(RENDERED);
             put(&mut out, headers.as_bytes());
             out.extend_from_slice(body.as_bytes());
+            drop(body);
         }
         Ok(Outcome::Declined(reason)) => {
             out.push(DECLINED);

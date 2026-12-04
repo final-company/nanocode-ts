@@ -486,8 +486,44 @@ impl Sql for GateWorker {
         sink: &'a mut dyn SqlSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
+            let mut single: Option<&'a [u8]> = None;
+            let mut blob_count = 0usize;
+            for statement in statements {
+                for param in &statement.params {
+                    if let SqlParam::Bytes(bytes) = param {
+                        blob_count += 1;
+                        single = Some(bytes);
+                    }
+                }
+            }
             let mut body = Vec::new();
-            let bound = bind(statements, &mut body)?;
+            let (bound, payload): (Vec<Bound<'a>>, Option<&[u8]>) = if blob_count <= 1 {
+                let mut bound = Vec::with_capacity(statements.len());
+                for statement in statements {
+                    let mut params = Vec::with_capacity(statement.params.len());
+                    for param in &statement.params {
+                        params.push(match param {
+                            SqlParam::Text(text) => Param::Text(text),
+                            SqlParam::Int(value) => Param::Number(value.to_string()),
+                            SqlParam::Bytes(bytes) => Param::Blob([0, bytes.len()]),
+                            SqlParam::BytesArray(_) => {
+                                return Err(StoreError::Backend(
+                                    "the worker SQL host binds no byte arrays".to_owned(),
+                                ));
+                            }
+                        });
+                    }
+                    bound.push(Bound {
+                        known: intern(statement.sql),
+                        params,
+                        sql: statement.sql,
+                    });
+                }
+                (bound, single)
+            } else {
+                let bound = bind(statements, &mut body)?;
+                (bound, Some(body.as_slice()))
+            };
             let reply = call_bytes_with(
                 &BoundTransaction {
                     op: self.0.0,
@@ -499,7 +535,7 @@ impl Sql for GateWorker {
                     operation,
                     statements: bound,
                 },
-                (!body.is_empty()).then_some(body.as_slice()),
+                payload,
             )
             .await
             .map_err(|error| StoreError::Backend(error.to_string()))?;

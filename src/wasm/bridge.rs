@@ -15,6 +15,9 @@ use serde_json::Value;
 #[link(wasm_import_module = "host")]
 unsafe extern "C" {
     fn dispatch(id: u32, pointer: *const u8, length: usize);
+    fn body_begin(slot: u32, length: usize);
+    fn body_drop(slot: u32);
+    fn body_push(slot: u32, pointer: *const u8, length: usize);
     fn dispatch_body(
         id: u32,
         pointer: *const u8,
@@ -22,6 +25,7 @@ unsafe extern "C" {
         body: *const u8,
         body_length: usize,
     );
+    fn dispatch_pushed(id: u32, pointer: *const u8, length: usize, slot: u32);
     fn cancel(id: u32);
     fn clock(monotonic: u32) -> f64;
     fn calendar_date(pointer: *const u8, length: usize) -> u32;
@@ -33,10 +37,10 @@ unsafe extern "C" {
     fn snapshot_write(setup: u64, pointer: *const u8, length: usize);
 }
 
-#[cfg(feature = "agents")]
+#[cfg(feature = "full")]
 pub struct HostSnapshots;
 
-#[cfg(feature = "agents")]
+#[cfg(feature = "full")]
 impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
     fn load(&self, setup: u64) -> Option<Vec<u8>> {
         let length = unsafe { snapshot_length(setup) };
@@ -53,28 +57,136 @@ impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
     }
 }
 
+pub(crate) struct Timers {
+    next_id: u64,
+    armed_deadline: Option<f64>,
+    armed_host_id: Option<u32>,
+    waiters: BTreeMap<u64, (f64, oneshot::Sender<()>)>,
+}
+
+impl Timers {
+    const fn new() -> Self {
+        Self {
+            next_id: 0,
+            armed_deadline: None,
+            armed_host_id: None,
+            waiters: BTreeMap::new(),
+        }
+    }
+}
+
 thread_local! {
     static POOL: RefCell<LocalPool> = RefCell::new(LocalPool::new());
     static SPAWNER: RefCell<LocalSpawner> = POOL.with(|pool| RefCell::new(pool.borrow().spawner()));
     static PENDING: RefCell<BTreeMap<u32, oneshot::Sender<Reply>>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT: RefCell<u32> = const { RefCell::new(0) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    static TIMERS: RefCell<Timers> = const { RefCell::new(Timers::new()) };
+}
+
+fn arm_timer(now: f64, deadline: f64) {
+    let cancel_prev = TIMERS.with_borrow_mut(|timers| {
+        if timers.armed_deadline.is_some_and(|armed| armed <= deadline) {
+            return None;
+        }
+        let prev = timers.armed_host_id.take();
+        timers.armed_deadline = Some(deadline);
+        Some(prev)
+    });
+    let Some(prev) = cancel_prev else {
+        return;
+    };
+    if let Some(prev_id) = prev {
+        if PENDING.with_borrow_mut(|p| p.remove(&prev_id)).is_some() {
+            unsafe { cancel(prev_id) };
+        }
+    }
+    let delay = (deadline - now).max(0.0);
+    let host_id = NEXT.with_borrow_mut(|next| {
+        *next = next
+            .checked_add(1)
+            .expect("host request identifier overflow");
+        *next
+    });
+    let (sender, receiver) = oneshot::channel();
+    PENDING.with_borrow_mut(|pending| pending.insert(host_id, sender));
+    TIMERS.with_borrow_mut(|timers| {
+        timers.armed_host_id = Some(host_id);
+    });
+    let bytes = encode_tag_f64(OpTag::Sleep, delay);
+    unsafe { dispatch(host_id, bytes.as_ptr(), bytes.len()) };
+    drop(bytes);
+    spawn(async move {
+        if receiver.await.is_err() {
+            return;
+        }
+        let now = monotonic_ms();
+        let next_deadline = TIMERS.with_borrow_mut(|timers| {
+            if timers.armed_host_id == Some(host_id) {
+                timers.armed_host_id = None;
+                timers.armed_deadline = None;
+            }
+            let due: Vec<u64> = timers
+                .waiters
+                .iter()
+                .filter_map(|(&id, (dl, _))| (*dl <= now + 0.5).then_some(id))
+                .collect();
+            for id in due {
+                if let Some((_, tx)) = timers.waiters.remove(&id) {
+                    let _ = tx.send(());
+                }
+            }
+            timers
+                .waiters
+                .values()
+                .map(|(dl, _)| *dl)
+                .reduce(f64::min)
+        });
+        if let Some(next_dl) = next_deadline {
+            arm_timer(now, next_dl);
+        }
+    });
+}
+
+struct TimerGuard(u64);
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        let should_cancel = TIMERS.with_borrow_mut(|timers| {
+            timers.waiters.remove(&self.0);
+            if timers.waiters.is_empty() {
+                timers.armed_deadline = None;
+                timers.armed_host_id.take()
+            } else {
+                None
+            }
+        });
+        if let Some(host_id) = should_cancel {
+            if PENDING.with_borrow_mut(|p| p.remove(&host_id)).is_some() {
+                unsafe { cancel(host_id) };
+            }
+        }
+    }
 }
 
 pub fn spawn(future: impl Future<Output = ()> + 'static) {
     SPAWNER.with_borrow(|spawner| spawner.spawn_local(future).expect("spawn worker task"));
 }
 
-pub(crate) fn save_pool() -> (LocalPool, LocalSpawner) {
+pub(crate) type SavedPool = (LocalPool, LocalSpawner, Timers);
+
+pub(crate) fn save_pool() -> SavedPool {
     let pool = POOL.with(|p| std::mem::replace(&mut *p.borrow_mut(), LocalPool::new()));
     let fresh = POOL.with(|p| p.borrow().spawner());
     let spawner = SPAWNER.with(|s| std::mem::replace(&mut *s.borrow_mut(), fresh));
-    (pool, spawner)
+    let timers = TIMERS.with(|t| std::mem::replace(&mut *t.borrow_mut(), Timers::new()));
+    (pool, spawner, timers)
 }
 
-pub(crate) fn restore_pool(saved: (LocalPool, LocalSpawner)) {
+pub(crate) fn restore_pool(saved: SavedPool) {
     POOL.with(|p| *p.borrow_mut() = saved.0);
     SPAWNER.with(|s| *s.borrow_mut() = saved.1);
+    TIMERS.with(|t| *t.borrow_mut() = saved.2);
 }
 
 struct Pending(u32);
@@ -193,6 +305,12 @@ pub async fn call_with(request: &impl serde::Serialize) -> Result<Value, Value> 
     settle(send(encode(request), None::<&[u8]>).await)
 }
 
+pub fn notify_with(request: &impl serde::Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    unsafe { dispatch(0, bytes.as_ptr(), bytes.len()) };
+    Ok(())
+}
+
 pub async fn call_bytes_with(
     request: &impl serde::Serialize,
     body: Option<&[u8]>,
@@ -207,6 +325,51 @@ pub async fn call_optional_bytes(request: Value) -> Result<Option<Vec<u8>>, Valu
     match self::request(request).await {
         Reply::Bytes(bytes) => Ok(Some(bytes)),
         reply => settle(reply).map(|_| None),
+    }
+}
+
+pub struct PushedBody {
+    slot: u32,
+    active: bool,
+}
+
+impl PushedBody {
+    pub fn begin(slot: u32, length: usize) -> Self {
+        unsafe { body_begin(slot, length) };
+        Self { slot, active: true }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            unsafe { body_push(self.slot, bytes.as_ptr(), bytes.len()) };
+        }
+    }
+
+    pub async fn dispatch(mut self, request: &Value) -> Result<Value, Value> {
+        let bytes = encode(request);
+        let id = NEXT.with_borrow_mut(|next| {
+            *next = next
+                .checked_add(1)
+                .expect("host request identifier overflow");
+            *next
+        });
+        let (sender, receiver) = oneshot::channel();
+        PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
+        let guard = Pending(id);
+        self.active = false;
+        unsafe { dispatch_pushed(id, bytes.as_ptr(), bytes.len(), self.slot) };
+        drop(bytes);
+        let response = receiver.await.expect("host request sender dropped");
+        drop(guard);
+        settle(response)
+    }
+}
+
+impl Drop for PushedBody {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe { body_drop(self.slot) };
+        }
     }
 }
 
@@ -299,10 +462,21 @@ impl Host for WorkerHost {
     }
 
     fn sleep(&self, duration: Duration) -> LocalFuture<'static, ()> {
+        let delay_ms = duration.as_secs_f64() * 1000.0;
         Box::pin(async move {
-            call_binary(encode_tag_f64(OpTag::Sleep, duration.as_secs_f64() * 1000.0))
-                .await
-                .expect("host timer failed");
+            let now = monotonic_ms();
+            let deadline = now + delay_ms;
+            let (tx, rx) = oneshot::channel();
+            let id = TIMERS.with_borrow_mut(|timers| {
+                timers.next_id += 1;
+                let id = timers.next_id;
+                timers.waiters.insert(id, (deadline, tx));
+                id
+            });
+            let guard = TimerGuard(id);
+            arm_timer(now, deadline);
+            let _ = rx.await;
+            drop(guard);
         })
     }
 

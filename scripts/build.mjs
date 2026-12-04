@@ -136,11 +136,11 @@ let previous;
 try { previous = readFileSync("dist/nanocode_wasm.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previous?.equals(bytes)) writeFileSync("dist/nanocode_wasm.wasm", bytes);
 
-const gates = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, "--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes].filter(Boolean).join(" ") } });
+const gates = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "gates", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, "--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes].filter(Boolean).join(" ") } });
 if (gates.error) throw gates.error;
 if (gates.status !== 0) process.exit(gates.status ?? 1);
-optimize("target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm_gates.opt.wasm", ["-O3", "--one-caller-inline-max-function-size=" + oneCallerInlineMaxSize, "-Oz"]);
-const gatesBytes = readFileSync("target/gates/wasm32-unknown-unknown/wasm/nanocode_wasm_gates.opt.wasm");
+optimize("target/gates/wasm32-unknown-unknown/gates/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/gates/nanocode_wasm_gates.opt.wasm", ["-Oz"]);
+const gatesBytes = readFileSync("target/gates/wasm32-unknown-unknown/gates/nanocode_wasm_gates.opt.wasm");
 let previousGates;
 try { previousGates = readFileSync("dist/nanocode_wasm_gates.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousGates?.equals(gatesBytes)) writeFileSync("dist/nanocode_wasm_gates.wasm", gatesBytes);

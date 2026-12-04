@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    bridge::{call_with, monotonic_ms},
+    bridge::{call_with, monotonic_ms, notify_with},
     remote,
 };
 
@@ -67,14 +67,11 @@ pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
     if events.is_empty() || !PUBLISHED.get() {
         return Ok(());
     }
-    call_with(&Published {
+    notify_with(&Published {
         op: "events",
         events: &events,
         bytes: events.iter().map(|event| event.event.get().len()).collect(),
     })
-    .await
-    .map(drop)
-    .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
@@ -101,13 +98,10 @@ impl InboxHost for WorkerInbox {
             if events.is_empty() || !LIVE.get() {
                 return Ok(());
             }
-            call_with(&Live {
+            notify_with(&Live {
                 op: "live_events",
                 events: &events,
             })
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
         })
     }
 

@@ -131,18 +131,20 @@ thread_local! {
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>, bool);
+pub(crate) type Saved = (bool, bool, bool, Option<SharedGates>, Option<u64>, bool);
 
 pub(crate) fn save() -> Saved {
     let saved = (
         SHARDED.get(),
         SOLE.get(),
+        SNAPSHOTS.get(),
         STORE.with(|v| v.borrow_mut().take()),
         AT_RISK.get(),
         PINS.get(),
     );
     SHARDED.set(false);
     SOLE.set(false);
+    SNAPSHOTS.set(false);
     AT_RISK.set(None);
     PINS.set(false);
     saved
@@ -151,9 +153,10 @@ pub(crate) fn save() -> Saved {
 pub(crate) fn restore(saved: Saved) {
     SHARDED.set(saved.0);
     SOLE.set(saved.1);
-    STORE.with(|v| *v.borrow_mut() = saved.2);
-    AT_RISK.set(saved.3);
-    PINS.set(saved.4);
+    SNAPSHOTS.set(saved.2);
+    STORE.with(|v| *v.borrow_mut() = saved.3);
+    AT_RISK.set(saved.4);
+    PINS.set(saved.5);
 }
 
 pub fn configure_at_risk(max: Option<u64>) {

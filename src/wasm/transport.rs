@@ -21,7 +21,7 @@ use nanocode_http::{
 };
 use serde_json::{Value, json};
 
-use super::bridge::{Reply, call, call_with_body};
+use super::bridge::{PushedBody, Reply, call, call_with_body};
 
 #[derive(Clone, Copy)]
 pub struct WorkerTransport(Option<&'static str>);
@@ -108,14 +108,19 @@ async fn upload_body(upload: u32, body: RequestBody) {
     let _ = call(json!({"op": "http_finish", "upload": upload})).await;
 }
 
-struct Body(u32);
+struct Body {
+    id: u32,
+    eof: bool,
+}
 
 impl Drop for Body {
     fn drop(&mut self) {
-        let id = self.0;
-        super::bridge::spawn(async move {
-            let _ = super::bridge::call_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpClose, id)).await;
-        });
+        if !self.eof {
+            let id = self.id;
+            super::bridge::spawn(async move {
+                let _ = super::bridge::call_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpClose, id)).await;
+            });
+        }
     }
 }
 
@@ -140,22 +145,56 @@ impl Sender for WorkerTransport {
                     drop(body);
                     call_with_body(start, bytes).await
                 }
-                None => {
-                    let upload = upload_id();
-                    start["upload"] = upload.into();
-                    start["length"] = body.length().into();
-                    let starting = call(start);
-                    super::bridge::spawn(upload_body(upload, body));
-                    starting.await
-                }
+                None => match usize::try_from(body.length()).ok() {
+                    Some(length) => {
+                        let slot = upload_id();
+                        let mut pushed = PushedBody::begin(slot, length);
+                        let mut chunks = body.open();
+                        drop(body);
+                        let mut written = 0usize;
+                        while let Some(chunk) = chunks.next().await {
+                            let bytes = chunk.map_err(layer_error)?;
+                            written = written
+                                .checked_add(bytes.len())
+                                .filter(|total| *total <= length)
+                                .ok_or_else(|| {
+                                    layer_error(format!(
+                                        "request body exceeds its {length}-byte length"
+                                    ))
+                                })?;
+                            pushed.push(&bytes);
+                        }
+                        if written != length {
+                            return Err(layer_error(format!(
+                                "request body ended at {written} of {length} bytes"
+                            )));
+                        }
+                        pushed.dispatch(&start).await
+                    }
+                    None => {
+                        let upload = upload_id();
+                        start["upload"] = upload.into();
+                        start["length"] = body.length().into();
+                        let starting = call(start);
+                        super::bridge::spawn(upload_body(upload, body));
+                        starting.await
+                    }
+                },
             }
             .map_err(layer_error)?;
             let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
-            let body = nanocode_sync::stream::try_unfold(Body(id), |body| async move {
-                let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.0))
+            let body = nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
+                let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.id))
                     .await
                     .map_err(layer_error)?;
-                Ok(chunk.map(|bytes| (bytes, body)))
+                match chunk {
+                    Some(bytes) => Ok(Some((bytes, body))),
+                    None => {
+                        body.eof = true;
+                        drop(body);
+                        Ok(None)
+                    }
+                }
             });
             Ok(Response::new(
                 status(&started).map_err(layer_error)?,

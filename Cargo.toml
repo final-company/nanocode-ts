@@ -18,11 +18,11 @@ bench = false
 [features]
 default = ["full"]
 agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-code-mode", "dep:nanocode-http", "dep:nanocode-sync"]
-full = ["agents", "nanocode/subagents"]
+full = ["agents", "nanocode/local-cells", "nanocode/subagents"]
 heap-count = ["agents"]
 
 [dependencies]
-nanocode = { path = "../nanocodex/crates/nanocode", optional = true, default-features = false, features = ["local-cells"] }
+nanocode = { path = "../nanocodex/crates/nanocode", optional = true, default-features = false }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 nanocode-board = { path = "../nanocodex/crates/runtime/board" }
@@ -57,6 +57,29 @@ strip = "symbols"
 [profile.board]
 inherits = "wasm"
 lto = "fat"
+
+[profile.gates]
+inherits = "wasm"
+opt-level = "z"
+lto = "fat"
+
+[profile.gates.package.nanocode-zstd]
+opt-level = 3
+
+[profile.gates.package.nanocode-gatelog]
+opt-level = 3
+
+[profile.gates.package.nanocode-gates]
+opt-level = "s"
+
+[profile.gates.package.serde_json]
+opt-level = "s"
+
+[profile.gates.package.memchr]
+opt-level = 3
+
+[profile.wasm.package.nanocode-zstd]
+opt-level = 3
 
 [profile.wasm.package.djs-core]
 opt-level = 3

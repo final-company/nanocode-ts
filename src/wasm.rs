@@ -977,8 +977,6 @@ thread_local! {
     static ACTIVE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-use futures_executor::{LocalPool, LocalSpawner};
-
 struct ObjectContext {
     phase: Phase,
     logs: HashMap<String, Arc<Log>>,
@@ -990,7 +988,7 @@ struct ObjectContext {
     child: bool,
     hedging: Option<(HedgePolicy, Arc<Hedging>)>,
     websocket_message_bytes_max: Option<u64>,
-    pool: (LocalPool, LocalSpawner),
+    pool: bridge::SavedPool,
     modules: Modules,
 }
 
@@ -1699,7 +1697,10 @@ fn codex_harness(
 async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let coalesce = Duration::from_millis(config.event_coalesce_ms);
     let model = config.model().map_err(configuration)?;
+    #[cfg(not(nanocode_gates_only))]
     let subagent_models = config.subagent_models().map_err(configuration)?;
+    #[cfg(nanocode_gates_only)]
+    let _ = config.subagent_models().map_err(configuration)?;
     let thinking = config.thinking().map_err(configuration)?;
     let code_mode = config
         .code_mode
@@ -2257,12 +2258,15 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             subagents.set_queued_spawns(true);
         }
     }
-    nanocode_code_mode::code_mode::set_snapshot_store(Some(Arc::new(bridge::HostSnapshots)));
-    if let Some(checks) = config.cell_interrupt_checks {
-        nanocode_code_mode::code_mode::set_interrupt_checks(checks);
-    }
-    if let Some(bytes) = config.cell_memory_bytes {
-        nanocode_code_mode::code_mode::set_cell_memory(bytes);
+    #[cfg(feature = "full")]
+    {
+        nanocode_code_mode::code_mode::set_snapshot_store(Some(Arc::new(bridge::HostSnapshots)));
+        if let Some(checks) = config.cell_interrupt_checks {
+            nanocode_code_mode::code_mode::set_interrupt_checks(checks);
+        }
+        if let Some(bytes) = config.cell_memory_bytes {
+            nanocode_code_mode::code_mode::set_cell_memory(bytes);
+        }
     }
     #[cfg(not(nanocode_gates_only))]
     {

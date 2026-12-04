@@ -1,6 +1,8 @@
 import type * as Contracts from '../Contracts.ts'
 
 const absent = 0xffffffff
+const moduleDecoder = new TextDecoder()
+const moduleEncoder = new TextEncoder()
 
 function encodeRows(statements: Contracts.SqlValue[][][], encoder: TextEncoder): Uint8Array {
   const parts: (Uint8Array | null)[] = []
@@ -13,13 +15,12 @@ function encodeRows(statements: Contracts.SqlValue[][][], encoder: TextEncoder):
       shape.push(statement, row.length)
       length += 8
       for (const cell of row) {
-        const bytes = (() => {
-          if (cell === null) return null
-          if (cell instanceof ArrayBuffer) return new Uint8Array(cell)
-          if (ArrayBuffer.isView(cell))
-            return new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
-          return encoder.encode(String(cell))
-        })()
+        let bytes: Uint8Array | null
+        if (cell === null) bytes = null
+        else if (cell instanceof ArrayBuffer) bytes = new Uint8Array(cell)
+        else if (ArrayBuffer.isView(cell))
+          bytes = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
+        else bytes = encoder.encode(String(cell))
         parts.push(bytes)
         length += 4 + (bytes?.byteLength ?? 0)
       }
@@ -76,8 +77,8 @@ function decodeStatements(bytes: Uint8Array, decoder: TextDecoder): Contracts.St
 }
 
 export function render(engine: Contracts.Engine, options: render.Options): render.ReturnType {
-  const decoder = new TextDecoder()
-  const encoder = new TextEncoder()
+  const decoder = moduleDecoder
+  const encoder = moduleEncoder
   if (!engine.resume) return { kind: 'declined', reason: 'the engine renders no resumed request' }
 
   const output = engine.resume(encoder.encode(JSON.stringify(options.request)), (request) => {
@@ -114,6 +115,7 @@ export declare namespace render {
       request_id: string
       resend_turns: number
       session_id: string
+      snapshots?: boolean | undefined
       tools: readonly { effect?: string | undefined; name: string }[]
     }
     sql: Contracts.SqlHost
