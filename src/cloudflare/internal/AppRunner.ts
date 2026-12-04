@@ -503,11 +503,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         : (env.CLAUDE_MODEL ?? 'claude-opus-5-5')
   }
 
-  function idleAlarm(env: E): number | null {
-    if (!app.gateSnapshots || env.GATE_SNAPSHOT_IDLE_MS === undefined) return null
-    return policy(env.GATE_SNAPSHOT_IDLE_MS, 'GATE_SNAPSHOT_IDLE_MS')
-  }
-
   function warmKey(account: string, name: string, scope: string): string {
     return `${account}\0${name}\0${scope}`
   }
@@ -1759,10 +1754,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             sessionId: session.sessionId,
           })
 
-          const idle = idleAlarm(env)
-          if (idle !== null)
-            await stub.setAlarm({ delay_ms: idle, epoch: session.epoch }).catch(() => undefined)
-
           if (!wasWatched && ref.watched && bufferedEvents.length > 0) {
             void stub
               .deliverEvents({
@@ -1857,9 +1848,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             sessionId: session.sessionId,
           })
             .then(async () => {
-              await stub
-                .setAlarm({ delay_ms: idleAlarm(env), epoch: session.epoch })
-                .catch(() => undefined)
+              await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
               session.lastUsedAt = Date.now()
               if (session.runtime.memoryBytes > retireBytes) await evict(key)
             })

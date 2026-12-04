@@ -451,6 +451,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       requests: 0,
       rpcs: 0,
     }
+    private alarmAt: number | null | undefined = undefined
+    private alarmIdle = false
     private deleted = false
     private readonly eventHub: EventHub.EventHub
     private readonly handAuthority = new Map<string, SessionDescriptor>()
@@ -460,6 +462,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     private readonly handSockets = new Map<WebSocket, HandExecutor>()
     private readonly handUpdates = new Map<string, { bytes: number; frames: string[] }>()
     private handVersion = 0
+    private inAlarm = false
+    private lastActivity: number | null = null
     private readonly hands = new Map<
       string,
       Map<string, { connection: string; executor: HandExecutor; ready: boolean }>
@@ -536,6 +540,28 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     override async alarm(): Promise<void> {
       if (this.deleted) return
       this.counts.alarms++
+      const wasIdle = this.alarmIdle
+      this.alarmAt = null
+      this.alarmIdle = false
+      const idleMs = this.idleMs()
+      if (wasIdle && idleMs !== null && this.lastActivity !== null) {
+        const due = this.lastActivity + idleMs
+        if (due > Date.now()) {
+          this.alarmAt = due
+          this.alarmIdle = true
+          await this.ctx.storage.setAlarm(due)
+          return
+        }
+      }
+      this.inAlarm = true
+      try {
+        await this.recover()
+      } finally {
+        this.inAlarm = false
+      }
+    }
+
+    private async recover(): Promise<void> {
       const authorityRaw = this.metadata.get('authority')
       if (!authorityRaw) return
       let authority: { account_id: string; session_name: string }
@@ -561,11 +587,56 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         })
         if (state === 'busy') {
           const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-          await this.ctx.storage.setAlarm(Date.now() + recoveryMs)
+          await this.writeAlarm(Date.now() + recoveryMs)
         }
       } finally {
         if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
       }
+    }
+
+    private idleMs(): number | null {
+      if (!options.gateSnapshots || this.env.GATE_SNAPSHOT_IDLE_MS === undefined) return null
+      return policy(this.env.GATE_SNAPSHOT_IDLE_MS, 'GATE_SNAPSHOT_IDLE_MS')
+    }
+
+    // Arms the idle alarm once per busy period. It never moves an alarm that is already set, so
+    // a recovery alarm keeps its earlier time, and when the idle alarm fires early because the
+    // session stayed busy, alarm() re-arms it once from the last write. Each setAlarm is billed
+    // as a row written.
+    private async armIdle(): Promise<void> {
+      const idleMs = this.idleMs()
+      if (idleMs === null || this.inAlarm || this.alarmIdle) return
+      if (this.alarmAt === undefined) {
+        const stored = await this.ctx.storage.getAlarm()
+        if (this.alarmAt === undefined) this.alarmAt = stored
+      }
+      if (this.alarmAt !== null || this.alarmIdle) return
+      this.alarmAt = Date.now() + idleMs
+      this.alarmIdle = true
+      await this.ctx.storage.setAlarm(this.alarmAt)
+    }
+
+    // A finished turn drops its recovery alarm. With idle snapshots on, the alarm is kept as the
+    // idle alarm instead, which costs the same one row as deleting it.
+    private async releaseAlarm(): Promise<void> {
+      const idleMs = this.idleMs()
+      if (idleMs !== null && !this.inAlarm) {
+        if (this.alarmIdle) return
+        this.alarmAt = Date.now() + idleMs
+        this.alarmIdle = true
+        await this.ctx.storage.setAlarm(this.alarmAt)
+        return
+      }
+      if (this.alarmAt === null) return
+      this.alarmAt = null
+      this.alarmIdle = false
+      await this.ctx.storage.deleteAlarm()
+    }
+
+    private async writeAlarm(at: number): Promise<void> {
+      this.alarmAt = at
+      this.alarmIdle = false
+      await this.ctx.storage.setAlarm(at)
     }
 
     async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
@@ -726,7 +797,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         )
         return { kind: 'queued' as const }
       })
-      if (stored.kind === 'queued') await this.ctx.storage.setAlarm(Date.now() + request.alarm_ms)
+      if (stored.kind === 'queued') await this.writeAlarm(Date.now() + request.alarm_ms)
       return stored
     }
 
@@ -1024,8 +1095,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      if (request.delay_ms === null) await this.ctx.storage.deleteAlarm()
-      else await this.ctx.storage.setAlarm(Date.now() + request.delay_ms)
+      if (request.delay_ms === null) await this.releaseAlarm()
+      else await this.writeAlarm(Date.now() + request.delay_ms)
       return { kind: 'set' }
     }
 
@@ -1079,11 +1150,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
               request.clear_pending_turn,
             )
           }
-          if (request.alarm_ms !== undefined) {
-            if (request.alarm_ms === null)
-              void this.ctx.storage.deleteAlarm().catch(() => undefined)
-            else
-              void this.ctx.storage.setAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+          if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
+          else if (request.alarm_ms !== undefined)
+            void this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+          if (!this.inAlarm) {
+            this.lastActivity = Date.now()
+            if (request.alarm_ms === undefined) void this.armIdle().catch(() => undefined)
           }
         }
         return {
@@ -1252,6 +1324,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.watchSockets.clear()
       this.hands.clear()
       this.connections.clear()
+      this.alarmAt = null
+      this.alarmIdle = false
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
       this.metadata.reset()
