@@ -59,6 +59,10 @@ fn turn_result(request_id: String, reply: &Value) -> nanocode::agent::Result<Tur
 }
 
 impl ChildHost for HostChildren {
+    fn reruns_resent_turns(&self) -> bool {
+        true
+    }
+
     fn cancel(
         &self,
         session_id: Arc<str>,
