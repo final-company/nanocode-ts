@@ -20,6 +20,7 @@ export type Begun =
       has_gates?: boolean | undefined
       has_legacy_log?: boolean | undefined
       kind: 'leased'
+      marked?: boolean | undefined
       metadata: Record<string, string>
       migrated?: boolean | undefined
       migrating?: boolean | undefined

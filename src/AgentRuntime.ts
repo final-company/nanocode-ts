@@ -1657,17 +1657,20 @@ async function create(
           'read',
         )
         if (pending[0]?.length) {
-          const migrated = pending[1]?.length
-            ? (
-                await state.sql.transaction(
-                  'log',
-                  'speculate_migrated_row',
-                  [['SELECT 1 FROM nanocode_gatelog_migrated LIMIT 1']],
-                  'read',
-                )
-              )[0]?.length
-            : 0
-          if (!migrated) return
+          const marked = pending[1]?.length
+            ? await state.sql.transaction(
+                'log',
+                'speculate_migrated_row',
+                [
+                  ['SELECT 1 FROM nanocode_gatelog_migrated LIMIT 1'],
+                  logCovered(
+                    typeof cold.config.scope === 'string' ? cold.config.scope : cold.session_id,
+                  ),
+                ],
+                'read',
+              )
+            : []
+          if (!marked[0]?.length || !marked[1]?.[0]?.[0]) return
         }
       }
       const started = performance.now()
@@ -1795,6 +1798,7 @@ async function create(
     },
 
     warm(opening?: {
+      code_mode: boolean
       scope: string
       session_id: string
       provider: Contracts.ModelProvider
@@ -1812,6 +1816,13 @@ async function create(
             const placement =
               opening?.placement ??
               (cold ? Boolean(cold.config.hands || cold.config.remote) : false)
+            const codeMode =
+              opening?.code_mode ??
+              (cold
+                ? typeof cold.config.code_mode === 'boolean'
+                  ? cold.config.code_mode
+                  : !cold.config.remote
+                : false)
             const workspace =
               opening?.workspace ??
               (typeof cold?.config?.workspace === 'string' ? cold.config.workspace : undefined)
@@ -1823,23 +1834,27 @@ async function create(
                     'migrate_check',
                     [
                       [
-                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nanocode_log', 'nanocode_gatelog_migrated', 'mws_gate', 'mws_gate_bce3756', 'mws_root', 'mws_root_bce3756', 'mws_spill', 'mws_spill_bce3756')",
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nanocode_log', 'nanocode_gatelog_migrated', 'mws_gate', 'mws_gate_bce3756', 'mws_gate_remerge', 'mws_root', 'mws_root_bce3756', 'mws_spill', 'mws_spill_bce3756')",
                       ],
                     ],
                     'read',
                   )
                 )[0]?.map((row) => String(row[0])) ?? [],
               )
-              const migrated = tables.has('nanocode_gatelog_migrated')
-                ? (
-                    await sql.transaction(
-                      'log',
-                      'migrate_marker_check',
-                      [['SELECT 1 FROM nanocode_gatelog_migrated LIMIT 1']],
-                      'read',
-                    )
-                  )[0]?.length
-                : 0
+              const logScope = typeof scope === 'string' ? scope : String(sessionId)
+              const marked = tables.has('nanocode_gatelog_migrated')
+                ? await sql.transaction(
+                    'log',
+                    'migrate_marker_check',
+                    [
+                      ['SELECT 1 FROM nanocode_gatelog_migrated LIMIT 1'],
+                      ...(tables.has('nanocode_log') ? [logCovered(logScope)] : []),
+                    ],
+                    'read',
+                  )
+                : []
+              const migrated = marked[0]?.length
+              const covered = !tables.has('nanocode_log') || Boolean(marked[1]?.[0]?.[0])
               const held =
                 tables.has('nanocode_log') && !migrated
                   ? (
@@ -1955,6 +1970,7 @@ async function create(
                 }
 
                 const result = (await internal.send('migrate_one_log', {
+                  code_mode: codeMode,
                   merge: merging,
                   placement,
                   provider,
@@ -1976,12 +1992,44 @@ async function create(
                           ? "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES ('merged:' || datetime('now'))"
                           : "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
                       ],
+                      logCoverage(logScope),
                     ],
                     'write',
                   )
                 } else if (merging) {
                   throw new Error(
                     'split-brain merge repair failed verification: ' + JSON.stringify(result),
+                  )
+                }
+              } else if (migrated && !covered) {
+                if (tables.has('mws_gate_remerge'))
+                  await sql.transaction('log', 'remerge_restore', remergeRestore, 'write')
+                const result = (await internal.send('migrate_one_log', {
+                  code_mode: codeMode,
+                  merge: true,
+                  placement,
+                  provider,
+                  remerge: true,
+                  scope,
+                  session_id: sessionId,
+                  unfinished: hostOptions.log_migrate_unfinished === true,
+                  workspace,
+                })) as Record<string, unknown>
+                if (result.verified) {
+                  await sql.transaction(
+                    'log',
+                    'remerge_marker',
+                    [
+                      logCoverage(logScope),
+                      ['DROP TABLE IF EXISTS mws_gate_remerge'],
+                      ['DROP TABLE IF EXISTS mws_root_remerge'],
+                      ['DROP TABLE IF EXISTS mws_spill_remerge'],
+                    ],
+                    'write',
+                  )
+                } else if (result.migrated) {
+                  throw new Error(
+                    'turn log re-merge failed verification: ' + JSON.stringify(result),
                   )
                 }
               }
@@ -2327,6 +2375,7 @@ async function create(
         return
       }
       await internal.warm({
+        code_mode: init.code_mode ?? !init.remote,
         scope: config.scope,
         session_id: config.session_id,
         provider: init.provider,
@@ -2857,10 +2906,35 @@ const ENCODED = Symbol('encoded')
 
 const FRAMED = Symbol('framed')
 
+const remergeRestore: Contracts.Statement[] = [
+  ['DELETE FROM mws_gate'],
+  ['INSERT INTO mws_gate (id, body, chunks) SELECT id, body, chunks FROM mws_gate_remerge'],
+  ['DELETE FROM mws_root'],
+  [
+    'INSERT INTO mws_root (session, slot, root, id) SELECT session, slot, root, id FROM mws_root_remerge',
+  ],
+  ['DELETE FROM mws_spill'],
+  ['INSERT INTO mws_spill (gate, piece, body) SELECT gate, piece, body FROM mws_spill_remerge'],
+]
+
 const rootRegionSchema =
   'CREATE TABLE IF NOT EXISTS nanocode_root_region (session_id TEXT PRIMARY KEY, region BLOB NOT NULL)'
 
 type Encoded = { [ENCODED]: true; fill(target: Uint8Array): void; length: number }
+
+function logCovered(scope: string): Contracts.Statement {
+  return [
+    "SELECT NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1) OR EXISTS (SELECT 1 FROM nanocode_gatelog_migrated WHERE migrated_at = (SELECT 'log ' || max(seq) || ' ' || ?1 FROM nanocode_log WHERE scope = ?1))",
+    scope,
+  ]
+}
+
+function logCoverage(scope: string): Contracts.Statement {
+  return [
+    "INSERT INTO nanocode_gatelog_migrated (migrated_at) SELECT 'log ' || max(seq) || ' ' || ?1 FROM nanocode_log WHERE scope = ?1 HAVING max(seq) IS NOT NULL",
+    scope,
+  ]
+}
 
 function encodedReply(length: number, fill: (target: Uint8Array) => void): Encoded {
   return { [ENCODED]: true, fill, length }

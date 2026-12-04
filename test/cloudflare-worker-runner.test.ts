@@ -560,6 +560,81 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.ok(lastMessages.includes('fallback continuation prompt 2'))
   })
 
+  test('Turn log turns written after the migration marker re-merge once with gate log turns in order', async () => {
+    const session = 'post-marker-remerge'
+    const inspect = async () =>
+      (await (
+        await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+      ).json()) as { tables: Record<string, number> }
+    const seeded = await fetch(running.base + '/test/seed-legacy', {
+      body: JSON.stringify({ prompts: ['marker prompt 1', 'marker prompt 2'], session }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(seeded.status, 200)
+
+    const migrated = await postTurn(running.base, session, {
+      prompt: 'gate log prompt 3',
+      request_id: 'seed3',
+    })
+    Assert.equal(migrated.status, 200)
+    Assert.ok(!migrated.body.includes('event: error'), migrated.body)
+
+    await fetch(running.base + '/test/exec', {
+      body: JSON.stringify({
+        session,
+        statements: [["DELETE FROM nanocode_gatelog_migrated WHERE migrated_at LIKE 'log %'"]],
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    const appended = await fetch(running.base + '/test/seed-legacy', {
+      body: JSON.stringify({ first: 4, prompts: ['turn log prompt 4'], session }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(appended.status, 200)
+
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
+
+    const remerged = await postTurn(running.base, session, {
+      prompt: 'remerged prompt 5',
+      request_id: 'seed5',
+    })
+    Assert.equal(remerged.status, 200)
+    Assert.ok(!remerged.body.includes('event: error'), remerged.body)
+    const after = await inspect()
+    Assert.equal(after.tables.mws_gate_remerge, undefined)
+    const marks = after.tables.nanocode_gatelog_migrated!
+
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
+    const again = await postTurn(running.base, session, {
+      prompt: 'converged prompt 6',
+      request_id: 'seed6',
+    })
+    Assert.equal(again.status, 200)
+    Assert.equal((await inspect()).tables.nanocode_gatelog_migrated, marks)
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
+    const order = [
+      'marker prompt 1',
+      'marker prompt 2',
+      'gate log prompt 3',
+      'turn log prompt 4',
+      'remerged prompt 5',
+      'converged prompt 6',
+    ].map((prompt) => lastMessages.indexOf(prompt))
+    Assert.ok(
+      order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1]!)),
+      lastMessages,
+    )
+  })
+
   test('WebSocket watcher receives published events and WebSocket hand attaches to session', async () => {
     const session = 'ws-parity'
     const wsBase = running.base.replace(/^http:/, 'ws:')

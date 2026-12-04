@@ -679,6 +679,8 @@ enum Command {
     #[cfg(not(nanocode_gates_only))]
     MigrateOneLog {
         #[serde(default)]
+        code_mode: bool,
+        #[serde(default)]
         merge: bool,
         #[serde(default)]
         scope: Option<String>,
@@ -687,6 +689,8 @@ enum Command {
         provider: Option<Provider>,
         #[serde(default)]
         placement: bool,
+        #[serde(default)]
+        remerge: bool,
         #[serde(default)]
         unfinished: bool,
         #[serde(default)]
@@ -2364,9 +2368,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
 
 #[cfg(not(nanocode_gates_only))]
 struct Migrating {
+    code_mode: bool,
     merge: bool,
     provider: Provider,
     placement: bool,
+    remerge: bool,
     unfinished: bool,
     workspace: Option<String>,
 }
@@ -2973,6 +2979,279 @@ fn merge_turns(
 }
 
 #[cfg(feature = "full")]
+const REMERGE_BACKUP: [&str; 6] = [
+    "CREATE TABLE IF NOT EXISTS mws_gate_remerge (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)",
+    "INSERT OR IGNORE INTO mws_gate_remerge (id, body, chunks) SELECT id, body, chunks FROM mws_gate",
+    "CREATE TABLE IF NOT EXISTS mws_root_remerge (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
+    "INSERT OR IGNORE INTO mws_root_remerge (session, slot, root, id) SELECT session, slot, root, id FROM mws_root",
+    "CREATE TABLE IF NOT EXISTS mws_spill_remerge (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID",
+    "INSERT OR IGNORE INTO mws_spill_remerge (gate, piece, body) SELECT gate, piece, body FROM mws_spill",
+];
+
+#[cfg(feature = "full")]
+fn finished_turn(chunk: &TurnChunk) -> bool {
+    use nanocode_durability_core::{Fact, Marker, TurnStatus};
+
+    chunk.facts.iter().any(|fact| {
+        matches!(
+            fact,
+            Fact::Marker(Marker::Status {
+                status: TurnStatus::Finished { .. },
+                ..
+            })
+        )
+    })
+}
+
+#[cfg(feature = "full")]
+fn resplice(
+    fact: nanocode_durability_core::StoredFact,
+    moved: &dyn Fn(u64) -> u64,
+) -> Result<nanocode_durability_core::StoredFact, String> {
+    use nanocode_durability_core::{Fact, InputKind, Value};
+
+    let Fact::Input(mut input) = fact else {
+        return Ok(fact);
+    };
+    if input.kind != InputKind::Harness {
+        return Ok(Fact::Input(input));
+    }
+    let Value::Inline(raw) = &input.value else {
+        return Ok(Fact::Input(input));
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
+        return Ok(Fact::Input(input));
+    };
+    let Some(splice) = value
+        .get_mut("splice")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(Fact::Input(input));
+    };
+    let (Some(from), Some(to)) = (
+        splice.get("from").and_then(serde_json::Value::as_u64),
+        splice.get("to").and_then(serde_json::Value::as_u64),
+    ) else {
+        return Ok(Fact::Input(input));
+    };
+    let at = moved(from);
+    if at == from {
+        return Ok(Fact::Input(input));
+    }
+    splice.insert("from".to_owned(), json!(at));
+    splice.insert("to".to_owned(), json!(at + to.saturating_sub(from)));
+    input.value = Value::Inline(serde_json::value::to_raw_value(&value).map_err(text)?);
+    Ok(Fact::Input(input))
+}
+
+#[cfg(feature = "full")]
+fn splice_from(fact: &nanocode_durability_core::StoredFact) -> Option<u64> {
+    use nanocode_durability_core::{Fact, InputKind, Value};
+
+    let Fact::Input(input) = fact else {
+        return None;
+    };
+    let Value::Inline(raw) = &input.value else {
+        return None;
+    };
+    if input.kind != InputKind::Harness {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(raw.get())
+        .ok()?
+        .get("splice")?
+        .get("from")?
+        .as_u64()
+}
+
+#[cfg(feature = "full")]
+fn starts(chunks: &[TurnChunk]) -> Vec<u64> {
+    chunks
+        .iter()
+        .scan(0u64, |total, chunk| {
+            let start = *total;
+            *total += chunk.messages;
+            Some(start)
+        })
+        .collect()
+}
+
+#[cfg(feature = "full")]
+fn mapped(starts: &[u64], merged: &[u64], index: u64) -> u64 {
+    match starts
+        .partition_point(|start| *start <= index)
+        .checked_sub(1)
+    {
+        Some(chunk) => merged[chunk] + (index - starts[chunk]),
+        None => index,
+    }
+}
+
+#[cfg(feature = "full")]
+fn increasing(chunks: &[TurnChunk]) -> bool {
+    chunks
+        .windows(2)
+        .all(|pair| natural_cmp(&pair[0].turn, &pair[1].turn) == std::cmp::Ordering::Less)
+}
+
+#[cfg(feature = "full")]
+fn remerge_turns(
+    mut log_preamble: Vec<nanocode_durability_core::StoredFact>,
+    log_turns: Vec<TurnChunk>,
+    gate_preamble: Vec<nanocode_durability_core::StoredFact>,
+    gate_turns: Vec<TurnChunk>,
+) -> Result<Vec<(u64, nanocode_durability_core::StoredFact)>, String> {
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    let held: BTreeMap<&str, usize> = log_turns
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| (chunk.turn.as_str(), index))
+        .collect();
+    let anchors: Vec<Option<usize>> = gate_turns
+        .iter()
+        .map(|chunk| held.get(chunk.turn.as_str()).copied())
+        .collect();
+    let ordered = increasing(&log_turns) && increasing(&gate_turns);
+
+    let mut upper = vec![log_turns.len(); gate_turns.len()];
+    let mut next = log_turns.len();
+    for index in (0..gate_turns.len()).rev() {
+        upper[index] = next;
+        if let Some(at) = anchors[index] {
+            next = next.min(at);
+        }
+    }
+
+    let log_starts = starts(&log_turns);
+    let log_total: u64 = log_turns.iter().map(|chunk| chunk.messages).sum();
+    let rewrites: Vec<Option<u64>> = log_turns
+        .iter()
+        .map(|chunk| chunk.facts.iter().filter_map(splice_from).min())
+        .collect();
+    let start = |slot: usize| log_starts.get(slot).copied().unwrap_or(log_total);
+
+    let mut slots: Vec<Option<usize>> = vec![None; gate_turns.len()];
+    let mut lower = 0usize;
+    let mut previous = 0usize;
+    for (index, chunk) in gate_turns.iter().enumerate() {
+        if let Some(at) = anchors[index] {
+            lower = lower.max(at + 1);
+            continue;
+        }
+        let from = lower.max(previous);
+        let span = &log_turns[from..upper[index].max(from)];
+        let before = match chunk.at {
+            Some(time) if span.iter().all(|turn| turn.at.is_some()) => span
+                .iter()
+                .take_while(|turn| turn.at.is_some_and(|at| at <= time))
+                .count(),
+            _ if ordered => span
+                .iter()
+                .take_while(|turn| natural_cmp(&turn.turn, &chunk.turn) == Ordering::Less)
+                .count(),
+            _ => span.len(),
+        };
+        previous = from + before;
+        while let Some(rewritten) = (previous..log_turns.len())
+            .rev()
+            .find(|held| rewrites[*held].is_some_and(|at| at < start(previous)))
+        {
+            previous = rewritten + 1;
+        }
+        slots[index] = Some(previous);
+    }
+
+    let mut placed: Vec<Vec<usize>> = vec![Vec::new(); log_turns.len() + 1];
+    for (index, slot) in slots.iter().enumerate() {
+        if let Some(slot) = slot {
+            placed[*slot].push(index);
+        }
+    }
+    let gate_starts = starts(&gate_turns);
+    let mut log_merged = vec![0u64; log_turns.len()];
+    let mut gate_merged = vec![0u64; gate_turns.len()];
+    let mut total = 0u64;
+    for (slot, inserted) in placed.iter().enumerate() {
+        for index in inserted {
+            gate_merged[*index] = total;
+            total += gate_turns[*index].messages;
+        }
+        if let Some(chunk) = log_turns.get(slot) {
+            log_merged[slot] = total;
+            total += chunk.messages;
+        }
+    }
+    for (index, anchor) in anchors.iter().enumerate() {
+        if let Some(at) = anchor {
+            gate_merged[index] = log_merged[*at];
+        }
+    }
+
+    let earliest_template = log_preamble
+        .iter()
+        .chain(gate_preamble.iter())
+        .chain(log_turns.iter().flat_map(|chunk| chunk.facts.iter()))
+        .chain(
+            gate_turns
+                .iter()
+                .zip(anchors.iter())
+                .filter(|(_, anchor)| anchor.is_none())
+                .flat_map(|(chunk, _)| chunk.facts.iter()),
+        )
+        .find(|fact| is_template_fact(fact))
+        .cloned();
+
+    let from_log = |index: u64| mapped(&log_starts, &log_merged, index);
+    let from_gate = |index: u64| mapped(&gate_starts, &gate_merged, index);
+    let mut gate_turns: Vec<Option<TurnChunk>> = gate_turns.into_iter().map(Some).collect();
+    let mut ordered: Vec<Vec<nanocode_durability_core::StoredFact>> =
+        Vec::with_capacity(log_turns.len() + gate_turns.len());
+    let mut log_turns = log_turns.into_iter();
+    for inserted in placed {
+        for index in inserted {
+            let Some(chunk) = gate_turns[index].take() else {
+                continue;
+            };
+            ordered.push(
+                chunk
+                    .facts
+                    .into_iter()
+                    .map(|fact| resplice(fact, &from_gate))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        if let Some(chunk) = log_turns.next() {
+            ordered.push(
+                chunk
+                    .facts
+                    .into_iter()
+                    .map(|fact| resplice(fact, &from_log))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+    }
+
+    let has_initial_template = log_preamble.iter().any(is_template_fact)
+        || ordered
+            .first()
+            .is_some_and(|facts| facts.iter().any(is_template_fact));
+    if !has_initial_template
+        && let Some(template) = earliest_template
+    {
+        log_preamble.insert(0, template);
+    }
+
+    Ok(log_preamble
+        .into_iter()
+        .chain(ordered.into_iter().flatten())
+        .enumerate()
+        .map(|(index, fact)| (index as u64 + 1, fact))
+        .collect())
+}
+
+#[cfg(feature = "full")]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -3180,6 +3459,15 @@ async fn migrate_onelog(
                 }
             }
         }
+        if (migrating.code_mode || migrating.placement)
+            && !gate_tool_names
+                .iter()
+                .map(String::as_str)
+                .take(gates::CODE_MODE_TOOLS.len())
+                .eq(gates::CODE_MODE_TOOLS)
+        {
+            gate_tool_names.splice(0..0, gates::CODE_MODE_TOOLS.map(str::to_owned));
+        }
         let gate_window = read_store
             .records()
             .await
@@ -3220,7 +3508,23 @@ async fn migrate_onelog(
         let gate_facts = harness_facts(raw_gate_facts)?;
         let (log_preamble, log_turns) = group_turns(log_facts, &log_turn_times);
         let (gate_preamble, gate_turns) = group_turns(gate_facts, &BTreeMap::new());
-        let merged = merge_turns(log_preamble, log_turns, gate_preamble, gate_turns, gate_window)?;
+        let merged = if migrating.remerge {
+            let open: Vec<&str> = log_turns
+                .iter()
+                .filter(|chunk| !finished_turn(chunk))
+                .map(|chunk| chunk.turn.as_str())
+                .collect();
+            if !open.is_empty() && !migrating.unfinished {
+                return Ok(json!({
+                    "migrated": false,
+                    "reason": "unfinished turns",
+                    "unfinished": open,
+                }));
+            }
+            remerge_turns(log_preamble, log_turns, gate_preamble, gate_turns)?
+        } else {
+            merge_turns(log_preamble, log_turns, gate_preamble, gate_turns, gate_window)?
+        };
         if merged.is_empty() {
             return Ok(json!({"migrated": false, "reason": "no facts"}));
         }
@@ -3270,7 +3574,7 @@ async fn migrate_onelog(
         source_history.record(fact);
     }
     let (source_history, source_unfinished) = source_history.finish();
-    if !source_unfinished.is_empty() && !migrating.unfinished {
+    if !source_unfinished.is_empty() && !migrating.unfinished && !migrating.remerge {
         return Ok(json!({
             "migrated": false,
             "reason": "unfinished turns",
@@ -3291,20 +3595,22 @@ async fn migrate_onelog(
         snap_key.extend_from_slice(b"\0nanocode-snapshot\0");
         snap_key.extend_from_slice(session_id.as_bytes());
         let snap_hex = hex_encode(&snap_key);
-        sql.transaction(
-            "merge_clear_gates",
-            &[
-                SqlStatement { sql: "DELETE FROM mws_gate", params: vec![] },
-                SqlStatement { sql: "DELETE FROM mws_root", params: vec![] },
-                SqlStatement { sql: "DELETE FROM mws_spill", params: vec![] },
-                SqlStatement {
-                    sql: "DELETE FROM mws_template WHERE digest = unhex(?1)",
-                    params: vec![&snap_hex],
-                },
-            ],
-        )
-        .await
-        .map_err(text)?;
+        let mut statements = Vec::new();
+        if migrating.remerge {
+            statements.extend(REMERGE_BACKUP.map(|sql| SqlStatement { sql, params: vec![] }));
+        }
+        statements.extend([
+            SqlStatement { sql: "DELETE FROM mws_gate", params: vec![] },
+            SqlStatement { sql: "DELETE FROM mws_root", params: vec![] },
+            SqlStatement { sql: "DELETE FROM mws_spill", params: vec![] },
+            SqlStatement {
+                sql: "DELETE FROM mws_template WHERE digest = unhex(?1)",
+                params: vec![&snap_hex],
+            },
+        ]);
+        sql.transaction("merge_clear_gates", &statements)
+            .await
+            .map_err(text)?;
         gates::reset_store();
     }
     let gate_store = gates::store().await.map_err(text)?;
@@ -4013,20 +4319,24 @@ fn execute(command: Command) -> Executed {
         Command::HandClosed {} => executed(hand::closed()),
         #[cfg(not(nanocode_gates_only))]
         Command::MigrateOneLog {
+            code_mode,
             merge,
             scope,
             session_id,
             provider,
             placement,
+            remerge,
             unfinished,
             workspace,
         } => executed(migrate_onelog(
             scope,
             session_id,
             Migrating {
+                code_mode,
                 merge,
                 provider: provider.unwrap_or(Provider::Claude),
                 placement,
+                remerge,
                 unfinished,
                 workspace,
             },

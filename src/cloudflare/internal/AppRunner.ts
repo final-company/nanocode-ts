@@ -1382,7 +1382,81 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let migrated = begun.migrated ?? false
     let runtime: AgentRuntime.AgentRuntime
 
-    if (legacy.mode === 'migrate' || legacy.mode === 'split_brain') {
+    if (legacy.mode === 'remerge') {
+      let merging: AgentRuntime.AgentRuntime | undefined
+      try {
+        const drainRuntime = await openRuntime({
+          attachedHands,
+          descriptor,
+          env,
+          epoch: begun.epoch,
+          gateLog: false,
+          omitMemoryBudget: true,
+          ref,
+          resume: false,
+          scope,
+          sessionDate,
+          sessionId: begun.session_id,
+          sql: remoteSql,
+          stub,
+        })
+        try {
+          const unfinished = await drainRuntime.pending(scope)
+          if (unfinished[0] !== undefined) {
+            await driveToCompletion({
+              activeKey: key,
+              descriptor,
+              ref,
+              remoteSql,
+              requestId: unfinished[0].report.request_id,
+              runtime: drainRuntime,
+              scope,
+              sessionId: begun.session_id,
+            })
+          }
+        } finally {
+          await drainRuntime.dispose().catch(() => undefined)
+        }
+        merging = await openRuntime({
+          attachedHands,
+          descriptor,
+          env,
+          epoch: begun.epoch,
+          gateLog: app.gateLog ?? true,
+          ref,
+          resume: app.gateLog ?? true,
+          scope,
+          sessionDate,
+          sessionId: begun.session_id,
+          sql: remoteSql,
+          stub,
+        })
+        await merging.pending(scope)
+        if (!(await stub.readMeta({ scope })).migrated)
+          throw new Error('turn log re-merge left the session unmerged')
+        runtime = merging
+        migrated = true
+      } catch (error) {
+        if (error instanceof RemoteSql.StaleLeaseError) throw error
+        await merging?.dispose().catch(() => undefined)
+        gateLog = false
+        migrated = false
+        runtime = await openRuntime({
+          attachedHands,
+          descriptor,
+          env,
+          epoch: begun.epoch,
+          gateLog: false,
+          ref,
+          resume: false,
+          scope,
+          sessionDate,
+          sessionId: begun.session_id,
+          sql: remoteSql,
+          stub,
+        })
+      }
+    } else if (legacy.mode === 'migrate' || legacy.mode === 'split_brain') {
       if (legacy.mode === 'split_brain') {
         runtime = await openRuntime({
           attachedHands,

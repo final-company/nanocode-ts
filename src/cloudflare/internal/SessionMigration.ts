@@ -252,6 +252,8 @@ export async function prepareLegacy(
   const { begun, stub } = options
   if (!begun.has_legacy_log || begun.migrated) return { mode: 'gate', repairedSplitBrain: false }
 
+  if (begun.marked && !begun.migrating) return { mode: 'remerge', repairedSplitBrain: false }
+
   if (begun.has_gates && !begun.migrating) return { mode: 'split_brain', repairedSplitBrain: true }
 
   if (begun.migrating) {
@@ -268,7 +270,7 @@ export async function prepareLegacy(
 }
 
 export declare namespace prepareLegacy {
-  type Mode = 'gate' | 'migrate' | 'split_brain'
+  type Mode = 'gate' | 'migrate' | 'remerge' | 'split_brain'
 
   type Options = {
     begun: Leased

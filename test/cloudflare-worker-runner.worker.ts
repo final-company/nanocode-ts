@@ -323,6 +323,7 @@ export default {
 
     if (url.pathname === '/test/seed-legacy' && request.method === 'POST') {
       const body = (await request.json()) as {
+        first?: number
         prompts: string[]
         session: string
         unfinished_prompt?: string
@@ -392,7 +393,7 @@ export default {
           },
         )
         for (let index = 0; index < body.prompts.length; index++) {
-          const reqId = 'seed' + (index + 1)
+          const reqId = 'seed' + ((body.first ?? 1) + index)
           await runtime.submit('owner', {
             metadata: {},
             prompt: body.prompts[index]!,

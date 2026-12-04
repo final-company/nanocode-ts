@@ -588,7 +588,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           ...Lease.bound(this.metadata, request),
           ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
         },
-        migrated: this.tables.has('nanocode_gatelog_migrated'),
+        marked: this.tables.has('nanocode_gatelog_migrated'),
+        migrated: this.logMigrated(request.scope),
         migrating: this.metadata.get('migrating_to_gatelog') === '1',
         pending_turns: this.pendingTurns(request.scope),
         recorded: this.metadata.get('recorded') === '1',
@@ -973,7 +974,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           ...Lease.bound(this.metadata, request),
           ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
         },
-        migrated: this.tables.has('nanocode_gatelog_migrated'),
+        migrated: this.logMigrated(request.scope),
         migrating: this.metadata.get('migrating_to_gatelog') === '1',
         pending_turns: this.pendingTurns(request.scope),
         recorded: this.metadata.get('recorded') === '1',
@@ -1325,6 +1326,20 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           this.forgetWatcher(socket)
         }
       }
+    }
+
+    private logMigrated(scope: string): boolean {
+      if (!this.tables.has('nanocode_gatelog_migrated')) return false
+      if (!this.tables.has('nanocode_log')) return true
+      return Boolean(
+        this.ctx.storage.sql
+          .exec(
+            "SELECT NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1) OR EXISTS (SELECT 1 FROM nanocode_gatelog_migrated WHERE migrated_at = (SELECT 'log ' || max(seq) || ' ' || ?1 FROM nanocode_log WHERE scope = ?1))",
+            scope,
+          )
+          .raw()
+          .next().value?.[0],
+      )
     }
 
     private pendingSteers(scope: string): Lease.PendingSteer[] {
