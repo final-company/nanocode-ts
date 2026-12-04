@@ -58,17 +58,27 @@ async function createVenv(ctx: CommandContext, target: string): Promise<number> 
   const py = encode('#!/bin/sh\nexec python3 "$@"\n')
   const pipBin = encode('#!/bin/sh\nexec pip "$@"\n')
   const pytestBin = encode('#!/bin/sh\nexec python3 -m pytest "$@"\n')
+  const activate = encode(
+    'VIRTUAL_ENV=' +
+      shellQuote(base) +
+      '\nexport VIRTUAL_ENV\nPATH="$VIRTUAL_ENV/bin:$PATH"\nexport PATH\n',
+  )
   for (const [name, data] of [
     ['python', py],
     ['python3', py],
     ['pip', pipBin],
     ['pip3', pipBin],
     ['pytest', pytestBin],
+    ['activate', activate],
   ] as const) {
     const full = base + '/bin/' + name
     await ctx.fs.write(full, data)
     if (ctx.fs.chmod) await ctx.fs.chmod(full, 0o755).catch(() => {})
   }
+  await ctx.fs.write(
+    base + '/pyvenv.cfg',
+    encode('home = /usr/bin\ninclude-system-site-packages = true\nversion = 3.14.0\n'),
+  )
   return 0
 }
 
@@ -224,6 +234,15 @@ function parse(ctx: CommandContext, args: string[]): Mode | 'help' | 'version' {
       break
     }
     if (!arg.startsWith('-') || arg === '-') break
+    if (/^-[uBEsSIOqbdRPW]+[cm]/.test(arg)) {
+      const at = arg.search(/[cm]/)
+      return parse(ctx, [
+        ...args.slice(0, i),
+        arg.slice(0, at),
+        '-' + arg.slice(at),
+        ...args.slice(i + 1),
+      ])
+    }
     if (/^-[cm]./.test(arg))
       return parse(ctx, [...args.slice(0, i), arg.slice(0, 2), arg.slice(2), ...args.slice(i + 1)])
     if (arg === '-c' || arg === '-m') {
