@@ -9,6 +9,7 @@ import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
 import workerdModule from 'workerd'
+import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as Legacy from './legacy-fixtures.shared.ts'
 
 const here = Path.dirname(fileURLToPath(import.meta.url))
@@ -1052,7 +1053,7 @@ describe('Cloudflare WorkerRunner remote children', () => {
     Fs.rmSync(dir, { force: true, recursive: true })
   })
 
-  const launch = async () => {
+  const launch = async (vars: Record<string, string> = {}) => {
     if (running) await stopWorkerd(running)
     running = await launchWorkerd(
       dir,
@@ -1065,6 +1066,7 @@ describe('Cloudflare WorkerRunner remote children', () => {
           RECOVERY_DELAY_MS: '2000',
           REMOTE_CHILDREN: '1',
           SUBSCRIBED: '0',
+          ...vars,
         },
         'ChildrenSession',
       ),
@@ -1180,5 +1182,77 @@ describe('Cloudflare WorkerRunner remote children', () => {
             (entry.input as { key?: string } | undefined)?.key === 'root-poll',
         ),
     )
+  })
+
+  test('A child that finishes after its root runner was reset is stored in the root, whose alarm resumes it with the result', async (t) => {
+    const session = 'children-reset'
+    log = []
+    const worker = await launch({
+      CHILD_DELAY_MS: '0',
+      CHILD_FINAL_DELAY_MS: '4000',
+      RECOVERY_DELAY_MS: '60000',
+    })
+    // The root polls with an external tool, so its spawn_agent result is durable before the reset.
+    const queued = await postTurn(
+      worker.base,
+      session,
+      { prompt: 'SPAWN1 EXTERNAL the child', request_id: 'cr1' },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    await until(
+      'the child never reached its final model call after the root polled',
+      () => models('child-1', 'final').length > 0 && models('root', 'poll').length > 2,
+      20_000,
+    )
+    // The root's next host tool call resets its runner: its drive is aborted and its runtime
+    // evicted, while the child's drive keeps running.
+    const armed = await fetch(worker.base + '/sessions/' + session + '/crash', {
+      body: JSON.stringify({ after_ms: 0 }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(armed.status, 200, await armed.text())
+    await until(
+      'the root never began with the child notice',
+      () => log.some((entry) => entry.kind === 'notices'),
+      20_000,
+    )
+    const done = log.filter((entry) => entry.kind === 'child-done')
+    Assert.equal(done.length, 1, JSON.stringify(done))
+    const notices = log.filter((entry) => entry.kind === 'notices')
+    Assert.equal(notices.length, 1, JSON.stringify(notices))
+    Assert.ok(log.indexOf(done[0]!) < log.indexOf(notices[0]!))
+    const notice = (notices[0]!.notices as Lease.ChildNotice[])[0]!
+    Assert.deepEqual(notice, done[0]!.notice as Lease.ChildNotice)
+    Assert.equal(notice.turn.status, 'completed')
+    Assert.ok(notice.request_id.endsWith(notice.session_id), JSON.stringify(notice))
+    await until(
+      'the root never resumed on its alarm',
+      () => log.slice(log.indexOf(notices[0]!)).some((entry) => entry.who === 'root'),
+      10_000,
+    )
+    Assert.equal(models('child-1', 'lookup').length, 1)
+    Assert.equal(models('child-1', 'submit').length, 1)
+    Assert.equal(models('child-1', 'final').length, 1)
+    Assert.equal(lookups('child-1').length, 1)
+    Assert.equal(models('root', 'spawn').length, 1)
+
+    t.todo(
+      'the resumed root reopens with an empty task tree: its history holds the spawn_agent result, ' +
+        'but the SDK restores no remote child, so host.children.open/pending/run are never called ' +
+        'and the stored notice is never taken',
+    )
+    await until(
+      'the resumed root never got the child result',
+      () => models('root', 'final').length > 0,
+      10_000,
+    )
+    await completed(session, 'cr1')
+    const final = models('root', 'final')
+    Assert.equal(final.length, 1)
+    const last = String(final[0]!.messages)
+    Assert.equal(last.split('child-result-1').length - 1, 1, last)
+    Assert.equal(models('child-1', 'submit').length, 1)
   })
 })

@@ -728,15 +728,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }).then(
       async (report) => {
         await forwarding
-        const finished = settle(childTurn(report))
-        if (driving.has(rootKey)) return
-        const rootStub = await options.session(child.env, {
-          account: root.account_id,
-          name: root.session_name,
-        })
-        await rootStub
-          .childDone({ request_id: start.requestId, session_id: start.id, turn: finished })
-          .catch(() => undefined)
+        const turn = childTurn(report)
+        // A root drive that was reset or cancelled still waits on this turn and keeps the request
+        // that runs both alive, so the root's object stores the turn before it settles.
+        const active = driving.get(rootKey)
+        if (!active || active.abort.signal.aborted) {
+          const rootStub = await options.session(child.env, {
+            account: root.account_id,
+            name: root.session_name,
+          })
+          await rootStub
+            .childDone({ request_id: start.requestId, session_id: start.id, turn })
+            .catch(() => undefined)
+        }
+        settle(turn)
       },
       async (error: unknown) => {
         await evict(key)
@@ -1520,7 +1525,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void remoteSql
       return found.report
     } finally {
-      driving.delete(activeKey)
+      if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
       resolveDone()
     }
   }
@@ -2435,6 +2440,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): Promise<'busy' | 'done'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
+    // A reset or cancelled drive ends once the child turns it waits on settle, which a child
+    // notice does right after it arms this alarm.
+    const stale = driving.get(key)
+    if (stale?.abort.signal.aborted)
+      await Promise.race([stale.done, new Promise((resolve) => setTimeout(resolve, 1000))])
     if (driving.has(key) || resuming.has(key)) return 'busy'
     resuming.add(key)
     try {

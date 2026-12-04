@@ -11,6 +11,7 @@ import * as WorkerRunner from '../src/cloudflare/internal/WorkerRunner.ts'
 type Env = App.Env & {
   ACCESS_TOKEN: string
   CHILD_DELAY_MS?: string
+  CHILD_FINAL_DELAY_MS?: string
   GATE_STORE: DurableObjectNamespace<GateStore.Store>
   LOG_URL?: string
   MODEL_DELAY_FIXED_MS?: string
@@ -179,17 +180,26 @@ async function childrenModel(
         }
       return { phase: 'final', text: 'child done ' + child }
     }
-    if (!prompt.includes('SPAWN3')) return { phase: 'reply', text: 'reply:' + prompt.slice(0, 64) }
+    const count = Number(/SPAWN(\d)/.exec(prompt)?.[1] ?? '0')
+    if (count === 0) return { phase: 'reply', text: 'reply:' + prompt.slice(0, 64) }
     const spawned = uses.filter((use) => use.name === 'spawn_agent').length
-    if (spawned < 3)
+    if (spawned < count)
       return {
         input: { role: 'worker', task: 'USE_TOOL child task ' + (spawned + 1) },
         name: 'spawn_agent',
         phase: 'spawn',
       }
     const history = JSON.stringify(messages)
-    if ([1, 2, 3].some((k) => !history.includes('child-result-' + k)))
-      return { input: { key: 'root-poll' }, name: 'Lookup', phase: 'poll' }
+    if (
+      Array.from({ length: count }, (_, k) => k + 1).some(
+        (k) => !history.includes('child-result-' + k),
+      )
+    )
+      return {
+        input: { key: 'root-poll' },
+        name: prompt.includes('EXTERNAL') ? 'Poll' : 'Lookup',
+        phase: 'poll',
+      }
     return { phase: 'final', text: 'root done' }
   })()
 
@@ -201,6 +211,7 @@ async function childrenModel(
     who,
   })
   if (step.phase === 'submit') await sleep(Number(env.CHILD_DELAY_MS ?? '0'))
+  if (child && step.phase === 'final') await sleep(Number(env.CHILD_FINAL_DELAY_MS ?? '0'))
   if (step.phase === 'poll') await sleep(100)
 
   modelSeq++
@@ -250,6 +261,7 @@ export const children = App.create<Env>({
     Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
   egress: (env) =>
     Forward.create({ fetch: (request, dispatch) => childrenModel(request, env, dispatch) }),
+  chaos: true,
   hands: 'attached',
   remoteSubagents: true,
   subagents: true,
@@ -269,6 +281,16 @@ export const children = App.create<Env>({
         description: 'Looks up a key.',
         effect: 'idempotent',
         name: 'Lookup',
+        parameters: {
+          properties: { key: { type: 'string' } },
+          required: ['key'],
+          type: 'object',
+        },
+      },
+      {
+        description: 'Polls a key.',
+        effect: 'external',
+        name: 'Poll',
         parameters: {
           properties: { key: { type: 'string' } },
           required: ['key'],
@@ -298,7 +320,17 @@ export class ChildrenSession extends children.AgentSession {
           .session_id,
         turn: JSON.parse(request.child.turn) as unknown,
       })
-    return super.begin(request)
+    const begun = await super.begin(request)
+    if ('child_notices' in begun && begun.child_notices)
+      await record(this.objectEnv, { kind: 'notices', notices: begun.child_notices })
+    return begun
+  }
+
+  override async childDone(
+    request: Parameters<typeof children.AgentSession.prototype.childDone>[0],
+  ) {
+    await record(this.objectEnv, { kind: 'child-done', notice: request })
+    return super.childDone(request)
   }
 
   async testInspect(): Promise<{
