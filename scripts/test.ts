@@ -90,6 +90,7 @@ try {
         'test/bash-jq.test.ts',
         'test/board*.test.ts',
         'test/cloudflare-bundle.test.ts',
+        'test/cloudflare-dst.test.ts',
         'test/cloudflare-sql-limit.test.ts',
         'test/cloudflare-transport.test.ts',
         'test/session-lifecycle.test.ts',

@@ -9,6 +9,9 @@ export type AttachedHand = {
 }
 
 export type BeginRequest = {
+  force?: boolean | undefined
+  holder?: string | undefined
+  lease_ms?: number | undefined
   reuse_epoch?: number | undefined
   scope: string
 }
@@ -31,7 +34,13 @@ export type Begun =
       sideband?: Sideband | undefined
       value_limit: number
     }
-  | { kind: 'busy' }
+  | { kind: 'busy'; retry_after_ms?: number | undefined }
+
+export type CheckLeaseResult = Stale | { kind: 'ok' }
+
+export type ReleaseLeaseResult = Stale | { kind: 'released' }
+
+export type RenewLeaseResult = Stale | { kind: 'renewed' }
 
 export type CancelRequest = {
   request_id: string
@@ -122,8 +131,15 @@ export type SteerRequest = {
 
 export const epochKey = 'runner_epoch'
 
+export const leaseExpiresKey = 'runner_lease_expires_at'
+
+export const leaseHolderKey = 'runner_lease_holder'
+
 export const pendingTurnsTable =
   'CREATE TABLE IF NOT EXISTS pending_turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID'
+
+export const pendingCancelsTable =
+  'CREATE TABLE IF NOT EXISTS pending_cancels (scope TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID'
 
 const boundKeys = [
   'claude_orchestration',
@@ -331,14 +347,16 @@ export function transaction(
       if (options.bind) {
         for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
       }
+      const rows = store.transaction(
+        options.kind,
+        options.operation,
+        options.statements,
+        options.access,
+      )
+      if (options.afterCommit) options.afterCommit()
       return {
         kind: 'rows',
-        rows: store.transaction(
-          options.kind,
-          options.operation,
-          options.statements,
-          options.access,
-        ),
+        rows,
       }
     })
   } catch (error) {
@@ -347,7 +365,7 @@ export function transaction(
 }
 
 export declare namespace transaction {
-  type Options = Request & { metadata: Metadata.Metadata }
+  type Options = Request & { afterCommit?: (() => void) | undefined; metadata: Metadata.Metadata }
   type Request = {
     access?: Contracts.SqlAccess | undefined
     alarm_ms?: number | null | undefined
@@ -356,6 +374,7 @@ export declare namespace transaction {
     epoch: number
     kind: Contracts.SqlKind
     operation: string
+    scope?: string | undefined
     session_id?: string | undefined
     statements: Contracts.Statement[]
   }
