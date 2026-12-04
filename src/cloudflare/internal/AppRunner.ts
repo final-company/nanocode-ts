@@ -171,6 +171,7 @@ type ActiveDrive = {
   done: Promise<void>
   requestId: string
   runtime: AgentRuntime.AgentRuntime
+  steer: (steer: Lease.PendingSteer) => Promise<void>
 }
 
 type HeldSpare = {
@@ -191,6 +192,7 @@ type RunnerRef<E extends App.Env> = {
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
   scope: string
   steerAcks: Map<string, number[]>
+  steering: Set<Promise<void>>
   stub: AgentSessionStub
   takenSteers: Set<number>
   watched: boolean
@@ -1029,6 +1031,36 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     await ackSteers(ref, ids)
   }
 
+  // A steer the POST /turns handler already wrote to pending_steers goes straight into the
+  // running turn, taken and acked like a sideband steer: it leaves pending_steers only once
+  // the turn that took it finishes. One the turn does not take waits for the drive loop.
+  function steerRunning(
+    runtime: AgentRuntime.AgentRuntime,
+    ref: RunnerRef<E>,
+    entry: ActiveDrive,
+    steer: Lease.PendingSteer,
+  ): Promise<void> {
+    if (ref.takenSteers.has(steer.id) || ref.pendingSteers.some((queued) => queued.id === steer.id))
+      return Promise.resolve()
+    ref.takenSteers.add(steer.id)
+    const steering = runtime
+      .steer(steer.request_id, steer.prompt)
+      .catch(() => false)
+      .then((applied) => {
+        if (applied) return takeSteer(ref, entry.requestId, steer.id)
+        ref.takenSteers.delete(steer.id)
+        ref.pendingSteers.push(steer)
+      })
+    ref.steering.add(steering)
+    return steering.finally(() => ref.steering.delete(steering))
+  }
+
+  // The drive loop waits for direct steers in flight before it acks or moves past a turn,
+  // so a steer is recorded against the turn that took it before that turn's ack.
+  async function settleSteering(ref: RunnerRef<E>): Promise<void> {
+    while (ref.steering.size > 0) await Promise.all(ref.steering)
+  }
+
   async function drainSteers(
     runtime: AgentRuntime.AgentRuntime,
     ref: RunnerRef<E>,
@@ -1072,6 +1104,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       done: Promise.resolve(),
       requestId,
       runtime,
+      steer: (steer) => steerRunning(runtime, ref, driveEntry, steer),
     }
 
     let resolveDone!: () => void
@@ -1097,6 +1130,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
 
         const driven = await runtime.drive(activeId)
+        await settleSteering(ref)
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
         if (driven.finished) await ackFinished(ref, activeId)
@@ -1121,6 +1155,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
       }
 
+      await settleSteering(ref)
       if (ref.pendingSteers.length > 0) {
         const leftover = ref.pendingSteers.splice(0)
         const acked: number[] = []
@@ -1494,6 +1529,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       published: () => {},
       scope,
       steerAcks: new Map(),
+      steering: new Set(),
       stub,
       takenSteers: new Set(),
       watched: begun.sideband?.watched ?? false,
@@ -1657,12 +1693,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const key = warmKey(account, name, scope)
     if (input.steer) {
-      const active = driving.get(key)
-      if (active && (await active.runtime.steer(requestId, prompt).catch(() => false)))
-        return json({ request_id: requestId, status: 'steered' })
+      // "steered" promises the model sees the steer, so it is in pending_steers before the
+      // answer even when this isolate's running turn takes it at once: a turn holds a steer
+      // only in memory until it writes its log.
       const queued = await stub.enqueueSteer({ prompt, request_id: requestId, scope })
-      if (queued.accepted) return json({ request_id: requestId, status: 'steered' })
-      return json({ error: 'no running turn takes steering; submit the message as a turn' }, 409)
+      if (!queued.accepted)
+        return json({ error: 'no running turn takes steering; submit the message as a turn' }, 409)
+      const active = driving.get(key)
+      if (active && queued.id !== undefined)
+        await active.steer({
+          created_at: Date.now(),
+          id: queued.id,
+          prompt,
+          request_id: requestId,
+          scope,
+        })
+      return json({ request_id: requestId, status: 'steered' })
     }
 
     const streaming = request.headers.get('accept')?.includes('text/event-stream') ?? false
@@ -2015,6 +2061,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       published: () => {},
       scope,
       steerAcks: new Map(),
+      steering: new Set(),
       stub,
       takenSteers: new Set(),
       watched: false,

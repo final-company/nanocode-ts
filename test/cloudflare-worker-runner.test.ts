@@ -894,3 +894,129 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.deepEqual(fenced.valid_blob_bytes, [4, 5, 6])
   })
 })
+describe('Cloudflare WorkerRunner steer into a running turn', () => {
+  let dir: string
+  let running: RunningWorkerd | undefined
+
+  before(() => {
+    dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-steer-'))
+  })
+
+  after(async () => {
+    if (running) await stopWorkerd(running)
+    Fs.rmSync(dir, { force: true, recursive: true })
+  })
+
+  test('A steer answered "steered" while this runner drives the turn survives a kill right after', async () => {
+    const session = 'steer-kill'
+    running = await startWorkerd(dir, { MODEL_DELAY_FIXED_MS: '3000', SUBSCRIBED: '0' })
+    // Without an event stream the turn is answered queued and driven in the background.
+    const queued = await postTurn(
+      running.base,
+      session,
+      { prompt: 'steer kill turn one', request_id: 'sk1' },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    for (const deadline = Date.now() + 10_000; ; ) {
+      const requests = (await (
+        await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+      ).json()) as { requests: unknown[] }
+      if (requests.requests.length > 0) break
+      Assert.ok(Date.now() < deadline, 'the turn never reached the model')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    const steered = await postTurn(
+      running.base,
+      session,
+      { prompt: 'steer kill steer one', request_id: 'sk1s', steer: true },
+      false,
+    )
+    Assert.equal(steered.status, 200, steered.body)
+    Assert.ok(steered.body.includes('"steered"'), steered.body)
+    await stopWorkerd(running)
+
+    running = await launchWorkerd(
+      dir,
+      writeCapnp(dir, await bundleWorker(dir), { MODEL_DELAY_FIXED_MS: '0', SUBSCRIBED: '0' }),
+    )
+    const next = await postTurn(running.base, session, {
+      prompt: 'steer kill turn two',
+      request_id: 'sk2',
+    })
+    Assert.equal(next.status, 200, next.body)
+    const requests = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const last = JSON.stringify(requests.requests.at(-1)!.messages)
+    const at = (text: string) => last.indexOf('"text":"' + text + '"')
+    const count = (text: string) => last.split('"text":"' + text + '"').length - 1
+    Assert.equal(count('steer kill turn one'), 1, last)
+    Assert.equal(count('steer kill steer one'), 1, last)
+    Assert.ok(at('steer kill turn one') < at('steer kill steer one'), last)
+    Assert.ok(at('steer kill steer one') < at('steer kill turn two'), last)
+  })
+  test('A turn queued behind a running turn survives a kill after the running turn writes', async () => {
+    const session = 'admit-kill'
+    const requested = async (count: number) => {
+      for (const deadline = Date.now() + 15_000; ; ) {
+        const requests = (await (
+          await fetch(running!.base + '/test/requests?session=' + session, {
+            headers: authHeaders,
+          })
+        ).json()) as { requests: unknown[] }
+        if (requests.requests.length >= count) return
+        Assert.ok(Date.now() < deadline, 'model request ' + count + ' never came')
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }
+    if (running) await stopWorkerd(running)
+    running = await launchWorkerd(
+      dir,
+      writeCapnp(dir, await bundleWorker(dir), { MODEL_DELAY_FIXED_MS: '1500', SUBSCRIBED: '0' }),
+    )
+    const first = await postTurn(
+      running.base,
+      session,
+      { prompt: 'admit kill turn one USE_TOOL', request_id: 'ak1' },
+      false,
+    )
+    Assert.equal(first.status, 202, first.body)
+    await requested(1)
+    const second = await postTurn(
+      running.base,
+      session,
+      { prompt: 'admit kill turn two', request_id: 'ak2' },
+      false,
+    )
+    Assert.equal(second.status, 202, second.body)
+    // The first turn makes two model calls with a tool call between them; the kill lands in
+    // the second turn's model call, after the first turn finished.
+    await requested(3)
+    await stopWorkerd(running)
+
+    running = await launchWorkerd(
+      dir,
+      writeCapnp(dir, await bundleWorker(dir), { MODEL_DELAY_FIXED_MS: '0', SUBSCRIBED: '0' }),
+    )
+    const next = await postTurn(running.base, session, {
+      prompt: 'admit kill turn three',
+      request_id: 'ak3',
+    })
+    Assert.equal(next.status, 200, next.body)
+    const requests = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const last = JSON.stringify(requests.requests.at(-1)!.messages)
+    const at = (text: string) => last.indexOf('"text":"' + text + '"')
+    const count = (text: string) => last.split('"text":"' + text + '"').length - 1
+    for (const text of [
+      'admit kill turn one USE_TOOL',
+      'admit kill turn two',
+      'admit kill turn three',
+    ])
+      Assert.equal(count(text), 1, text + ' in ' + last)
+    Assert.ok(at('admit kill turn one USE_TOOL') < at('admit kill turn two'), last)
+    Assert.ok(at('admit kill turn two') < at('admit kill turn three'), last)
+  })
+})
