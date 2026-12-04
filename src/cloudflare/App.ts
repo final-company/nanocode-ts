@@ -5475,6 +5475,7 @@ export declare namespace create {
     instructions?: string
     limits?(session: Session, env: E): Limits | undefined | Promise<Limits | undefined>
     liveDeltas?: boolean
+    logQuery?: boolean
     maxConcurrentSubagents?: number
     maxResidentSubagents?: number
     mcp?: {

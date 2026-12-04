@@ -313,6 +313,14 @@ impl Gates {
             .ok_or_else(|| StoreError::NotCommitted("the gate log session is not open".to_owned()))
     }
 
+    #[cfg(not(nanocode_gates_only))]
+    pub async fn log_query(&self, session_id: &str) -> Result<Arc<dyn nanocode::tool_contract::Tool>, StoreError> {
+        let sessions: Arc<dyn nanocode::log_query::GateSessions> = Arc::new(vec![session_id.to_owned()]);
+        let index = nanocode::log_query::GateLogIndex::new(store().await?, sessions)
+            .with_extracts(Arc::clone(&self.facts) as Arc<dyn nanocode::log_query::GateExtracts>);
+        Ok(Arc::new(nanocode::log_query::LogQueryTools::allow_all(Arc::new(index)).into_tool()))
+    }
+
     pub fn refused(what: &str) -> StoreError {
         unkept(what)
     }

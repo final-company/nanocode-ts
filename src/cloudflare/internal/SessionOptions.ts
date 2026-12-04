@@ -246,6 +246,7 @@ export function config<E extends App.Env>(
     ...(descriptor.web_search === undefined ? {} : { web_search: descriptor.web_search }),
     stream_tool_input: app.streamToolInput ?? true,
     ...(app.headless ? { headless: true } : {}),
+    ...(app.logQuery ? { log_query: true } : {}),
     tools: child
       ? [
           ...(app.tools?.definitions ?? []),

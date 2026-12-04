@@ -385,7 +385,8 @@ export function create(options: create.Options = {}): create.ReturnType {
           (options.codeMode === false &&
           !layout.migrating &&
           session.provider === 'claude' &&
-          !handed
+          !handed &&
+          !options.logQuery
             ? Wasm.gates
             : Wasm.load)
         )(),
@@ -487,6 +488,7 @@ export function create(options: create.Options = {}): create.ReturnType {
               gateway: plan || wallet ? undefined : gateway,
               event_coalesce_ms: options.eventCoalesceMs ?? defaultEventCoalesceMs,
               stream_tool_input: options.streamToolInput,
+              ...(options.logQuery ? { log_query: true } : {}),
               ...(options.rootRegion ? { root_region: true } : {}),
               ...(executor ? { hands: true } : {}),
               tools: definitions,
@@ -1035,6 +1037,7 @@ export declare namespace create {
     hands?: false | Hands
     instructions?: string
     lingerMs?: number
+    logQuery?: boolean
     maxPrompts?: number
     mcp?: {
       failureMs?: number

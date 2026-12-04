@@ -413,6 +413,8 @@ struct Configuration {
     #[serde(default)]
     headless: bool,
     #[serde(default)]
+    log_query: bool,
+    #[serde(default)]
     auto_compact_window_tokens: Option<u64>,
     #[serde(default)]
     codex_options: CodexOptions,
@@ -1940,6 +1942,18 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
     }
     shared.extend(tools::tools(config.tools));
+    #[cfg(not(nanocode_gates_only))]
+    if config.log_query {
+        let Log::Gates(gates) = log.as_ref() else {
+            return Err(configuration("log_query reads a gate log session"));
+        };
+        let tool = gates
+            .log_query(&config.session_id)
+            .await
+            .map_err(configuration)?;
+        log.declare(tool.definition().name(), nanocode_turnlog::EffectClass::None);
+        shared.push(tool);
+    }
     #[cfg(feature = "full")]
     let codex_hosted_search = model
         .as_codex()
