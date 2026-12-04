@@ -18,6 +18,8 @@ unsafe extern "C" {
     fn body_begin(slot: u32, length: usize);
     fn body_drop(slot: u32);
     fn body_push(slot: u32, pointer: *const u8, length: usize);
+    fn body_push_cache(slot: u32, id_lo: u32, id_hi: u32, pointer: *const u8, length: usize);
+    fn body_push_cached(slot: u32, id_lo: u32, id_hi: u32) -> u32;
     fn dispatch_body(
         id: u32,
         pointer: *const u8,
@@ -343,6 +345,17 @@ impl PushedBody {
     pub fn push(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             unsafe { body_push(self.slot, bytes.as_ptr(), bytes.len()) };
+        }
+    }
+
+    pub fn push_cached(&mut self, id: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        if unsafe { body_push_cached(self.slot, lo, hi) } == 0 {
+            unsafe { body_push_cache(self.slot, lo, hi, bytes.as_ptr(), bytes.len()) };
         }
     }
 

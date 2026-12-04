@@ -149,20 +149,23 @@ impl Sender for WorkerTransport {
                     Some(length) => {
                         let slot = upload_id();
                         let mut pushed = PushedBody::begin(slot, length);
-                        let mut chunks = body.open();
+                        let mut parts = body.open_parts();
                         drop(body);
                         let mut written = 0usize;
-                        while let Some(chunk) = chunks.next().await {
-                            let bytes = chunk.map_err(layer_error)?;
+                        while let Some(part) = parts.next().await {
+                            let part = part.map_err(layer_error)?;
                             written = written
-                                .checked_add(bytes.len())
+                                .checked_add(part.bytes.len())
                                 .filter(|total| *total <= length)
                                 .ok_or_else(|| {
                                     layer_error(format!(
                                         "request body exceeds its {length}-byte length"
                                     ))
                                 })?;
-                            pushed.push(&bytes);
+                            match part.cache_id {
+                                Some(id) => pushed.push_cached(id, &part.bytes),
+                                None => pushed.push(&part.bytes),
+                            }
                         }
                         if written != length {
                             return Err(layer_error(format!(

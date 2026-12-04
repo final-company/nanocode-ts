@@ -116,6 +116,110 @@ export type Metrics = {
   bridge_reply_bytes: number
 }
 
+type BodyPusher = {
+  begin(slot: number, length: number): void
+  drop(slot: number): void
+  push(slot: number, pointer: number, length: number): void
+  pushCache(slot: number, lo: number, hi: number, pointer: number, length: number): void
+  pushCached(slot: number, lo: number, hi: number): number
+  take(slot: number): Uint8Array
+}
+
+function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8Array): BodyPusher {
+  let buffer: Uint8Array | undefined
+  const cached = new Map<number, { length: number; offset: number }>()
+  let prefixEnd = 0
+  const pushed = new Map<number, { bytes: Uint8Array; offset: number; pooled: boolean }>()
+
+  const invalidateFrom = (offset: number) => {
+    if (offset >= prefixEnd) return
+    for (const [id, entry] of cached) {
+      if (entry.offset + entry.length > offset) cached.delete(id)
+    }
+    prefixEnd = offset
+  }
+
+  const ensureBuffer = (length: number) => {
+    if (buffer && buffer.byteLength >= length) return buffer
+    const current = buffer ? buffer.byteLength : 0
+    const grown =
+      current === 0
+        ? Math.max(length, 16384)
+        : Math.max(length, Math.min(current * 2, current + 2 * 1024 * 1024))
+    const next = new Uint8Array(grown)
+    if (buffer && prefixEnd > 0) next.set(buffer.subarray(0, prefixEnd))
+    buffer = next
+    return buffer
+  }
+
+  const key = (lo: number, hi: number) => (hi >>> 0) * 4294967296 + (lo >>> 0)
+
+  return {
+    begin: (slot: number, length: number) => {
+      if (pushed.size === 0) {
+        const backing = ensureBuffer(length)
+        pushed.set(slot, {
+          bytes: new Uint8Array(backing.buffer, 0, length),
+          offset: 0,
+          pooled: true,
+        })
+      } else {
+        pushed.set(slot, { bytes: new Uint8Array(length), offset: 0, pooled: false })
+      }
+    },
+    drop: (slot: number) => {
+      pushed.delete(slot)
+    },
+    push: (slot: number, pointer: number, length: number) => {
+      const target = pushed.get(slot)
+      if (!target) return
+      const src = readBytes(pointer, length)
+      if (target.pooled) {
+        const end = target.offset + length
+        if (end <= prefixEnd && bytesEqual(target.bytes.subarray(target.offset, end), src)) {
+          target.offset = end
+          return
+        }
+        invalidateFrom(target.offset)
+        target.bytes.set(src, target.offset)
+        target.offset = end
+        if (end > prefixEnd) prefixEnd = end
+        return
+      }
+      target.bytes.set(src, target.offset)
+      target.offset += length
+    },
+    pushCache: (slot: number, lo: number, hi: number, pointer: number, length: number) => {
+      const target = pushed.get(slot)
+      if (!target) return
+      const src = readBytes(pointer, length)
+      if (target.pooled) {
+        invalidateFrom(target.offset)
+        target.bytes.set(src, target.offset)
+        cached.set(key(lo, hi), { length, offset: target.offset })
+        target.offset += length
+        if (target.offset > prefixEnd) prefixEnd = target.offset
+        return
+      }
+      target.bytes.set(src, target.offset)
+      target.offset += length
+    },
+    pushCached: (slot: number, lo: number, hi: number) => {
+      const target = pushed.get(slot)
+      if (!target || !target.pooled) return 0
+      const entry = cached.get(key(lo, hi))
+      if (!entry || entry.offset !== target.offset) return 0
+      target.offset += entry.length
+      return 1
+    },
+    take: (slot: number) => {
+      const target = pushed.get(slot)
+      pushed.delete(slot)
+      return target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0)
+    },
+  }
+}
+
 const snapshots = new WeakMap<WebAssembly.Module, Map<bigint, Uint8Array>>()
 
 export async function localEngine(
@@ -136,29 +240,16 @@ export async function localEngine(
   snapshots.set(module, stored)
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(exports!.memory.buffer, pointer, length)
-  let bodyBuffer: Uint8Array | undefined
-  const pushedBodies = new Map<number, { bytes: Uint8Array; offset: number }>()
+  let inlineBuffer: Uint8Array | undefined
+  const pusher = createBodyPusher(bytes)
   const imports = {
-    body_begin: (slot: number, length: number) => {
-      if (pushedBodies.size === 0) {
-        if (!bodyBuffer || bodyBuffer.byteLength < length) bodyBuffer = new Uint8Array(length)
-        pushedBodies.set(slot, {
-          bytes: new Uint8Array(bodyBuffer.buffer, 0, length),
-          offset: 0,
-        })
-      } else {
-        pushedBodies.set(slot, { bytes: new Uint8Array(length), offset: 0 })
-      }
-    },
-    body_drop: (slot: number) => {
-      pushedBodies.delete(slot)
-    },
-    body_push: (slot: number, pointer: number, length: number) => {
-      const target = pushedBodies.get(slot)
-      if (!target) return
-      target.bytes.set(bytes(pointer, length), target.offset)
-      target.offset += length
-    },
+    body_begin: (slot: number, length: number) => pusher.begin(slot, length),
+    body_drop: (slot: number) => pusher.drop(slot),
+    body_push: (slot: number, pointer: number, length: number) =>
+      pusher.push(slot, pointer, length),
+    body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
+      pusher.pushCache(slot, lo, hi, pointer, length),
+    body_push_cached: (slot: number, lo: number, hi: number) => pusher.pushCached(slot, lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (
@@ -169,20 +260,14 @@ export async function localEngine(
       bodyLength: number,
     ) => {
       const src = bytes(body, bodyLength)
-      if (!bodyBuffer || bodyBuffer.byteLength < bodyLength) bodyBuffer = new Uint8Array(bodyLength)
-      const dst = new Uint8Array(bodyBuffer.buffer, 0, bodyLength)
+      if (!inlineBuffer || inlineBuffer.byteLength < bodyLength)
+        inlineBuffer = new Uint8Array(bodyLength)
+      const dst = new Uint8Array(inlineBuffer.buffer, 0, bodyLength)
       dst.set(src)
       host.dispatch(id, bytes(pointer, length), dst)
     },
-    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) => {
-      const target = pushedBodies.get(slot)
-      pushedBodies.delete(slot)
-      host.dispatch(
-        id,
-        bytes(pointer, length),
-        target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0),
-      )
-    },
+    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
+      host.dispatch(id, bytes(pointer, length), pusher.take(slot)),
     cancel: (id: number) => host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
@@ -2971,7 +3056,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
 
   let active: {
     host: Contracts.EngineHost
-    pushed: Map<number, { bytes: Uint8Array; offset: number }>
+    pusher: BodyPusher
     stored: Map<bigint, Uint8Array>
     sql: ((statements: Uint8Array) => Uint8Array) | undefined
     reply: Uint8Array
@@ -2990,18 +3075,13 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   }
 
   const imports = {
-    body_begin: (slot: number, length: number) => {
-      active.pushed.set(slot, { bytes: new Uint8Array(length), offset: 0 })
-    },
-    body_drop: (slot: number) => {
-      active.pushed.delete(slot)
-    },
-    body_push: (slot: number, pointer: number, length: number) => {
-      const target = active.pushed.get(slot)
-      if (!target) return
-      target.bytes.set(bytes(pointer, length), target.offset)
-      target.offset += length
-    },
+    body_begin: (slot: number, length: number) => active.pusher.begin(slot, length),
+    body_drop: (slot: number) => active.pusher.drop(slot),
+    body_push: (slot: number, pointer: number, length: number) =>
+      active.pusher.push(slot, pointer, length),
+    body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
+      active.pusher.pushCache(slot, lo, hi, pointer, length),
+    body_push_cached: (slot: number, lo: number, hi: number) => active.pusher.pushCached(slot, lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       active.host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (
@@ -3011,15 +3091,8 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
       body: number,
       bodyLength: number,
     ) => active.host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
-    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) => {
-      const target = active.pushed.get(slot)
-      active.pushed.delete(slot)
-      active.host.dispatch(
-        id,
-        bytes(pointer, length),
-        target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0),
-      )
-    },
+    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
+      active.host.dispatch(id, bytes(pointer, length), active.pusher.take(slot)),
     cancel: (id: number) => active.host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
@@ -3057,7 +3130,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     host: Contracts.EngineHost,
   ): Promise<Contracts.Engine> => {
     if (!wasm) wasm = (await instance).exports as unknown as Exports
-    const pushed = new Map<number, { bytes: Uint8Array; offset: number }>()
+    const pusher = createBodyPusher(bytes)
     const stored = new Map<bigint, Uint8Array>()
     const objectId = String(nextId++)
     return {
@@ -3065,7 +3138,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
         return wasm.memory.buffer.byteLength
       },
       enter(call, id, length, fill) {
-        active = { host, pushed, stored, sql: undefined, reply: new Uint8Array(0) }
+        active = { host, pusher, stored, sql: undefined, reply: new Uint8Array(0) }
         setObject(objectId)
         if (call && fill) {
           const pointer = wasm.allocate(length)
@@ -3075,7 +3148,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
         wasm.poll()
       },
       resume(input, read) {
-        active = { host, pushed, stored, sql: read, reply: new Uint8Array(0) }
+        active = { host, pusher, stored, sql: read, reply: new Uint8Array(0) }
         setObject(objectId)
         try {
           const pointer = wasm.allocate(input.byteLength)
