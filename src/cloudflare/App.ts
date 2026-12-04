@@ -29,6 +29,7 @@ export type Env = {
   EVENT_PAGE_SIZE: string
   EVENT_STREAM_KEEPALIVE_MS: string
   EVENT_TAIL_BYTES: string
+  GATE_SNAPSHOT_IDLE_MS?: string
   GATE_STORE?: DurableObjectNamespace<GateStore.Store>
   MODEL_AUTH?: string
   MODEL_HANDOFF?: Handoff.Producer
