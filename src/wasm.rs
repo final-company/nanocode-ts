@@ -698,6 +698,8 @@ enum Command {
     },
     Configure {
         #[serde(default)]
+        acknowledges: bool,
+        #[serde(default)]
         at_risk: Option<u64>,
         #[serde(default)]
         blob_threshold: Option<usize>,
@@ -4348,6 +4350,7 @@ fn execute(command: Command) -> Executed {
             },
         )),
         Command::Configure {
+            acknowledges,
             at_risk,
             blob_threshold,
             gate_log,
@@ -4368,6 +4371,7 @@ fn execute(command: Command) -> Executed {
             }
             BLOB_THRESHOLD.set(blob_threshold);
             GATE_LOG.set(gate_log);
+            gates::configure_acknowledges(acknowledges);
             gates::configure_at_risk(at_risk);
             gates::configure_pins(model_boundaries);
             gates::configure_shard(gate_shard);

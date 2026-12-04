@@ -2,6 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use nanocode::{
     durability::{SessionStore, StoreError},
+    session_host::{Started, TurnState},
     gates::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
@@ -120,9 +121,11 @@ pub struct Gates {
     log: Arc<GateFactLog>,
     tools: Arc<HostTools>,
     turns: OnceLock<GateLog>,
+    acknowledges: bool,
 }
 
 thread_local! {
+    static ACKNOWLEDGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AT_RISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -131,7 +134,7 @@ thread_local! {
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (bool, bool, bool, Option<SharedGates>, Option<u64>, bool);
+pub(crate) type Saved = (bool, bool, bool, Option<SharedGates>, Option<u64>, bool, bool);
 
 pub(crate) fn save() -> Saved {
     let saved = (
@@ -141,12 +144,14 @@ pub(crate) fn save() -> Saved {
         STORE.with(|v| v.borrow_mut().take()),
         AT_RISK.get(),
         PINS.get(),
+        ACKNOWLEDGES.get(),
     );
     SHARDED.set(false);
     SOLE.set(false);
     SNAPSHOTS.set(false);
     AT_RISK.set(None);
     PINS.set(false);
+    ACKNOWLEDGES.set(false);
     saved
 }
 
@@ -157,10 +162,18 @@ pub(crate) fn restore(saved: Saved) {
     STORE.with(|v| *v.borrow_mut() = saved.3);
     AT_RISK.set(saved.4);
     PINS.set(saved.5);
+    ACKNOWLEDGES.set(saved.6);
 }
 
 pub fn configure_at_risk(max: Option<u64>) {
     AT_RISK.set(max);
+}
+
+/// A host that answers callers before a turn's first gate, and keeps no
+/// durable copy of the turns it accepted, has each started turn's prompt
+/// written as a gate before the turn is reported running.
+pub fn configure_acknowledges(acknowledges: bool) {
+    ACKNOWLEDGES.set(acknowledges);
 }
 
 pub fn configure_pins(pins: bool) {
@@ -270,7 +283,25 @@ impl Gates {
             log,
             tools,
             turns: OnceLock::new(),
+            acknowledges: ACKNOWLEDGES.get(),
         })
+    }
+
+    /// Writes a started turn's prompt as a gate when the host asked for it.
+    /// A started turn's prompt otherwise reaches storage with its first gate.
+    pub async fn started(&self, started: &Option<Started>) -> Result<(), StoreError> {
+        if !self.acknowledges
+            || !started
+                .as_ref()
+                .is_some_and(|started| started.previous == TurnState::Queued)
+        {
+            return Ok(());
+        }
+        self.log
+            .ack()
+            .await
+            .map(drop)
+            .map_err(|error| StoreError::NotCommitted(error.to_string()))
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {

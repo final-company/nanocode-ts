@@ -335,7 +335,11 @@ impl TurnLog for Log {
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
         match self {
-            Self::Gates(gates) => opened(gates, |turns| TurnLog::start(turns, request_id)),
+            Self::Gates(gates) => Box::pin(async move {
+                let started = TurnLog::start(gates.turns()?, request_id).await?;
+                gates.started(&started).await?;
+                Ok(started)
+            }),
             #[cfg(feature = "full")]
             Self::One(log) => TurnLog::start(log.as_ref(), request_id),
         }

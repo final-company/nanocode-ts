@@ -2850,6 +2850,7 @@ async function configure(
   if (
     sql.value_limit !== undefined ||
     (options.gate_log ?? true) ||
+    options.log_acknowledge_started !== undefined ||
     options.log_at_risk !== undefined ||
     options.log_model_boundaries !== undefined ||
     options.gate_shard !== undefined ||
@@ -2865,6 +2866,7 @@ async function configure(
     options.blobs
   ) {
     await internal.send('configure', {
+      acknowledges: options.log_acknowledge_started === true,
       at_risk: options.log_at_risk,
       blob_threshold: options.blobs
         ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)

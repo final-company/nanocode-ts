@@ -556,6 +556,14 @@ export type GateTip = { check: bigint | null; head: GateHead }
 
 export type HostOptions = {
   blobs?: BlobHost
+  /**
+   * On the gate log, a started turn's prompt reaches storage with the turn's first gate (its first
+   * external tool call, an at-risk model output or its end), so a crash before then loses the turn.
+   * A host that tells callers a turn was accepted or is running before it ends, and keeps no durable
+   * copy of the turns it accepted (as App's pending turns are), sets this: each started turn's prompt
+   * is then written as one gate before the turn is reported running.
+   */
+  log_acknowledge_started?: boolean
   engine?: EngineFactory
   gate_log?: boolean
   gate_shard?: GateShardHost
