@@ -15,14 +15,15 @@
     "src/cloudflare/GateShard.ts",
     "src/cloudflare/Gateway.ts",
     "src/cloudflare/Handoff.ts",
-    "src/cloudflare/index.ts",
-    "src/cloudflare/internal/**",
     "src/cloudflare/Limit.ts",
     "src/cloudflare/Listings.ts",
     "src/cloudflare/Plans.ts",
     "src/cloudflare/Pool.ts",
     "src/cloudflare/Relay.ts",
+    "src/cloudflare/index.ts",
+    "src/cloudflare/internal/**",
     "src/cloudflare/wasm.d.ts",
-    "src/machines/cloudflare/**"
+    "src/machines/cloudflare/**",
+    "src/plans/cloudflare/**"
   ]
 }

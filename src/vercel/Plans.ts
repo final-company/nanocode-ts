@@ -1,5 +1,5 @@
-import type { Store } from 'nanocode-egress'
-import { Egress, Redis } from 'nanocode-egress/vercel'
+import type { Store } from '../plans/index.ts'
+import { Egress, Redis } from '../plans/vercel/index.ts'
 import * as Client from '../client/Plans.ts'
 import type * as Harness from './Harness.ts'
 

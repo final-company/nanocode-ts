@@ -26,10 +26,12 @@
     "src/feedback/server/*.ts",
     "src/internal/*.ts",
     "src/machines/*.ts",
+    "src/plans/*.ts",
+    "src/plans/internal/*.ts",
     "src/react/*.ts",
     "src/react/*.tsx",
-    "src/sandbox/cloudflare.ts",
     "src/sandbox/Container.ts",
+    "src/sandbox/cloudflare.ts",
     "src/sandbox/internal/*.ts",
     "src/vercel/Transport.ts"
   ],

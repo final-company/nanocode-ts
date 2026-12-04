@@ -1,5 +1,5 @@
-import { Egress, PlanVault } from 'nanocode-egress/cloudflare'
-import { RelayContainer, relay } from 'nanocode-egress/cloudflare/container'
+import { Egress, PlanVault } from '../plans/cloudflare/index.ts'
+import { RelayContainer, relay } from '../plans/cloudflare/RelayContainer.ts'
 
 export { PlanVault, RelayContainer }
 

@@ -1,4 +1,4 @@
-import type { Antigravity, ChatGpt, Claude } from 'nanocode-egress'
+import type { Antigravity, ChatGpt, Claude } from '../plans/index.ts'
 
 export type Provider = 'antigravity' | 'claude' | 'codex'
 
