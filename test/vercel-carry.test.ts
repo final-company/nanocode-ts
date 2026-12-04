@@ -11,7 +11,12 @@ type Run = { carried: string[]; run: string }
 
 function child(args: readonly string[]): {
   answered?: boolean
+  batches?: number
+  deleted?: number
   expandedTypes?: string[]
+  head?: string
+  last?: number
+  lastRequest?: string
   liveTypes?: string[]
   prompts?: string[]
   runs: Run[]
@@ -103,3 +108,37 @@ test('a carried run opens after the World deleted the data of every run before i
     Fs.rmSync(dir, { force: true, recursive: true })
   }
 })
+
+for (const carry of ['1', '0'])
+  test(`a rotated session ${carry === '1' ? 'with' : 'without'} gateLog.rotate.carry resolves, reads and continues after the World deleted every earlier run's data`, () => {
+    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-expire-'))
+    try {
+      const written = child(['run', dir, '1', '12', carry, 'rotated'])
+      assert.ok(written.runs.length >= 3, JSON.stringify(written.runs))
+
+      const expired = child(['expire', dir, '0', '0', carry])
+      assert.equal(expired.deleted, written.runs.length - 1)
+      assert.equal(expired.head, written.runs.at(-1)!.run)
+
+      const resumed = child(['resume', dir, written.lastRequest!, '0', carry])
+      assert.equal(resumed.head, expired.head)
+      assert.equal(resumed.answered, true)
+      assert.ok(resumed.batches! > 0)
+
+      const first = written.last! + 1
+      const continued = child(['run', dir, String(first), String(first + 11), carry, 'rotated'])
+      assert.deepEqual(continued.prompts, turns(1, continued.last!))
+      assert.ok(continued.runs.length > written.runs.length, JSON.stringify(continued.runs))
+
+      const again = child(['expire', dir, '0', '0', carry])
+      assert.equal(again.deleted, continued.runs.length - 1)
+      const reread = child(['resume', dir, continued.lastRequest!, '0', carry])
+      assert.equal(reread.answered, true)
+
+      const next = continued.last! + 1
+      const after = child(['run', dir, String(next), String(next + 3), carry])
+      assert.deepEqual(after.prompts, turns(1, after.last!))
+    } finally {
+      Fs.rmSync(dir, { force: true, recursive: true })
+    }
+  })

@@ -5,12 +5,13 @@ import * as Harness from '../src/vercel/Harness.ts'
 import * as Journal from '../src/vercel/Journal.ts'
 import * as Reader from '../src/vercel/Reader.ts'
 
-const [mode, dir, from, to, carry] = process.argv.slice(2) as [
+const [mode, dir, from, to, carry, until] = process.argv.slice(2) as [
   string,
   string,
   string,
   string,
   string,
+  string | undefined,
 ]
 process.env.WORKFLOW_LOCAL_DATA_DIR = Path.join(dir, 'world')
 
@@ -139,34 +140,105 @@ const runs = async () => {
       | { c?: { run: string }[] }
       | undefined
     found.push({ carried: seed?.c?.map((entry) => entry.run) ?? [], run })
-    const record = await world.runs.get(run, { resolveData: 'all' })
+    const record = await world.runs.get(run, { resolveData: 'none' })
     run =
       record.status === 'completed'
-        ? (record as { output?: { successor?: string } }).output?.successor
+        ? (record.attributes?.[Harness.successorAttribute] ??
+          (
+            (await world.runs.get(run, { resolveData: 'all' })) as {
+              output?: { successor?: string }
+            }
+          ).output?.successor)
         : undefined
   }
   return found
 }
 
+const answeredIn = async (text: string) => {
+  for (const { run } of (await runs()).reverse()) {
+    const state = await agent.sessions.inspect(run).catch(() => undefined)
+    const submission = state?.submissions.find((entry) => entry.text === text)
+    if (submission) return run === sessionId ? submission.id : run + '.' + submission.id
+  }
+  throw new Error('no run holds ' + text)
+}
+
+const send = async (text: string) => {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await agent.sessions.send(await Harness.head(world, sessionId), text)
+    } catch (error) {
+      if (
+        tries === 100 ||
+        !['HookNotFoundError', 'RunExpiredError'].includes((error as Error).name)
+      )
+        throw error
+    }
+  }
+}
+
+const answered = async (text: string) => {
+  const deadline = Date.now() + 60_000
+  while (prompts.at(-1) !== text) {
+    if (Date.now() > deadline) throw new Error('the session never answered ' + text)
+    await settled()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  await settled()
+}
+
 if (mode === 'run') {
   await settled()
-  for (let turn = Number(from); turn <= Number(to); turn++) {
+  let turn = Number(from)
+  for (; ; turn++) {
     const text = 'Turn ' + turn + ': go on.'
-    for (;;) {
-      try {
-        await agent.sessions.send(await Harness.head(world, sessionId), text)
-        break
-      } catch (error) {
-        if (!['HookNotFoundError', 'RunExpiredError'].includes((error as Error).name)) throw error
-      }
-    }
-    while (prompts.at(-1) !== text) {
-      await settled()
-      await new Promise((resolve) => setTimeout(resolve, 25))
-    }
-    await settled()
+    await send(text)
+    await answered(text)
+    if (turn < Number(to)) continue
+    if (until !== 'rotated') break
+    const head = await agent.sessions.inspect(await Harness.head(world, sessionId))
+    if (head.runId !== sessionId && Journal.count(head) === 0) break
   }
-  process.stdout.write(JSON.stringify({ prompts, runs: await runs() }) + '\n')
+  const last = 'Turn ' + turn + ': go on.'
+  process.stdout.write(
+    JSON.stringify({
+      last: turn,
+      lastRequest: await answeredIn(last),
+      prompts,
+      runs: await runs(),
+    }) + '\n',
+  )
+}
+
+if (mode === 'expire') {
+  const found = await runs()
+  const deleted = await world.runs.deleteDataMany!({
+    runIds: found.slice(0, -1).map((entry) => entry.run),
+  })
+  process.stdout.write(
+    JSON.stringify({
+      deleted: deleted.summary.deleted + deleted.summary.alreadyDeleted,
+      head: await Harness.head(world, sessionId),
+      runs: found,
+    }) + '\n',
+  )
+}
+
+if (mode === 'resume') {
+  const head = await Harness.head(world, sessionId)
+  await (agent.sessions as Sessions & { drive(id: string): Promise<void> }).drive(head)
+  const state = await settled()
+  const reader = await Reader.open(state, { module, world })
+  const turn = await reader.turn(from)
+  await reader.close()
+  process.stdout.write(
+    JSON.stringify({
+      answered: turn !== null,
+      batches: Journal.count(state),
+      head,
+      runs: await runs(),
+    }) + '\n',
+  )
 }
 
 if (mode === 'read') {

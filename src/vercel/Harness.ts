@@ -50,6 +50,8 @@ export const sessionKey = 'nanocode.session'
 
 export const subagentText = '\u0000nanocode:subagent '
 
+export const successorAttribute = 'nanocode.successor'
+
 export const waitPollMs = 250
 
 const adoptedKey = 'nanocode.adopted'
@@ -276,7 +278,12 @@ export type Rotate = {
   sessions(): Pick<DurableSessions, 'inspect' | 'send' | 'start'>
 }
 
-type Rotated = { from: string; prior?: number | undefined; session: Session }
+type Rotated = {
+  from: string
+  prior?: number | undefined
+  seed?: Journal.Seed | undefined
+  session: Session
+}
 
 export type Thinking = Contracts.Thinking
 
@@ -840,10 +847,12 @@ export function create(options: create.Options = {}): create.ReturnType {
       const rotating = ctx.state().effects.get(rotateAt)?.status
       if (rotating === 'completed' && gateLog.rotate)
         await rotate(ctx, {
-          rotation: gateLog.rotate,
-          session: undefined,
+          handoffs,
           hold: undefined,
           key: rotateAt,
+          replicas: options.replicas,
+          rotation: gateLog.rotate,
+          session: undefined,
         })
       if (
         rotatedAway(ctx.state(), rotateAt) ||
@@ -1049,7 +1058,14 @@ export function create(options: create.Options = {}): create.ReturnType {
             handoffs.keep(handoff)
           }
           try {
-            await rotate(ctx, { rotation, session, hold: rotating.hold, key: rotateAt })
+            await rotate(ctx, {
+              handoffs,
+              hold: rotating.hold,
+              key: rotateAt,
+              replicas: options.replicas,
+              rotation,
+              session,
+            })
           } finally {
             await rotating.hold.end().catch(() => undefined)
           }
@@ -1260,14 +1276,53 @@ export async function head(world: DriveContext['world'], sessionId: string): Pro
       id = cached
       continue
     }
-    const run = await world.runs.get(id, { resolveData: 'all' })
-    const next =
-      run.status === 'completed'
-        ? (run as { output?: { successor?: unknown } }).output?.successor
-        : undefined
-    if (typeof next !== 'string') return id
+    const next = await successor(world, id)
+    if (next === undefined) return id
     known.set(id, next)
     id = next
+  }
+}
+
+async function successor(world: DriveContext['world'], runId: string): Promise<string | undefined> {
+  const run = await world.runs.get(runId, { resolveData: 'none' })
+  if (run.status !== 'completed') return undefined
+  const named = run.attributes?.[successorAttribute]
+  if (named !== undefined) return named
+  const output = (await world.runs.get(runId, { resolveData: 'all' })).output as
+    | { successor?: unknown }
+    | undefined
+  return typeof output?.successor === 'string' ? output.successor : undefined
+}
+
+async function snapshot(
+  world: DriveContext['world'],
+  options: snapshot.Options,
+): Promise<Journal.Transaction[]> {
+  const { handoffs, replicas, state } = options
+  await Journal.load(world, state)
+  const { replica } = Journal.open(state, {
+    keep: (kept) => {
+      if (replicas) replicas.keep(kept)
+      else {
+        kept.sql.close()
+        kept.retained?.dispose()
+      }
+    },
+    take: (id) => handoffs.take(id) ?? replicas?.take(id),
+  })
+  try {
+    replica.sql.pruneRetiredGates()
+    return replica.sql.snapshot()
+  } finally {
+    replica.sql.close()
+  }
+}
+
+declare namespace snapshot {
+  type Options = {
+    handoffs: Journal.Replicas
+    replicas: Journal.Replicas | undefined
+    state: SessionState
   }
 }
 
@@ -1287,39 +1342,39 @@ async function adopt(
     )
 
   const sessions = rotation.sessions()
-  const previous = await sessions.inspect(rotated.from)
-  const named = previous.effects.get(Journal.attempt(previous, { key: rotateKey }))
-  if (named?.status !== 'completed' || named.output !== ctx.runId) return false
+  const run = await ctx.world.runs.get(rotated.from, { resolveData: 'none' })
+  const expired = run.expiredAt !== undefined && new Date(run.expiredAt).getTime() <= Date.now()
+  const previous = expired ? undefined : await sessions.inspect(rotated.from)
+  const named = (() => {
+    const attribute = run.attributes?.[successorAttribute]
+    if (attribute !== undefined || !previous) return attribute
+    const record = previous.effects.get(Journal.attempt(previous, { key: rotateKey }))
+    return record?.status === 'completed' ? record.output : undefined
+  })()
+  if (!previous && named === undefined)
+    throw new Fatal(
+      `nanocode: ${ctx.runId} continues ${rotated.from}, whose data the World deleted before this run read it`,
+    )
+  if (named !== ctx.runId) return false
 
   if (seeding) {
-    await Journal.load(ctx.world, previous)
-    const { replica } = Journal.open(previous, {
-      keep: (kept) => {
-        if (replicas) replicas.keep(kept)
-        else {
-          kept.sql.close()
-          kept.retained?.dispose()
-        }
-      },
-      take: (id) => handoffs.take(id) ?? replicas?.take(id),
-    })
-    const transactions = (() => {
-      try {
-        replica.sql.pruneRetiredGates()
-        return replica.sql.snapshot()
-      } finally {
-        replica.sql.close()
-      }
+    const transactions = await (async () => {
+      if (rotated.seed) return Journal.carried(ctx.world, { ...rotated.seed, run: ctx.runId })
+      if (previous) return snapshot(ctx.world, { handoffs, replicas, state: previous })
+      throw new Fatal(
+        `nanocode: ${ctx.runId} continues ${rotated.from}, whose data the World deleted before this run read it`,
+      )
     })()
     await journal.seed(transactions, {
       ...(rotated.session.gates ? { base: { gates: rotated.session.gates } } : {}),
       ...(rotation.carry !== false ? { carry: true } : {}),
+      ...(rotated.seed ? { written: rotated.seed } : {}),
     })
   }
 
   if (adopted(ctx.state())) return true
-  await forward(sessions, previous, ctx.runId)
-  if (previous.status === 'completed')
+  if (previous) await forward(sessions, previous, ctx.runId)
+  if (!previous || previous.status === 'completed')
     await ctx.effect(
       Journal.writable(ctx.state(), { key: adoptedKey }),
       { name: adoptedKey, replay: 'safe', input: {} },
@@ -1344,7 +1399,7 @@ async function forward(
 }
 
 async function rotate(ctx: DriveContext, options: rotate.Options): Promise<void> {
-  const { hold, key, rotation, session } = options
+  const { handoffs, hold, key, replicas, rotation, session } = options
   const sessions = rotation.sessions()
   const successor = (await ctx.effect(
     key,
@@ -1353,14 +1408,19 @@ async function rotate(ctx: DriveContext, options: rotate.Options): Promise<void>
       if (!session) throw new Error(`nanocode: ${ctx.runId} has no session to rotate`)
       const thinking = effort(ctx.state(), { before: '', initial: session.thinking })
       const prior = (ctx.config as { rotated?: Rotated } | undefined)?.rotated?.prior ?? 0
+      const packed = Journal.pack(
+        await snapshot(ctx.world, { handoffs, replicas, state: ctx.state() }),
+      )
       const next: Rotated = {
         from: ctx.runId,
         prior: prior + ctx.state().eventCount,
+        seed: packed.seed,
         session: { ...session, ...(thinking ? { thinking } : {}) },
       }
       const started = await sessions.start({
         config: { ...(ctx.config as Record<string, unknown> | undefined), rotated: next },
       })
+      await Journal.carry(ctx.world, { body: packed.body, run: started.sessionId })
       return started.sessionId
     },
   )) as string
@@ -1368,6 +1428,13 @@ async function rotate(ctx: DriveContext, options: rotate.Options): Promise<void>
   await ctx.refresh()
   await forward(sessions, ctx.state(), successor)
   try {
+    await ctx.world.events.create(ctx.runId, {
+      eventType: 'attr_set',
+      eventData: {
+        changes: [{ key: successorAttribute, value: successor }],
+        writer: { type: 'workflow' },
+      },
+    })
     await ctx.world.events.create(ctx.runId, {
       eventType: 'run_completed',
       eventData: { output: { successor } },
@@ -1393,8 +1460,10 @@ function hintCounter(): { readonly count: number; listener(hint: { eventType: st
 
 declare namespace rotate {
   type Options = {
+    handoffs: Journal.Replicas
     hold: Journal.Hold | undefined
     key: string
+    replicas: Journal.Replicas | undefined
     rotation: Rotate
     session: Session | undefined
   }

@@ -30,7 +30,9 @@ type Batch = (
 
 export type Base = { gates: { retained_turns: number } }
 
-type Carried = { bytes: number; digest: string; run: string }
+export type Seed = { bytes: number; digest: string }
+
+type Carried = Seed & { run: string }
 
 type Packed = { transactions: Transaction[]; sizes: number[] }
 
@@ -135,6 +137,7 @@ export type Journal = Contracts.SqlHost & {
     options?: {
       base?: Base | undefined
       carry?: boolean | undefined
+      written?: Seed | undefined
     },
   ): Promise<void>
   settle(): Promise<void>
@@ -780,6 +783,34 @@ async function fetchCarried(world: DriveContext['world'], entry: Carried): Promi
   throw new Fatal(`nanocode: the SQL batches ${entry.run} carried are missing from its stream`)
 }
 
+export async function carried(
+  world: DriveContext['world'],
+  options: carried.Options,
+): Promise<Transaction[]> {
+  return unpackCompact(await fetchCarried(world, options))
+}
+
+export declare namespace carried {
+  type Options = Carried
+}
+
+export async function carry(world: DriveContext['world'], options: carry.Options): Promise<void> {
+  await world.streams.write(options.run, carryStream(options.run), options.body)
+}
+
+export declare namespace carry {
+  type Options = { body: Uint8Array; run: string }
+}
+
+export function pack(transactions: Transaction[]): pack.ReturnType {
+  const body = packCompact(transactions)
+  return { body, seed: { bytes: body.byteLength, digest: carryDigest(body) } }
+}
+
+export declare namespace pack {
+  type ReturnType = { body: Uint8Array; seed: Seed }
+}
+
 export async function load(world: DriveContext['world'], state: SessionState): Promise<void> {
   await Promise.all(
     inputs(state).map(async (input) => {
@@ -1220,14 +1251,14 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       stats.transactions += transactions.length
       enqueuedTransactions += transactions.length
       try {
-        const carried = seeding.carry
-          ? await (async () => {
-              const body = packCompact(transactions)
-              await ctx.world.streams.write(ctx.runId, carryStream(ctx.runId), body)
-              return [{ bytes: body.byteLength, digest: carryDigest(body), run: ctx.runId }]
-            })()
-          : undefined
-        await commit(transactions, [], { base: seeding.base, carried })
+        const entries = await (async () => {
+          if (!seeding.carry) return undefined
+          if (seeding.written) return [{ ...seeding.written, run: ctx.runId }]
+          const packed = pack(transactions)
+          await carry(ctx.world, { body: packed.body, run: ctx.runId })
+          return [{ ...packed.seed, run: ctx.runId }]
+        })()
+        await commit(transactions, [], { base: seeding.base, carried: entries })
       } catch (error) {
         failure = { error }
         ctx.halt?.(error)
