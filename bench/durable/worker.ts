@@ -58,6 +58,8 @@ const rpcMethods = [
   'handRecord',
   'handRecover',
   'markGateStoreMigrated',
+  'readMeta',
+  'readOpen',
   'setAlarm',
   'setMigrating',
   'sqlRead',

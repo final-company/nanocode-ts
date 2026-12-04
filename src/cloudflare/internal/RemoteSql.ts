@@ -151,6 +151,28 @@ export declare namespace create {
   }
 }
 
+function readKey(kind: Contracts.SqlKind, statements: readonly Contracts.Statement[]): string {
+  return JSON.stringify([
+    kind,
+    statements.map((statement) =>
+      statement.map((value) =>
+        value instanceof ArrayBuffer
+          ? {
+              bytes: Array.from(new Uint8Array(value), (byte) =>
+                byte.toString(16).padStart(2, '0'),
+              ).join(''),
+            }
+          : value,
+      ),
+    ),
+  ])
+}
+
+/**
+ * A read-only SqlHost over sqlRead. Given readOpen's read_ahead, it answers a transaction whose
+ * kind, statement texts and parameters equal one read ahead from those rows instead of a sqlRead
+ * (once, or every time for a shared answer); every other transaction goes over sqlRead.
+ */
 export function readOnly(
   stub: { sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType> },
   options: readOnly.Options,
@@ -158,11 +180,22 @@ export function readOnly(
   if (!Number.isSafeInteger(options.valueLimit) || options.valueLimit <= 0)
     throw new Error('the SQL value limit must be a positive integer')
 
+  const ahead = new Map<string, Lease.ReadAhead>()
+  for (const read of options.readAhead ?? []) ahead.set(readKey(read.kind, read.statements), read)
+
   return {
     sole_writer: true,
     async transaction(kind, operation, statements, access) {
       if (access === 'write')
         throw new Error('a read-only RemoteSql host executes no write transactions')
+      if (ahead.size > 0) {
+        const key = readKey(kind, statements)
+        const read = ahead.get(key)
+        if (read !== undefined) {
+          if (!read.shared) ahead.delete(key)
+          return read.rows
+        }
+      }
       const result = await stub.sqlRead({ kind, operation, statements })
       if (result.kind === 'error') rethrowSqlError(result)
       return result.rows
@@ -172,7 +205,7 @@ export function readOnly(
 }
 
 export declare namespace readOnly {
-  type Options = { valueLimit: number }
+  type Options = { readAhead?: Lease.ReadAhead[] | undefined; valueLimit: number }
 }
 
 export class StaleLeaseError extends Error {

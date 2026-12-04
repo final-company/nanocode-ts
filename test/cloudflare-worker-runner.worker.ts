@@ -184,6 +184,7 @@ const trackedRpcs = [
   'markGateStoreMigrated',
   'markRecorded',
   'readMeta',
+  'readOpen',
   'saveSubagentDirectory',
   'setAlarm',
   'setMigrating',

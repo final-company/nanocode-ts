@@ -1048,6 +1048,39 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     async readMeta(request: { scope: string }): Promise<AppRunner.ReadMeta> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
+      return this.describeRead(request)
+    }
+
+    /**
+     * readMeta plus, in the same call, the gate log reads a read-only runtime makes when it
+     * opens (Lease.readAhead), so a GET that opens one costs this one object request. It skips
+     * them when no read-only open follows: no gate log, a turn log not yet moved onto it, or the
+     * request id still queued in pending_turns.
+     */
+    async readOpen(request: {
+      request_id?: string | undefined
+      scope: string
+    }): Promise<AppRunner.ReadMeta> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const meta = this.describeRead({ scope: request.scope })
+      if (
+        !meta.has_gates ||
+        (meta.has_legacy_log && !meta.migrated) ||
+        meta.session_id === undefined ||
+        meta.pending_turns.some((turn) => turn.request_id === request.request_id)
+      )
+        return meta
+      return {
+        ...meta,
+        read_ahead: Lease.readAhead(this.store, {
+          session_id: meta.session_id,
+          tables: this.tables,
+        }),
+      }
+    }
+
+    private describeRead(request: { scope: string }): AppRunner.ReadMeta {
       return {
         attached_hands: this.attachedHands(request.scope),
         has_gates: this.hasRows('mws_gate'),

@@ -31,6 +31,8 @@ export type ReadMeta = {
   migrated: boolean
   migrating: boolean
   pending_turns: Lease.PendingTurn[]
+  /** The gate log reads of a read-only open, run by readOpen in the same object call. */
+  read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
   session_date: string | undefined
   session_id: string | undefined
@@ -94,6 +96,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Stale | { kind: 'marked' }>
   markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta>
+  readOpen(request: { request_id?: string | undefined; scope: string }): Promise<ReadMeta>
   saveSubagentDirectory(request: {
     body: string
     epoch: number
@@ -1995,7 +1998,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       subagents:
         meta.metadata.subagents === undefined ? undefined : meta.metadata.subagents === 'true',
     }
-    const readSql = RemoteSql.readOnly(stub, { valueLimit: meta.value_limit })
+    const readSql = RemoteSql.readOnly(stub, {
+      readAhead: meta === read ? read.read_ahead : undefined,
+      valueLimit: meta.value_limit,
+    })
     const ref: RunnerRef<E> = {
       abort: new AbortController(),
       attachedHands: meta.attached_hands,
@@ -2095,7 +2101,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const found = await held.runtime.turn(scope, requestId).catch(() => null)
       if (found) return json(found.report)
     }
-    const meta = await stub.readMeta({ scope })
+    const meta = await stub.readOpen({ request_id: requestId, scope })
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
       if (!driving.has(key) && !resuming.has(key)) {
@@ -2164,7 +2170,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       held.ref.stub = stub
       page = await held.runtime.page(scope, after, limit)
     } else {
-      const meta = await stub.readMeta({ scope })
+      const meta = await stub.readOpen({ scope })
       if (!meta.has_gates && !meta.has_legacy_log) {
         page = { events: [], has_more: false, next_cursor: after }
       } else {

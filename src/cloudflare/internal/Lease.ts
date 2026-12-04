@@ -230,6 +230,90 @@ export declare namespace read {
   type ReturnType = SqlError | { kind: 'rows'; rows: Contracts.SqlValue[][][] }
 }
 
+/**
+ * One transaction a read-only runtime is expected to issue, with the rows it answered. A shared
+ * answer (a content-addressed template) serves every later identical read; the rest serve once.
+ */
+export type ReadAhead = {
+  kind: Contracts.SqlKind
+  rows: Contracts.SqlValue[][][]
+  shared: boolean
+  statements: Contracts.Statement[]
+}
+
+/**
+ * The gate log reads nanocode's sole-writer open makes, one dependent round trip each, when a
+ * read-only runtime opens a session: the gatelog format, the session records, the head with every
+ * live gate, then the templates those gates name. Copied from nanocode's binary-row statements
+ * (crates/core/gatelog/src/sqlite.rs, crates/core/durability/src/sql.rs); a statement nanocode
+ * stops issuing only misses, and that read goes over sqlRead as before.
+ */
+const gateSql = {
+  format: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
+  head: 'SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT substr(g.body, CAST(?3 AS INTEGER)) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)',
+  key: 'SELECT CAST(session AS TEXT) FROM mws_root WHERE id = ?1',
+  live: 'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
+  records:
+    'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest',
+  template: 'SELECT body FROM mws_template WHERE digest = ?1',
+  templates:
+    'SELECT digest, body FROM mws_template WHERE length(digest) = 32 ORDER BY digest LIMIT ?1',
+} as const
+
+const gateSpan = '4294967296'
+
+const gateTail = '-8'
+
+const readAheadTemplates = 16
+
+function latin1(text: string): ArrayBuffer {
+  return Uint8Array.from(text, (char) => char.charCodeAt(0)).buffer
+}
+
+/**
+ * Runs the gate log reads of a read-only open in this one call, so they cost no round trip each.
+ * A read that fails is left out (the runtime's own read then fails as it did), and templates are
+ * bounded to the first readAheadTemplates rows. It reads what the runtime's reads would, plus the
+ * session's mws_root row for its key, and writes nothing.
+ */
+export function readAhead(store: transaction.Store, options: readAhead.Options): ReadAhead[] {
+  const tables = options.tables
+  if (!['mws_gate', 'mws_root', 'mws_template', 'nanocode_formats'].every((t) => tables.has(t)))
+    return []
+  const found: ReadAhead[] = []
+  const run = (statements: Contracts.Statement[]) => {
+    try {
+      return store.transaction('log', 'read_ahead', statements, 'read')
+    } catch {
+      return undefined
+    }
+  }
+  const once = (statements: Contracts.Statement[]) => {
+    const rows = run(statements)
+    if (rows) found.push({ kind: 'log', rows, shared: false, statements })
+  }
+  once([[gateSql.format, 'gatelog']])
+  once([[gateSql.records, latin1('\0nanocode-session\0'), latin1('\0nanocode-session\x01')]])
+  const key = run([[gateSql.key, options.session_id]])?.[0]?.[0]?.[0]
+  if (typeof key === 'string')
+    once([
+      [gateSql.head, key, gateSpan, gateTail],
+      [gateSql.live, key, gateSpan],
+    ])
+  for (const [digest, body] of run([[gateSql.templates, readAheadTemplates]])?.[0] ?? [])
+    found.push({
+      kind: 'log',
+      rows: [[[body ?? null]]],
+      shared: true,
+      statements: [[gateSql.template, digest ?? null]],
+    })
+  return found
+}
+
+export declare namespace readAhead {
+  type Options = { session_id: string; tables: ReadonlySet<string> }
+}
+
 export function take(metadata: Metadata.Metadata): number {
   const epoch = current(metadata) + 1
   metadata.set(epochKey, String(epoch))
@@ -249,7 +333,12 @@ export function transaction(
       }
       return {
         kind: 'rows',
-        rows: store.transaction(options.kind, options.operation, options.statements, options.access),
+        rows: store.transaction(
+          options.kind,
+          options.operation,
+          options.statements,
+          options.access,
+        ),
       }
     })
   } catch (error) {
