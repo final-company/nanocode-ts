@@ -529,6 +529,8 @@ export type GateHead = { epoch: number; last: number; root: number }
 
 export type GateLive = { gates: readonly Uint8Array[]; head: GateHead }
 
+export type GateLiveAfter = { after: number; session: GateSession }
+
 export type GateSession = { id: string; key: bigint }
 
 export type GateShard = {
@@ -536,6 +538,7 @@ export type GateShard = {
   chunks(request: GateChunks): readonly Uint8Array[] | Promise<readonly Uint8Array[]>
   claim(session: GateSession): GateHead | Promise<GateHead>
   live(session: GateSession): GateLive | Promise<GateLive>
+  liveAfter?(request: GateLiveAfter): GateLive | Promise<GateLive>
   putTemplate(request: GateTemplate): void | Promise<void>
   template(digest: Uint8Array): Uint8Array | null | Promise<Uint8Array | null>
   tip(session: GateSession): GateTip | null | Promise<GateTip | null>

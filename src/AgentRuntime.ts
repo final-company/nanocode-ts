@@ -1242,6 +1242,15 @@ async function create(
             .live(internal.gateSession(request.session))
           return framed(live.head, prefixed(live.gates))
         }
+        case 'gate_live_after': {
+          const shard = internal.shard(request.session.key)
+          const session = internal.gateSession(request.session)
+          const after: number = request.after
+          const live = shard.liveAfter
+            ? await shard.liveAfter({ after, session })
+            : liveFrom(await shard.live(session), after)
+          return framed(live.head, prefixed(live.gates))
+        }
         case 'gate_put_template': {
           const body: Uint8Array = request.body
           await internal.shard(request.key).putTemplate({
@@ -2772,6 +2781,11 @@ function isEncoded(value: unknown): value is Encoded {
 }
 
 type Framed = { [FRAMED]: true; head: unknown; body: Uint8Array }
+
+function liveFrom(live: Contracts.GateLive, after: number): Contracts.GateLive {
+  const first = live.head.root === 0 ? 1 : live.head.root
+  return { gates: live.gates.slice(Math.max(0, after + 1 - first)), head: live.head }
+}
 
 function framed(head: unknown, body: Uint8Array): Framed {
   return { [FRAMED]: true, head, body }

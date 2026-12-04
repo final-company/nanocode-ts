@@ -281,6 +281,38 @@ impl GateStore for HostShards {
         })
     }
 
+    fn live_after<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move {
+            let (head, bytes) = call_framed(
+                json!({"after": after, "op": "gate_live_after", "session": named(session)}),
+                None,
+            )
+            .await
+            .map_err(backend)?;
+            let head = Head::from(decoded::<Mark>(head)?);
+            sink.head(head)?;
+            let mut seq = head.first().max(after + 1);
+            let mut at = 0;
+            while at < bytes.len() {
+                sink.gate(seq, prefixed(&bytes, &mut at)?)?;
+                seq += 1;
+            }
+            if seq < head.next() {
+                return Err(backend(format!(
+                    "the live gates end at {} below the head's {}",
+                    seq - 1,
+                    head.last
+                )));
+            }
+            Ok(head)
+        })
+    }
+
     fn chunks<'a>(
         &'a self,
         session: &'a Session,

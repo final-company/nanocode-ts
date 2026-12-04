@@ -113,6 +113,16 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
       if (live === null) throw new Error('the session was never claimed')
       return live
     },
+    async liveAfter(request) {
+      const found = await opening(request.session)
+      if (!found || found.live === undefined) return store().liveAfter(request)
+
+      const live = found.live
+      found.live = undefined
+      if (live === null) throw new Error('the session was never claimed')
+      const first = live.head.root === 0 ? 1 : live.head.root
+      return { gates: live.gates.slice(Math.max(0, request.after + 1 - first)), head: live.head }
+    },
     putTemplate(request) {
       return store().putTemplate(request)
     },
