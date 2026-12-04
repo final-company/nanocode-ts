@@ -332,3 +332,8 @@
 - `src/bash/internal/commands/system.ts`: ran `runuser` child commands via `sh -c 'export VIRTUAL_UID=... USER=...; ...'` so `VIRTUAL_UID` propagates across both `Psh` and `Shell` subshells.
 - `src/bash/internal/python/extra.ts`, `index.ts`, `pydantic.ts`: added embedded `ssl.py` stdlib stub (registered in `stdlibShims` and `_stdlib` discard) and `orjson.py` pure-Python shim (registered in `_BUILTIN_PKGS` shadow guard and `embeddedPackages` aliases), plus `pydantic.VERSION = __version__`.
 - Validated with `npm run check:types`, `npm run build:ts`, and full Terminal-Bench 4.1 oracle runs (`ks-solver-cpp`, `sglang-qwen-burst`, `risk-scorer-replay`, `mvcc-lsm-compaction`, `satb-audio-transcription` all passing end-to-end).
+
+## 2026-12-04: pin nanocode b596b4263 and fill Input's item_id and session_id
+
+- Pinned `sdk-revision.json` to `nanocode` `b596b4263966831ea67c73c96e174de86b586c9b` and set `item_id: None, session_id: None` on the two harness `Fact::Input` initializers in `src/wasm.rs`. Why: nanocode 1715d4c19 added both fields to `Input`, so `nanocode-wasm` did not compile against nanocode master.
+- Verified with `cargo check --locked --target wasm32-unknown-unknown --lib --all-features` against a `../nanocodex` checkout at the pin (fails with E0063 on both initializers without the change).

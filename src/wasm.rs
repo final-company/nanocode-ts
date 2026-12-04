@@ -2491,6 +2491,8 @@ fn harnessed(
                 metadata: Value::Inline(raw(&serde_json::Value::Null)?),
                 hand: None,
                 first: None,
+                item_id: None,
+                session_id: None,
             }),
         ));
         if let (Some(item), Some(workspace)) = (item, workspace) {
@@ -2506,6 +2508,8 @@ fn harnessed(
                     metadata: Value::Inline(raw(&serde_json::Value::Null)?),
                     hand: None,
                     first: None,
+                    item_id: None,
+                    session_id: None,
                 }),
             ));
         }
