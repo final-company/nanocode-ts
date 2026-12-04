@@ -445,6 +445,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       string,
       { executor: HandExecutor; hand: string; runtime: string | undefined }
     >()
+    private crash: number | undefined
     private readonly counts = {
       alarms: 0,
       events_written: 0,
@@ -890,6 +891,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       this.recordHandRequests(request.scope, request.connection, request.request)
       return { kind: 'recorded' }
+    }
+
+    async takeCrash(): Promise<number | null> {
+      const crash = this.crash
+      this.crash = undefined
+      return options.chaos && crash !== undefined ? crash : null
     }
 
     async handRecover(request: {
@@ -1770,8 +1777,14 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       }
 
       if (parts[2] === 'crash' && options.chaos && request.method === 'POST') {
-        this.ctx.abort('chaos crash')
-        return json({ ok: true })
+        const after = Number(
+          ((await request.json().catch(() => null)) as { after_ms?: unknown } | null)?.after_ms ??
+            0,
+        )
+        if (!Number.isSafeInteger(after) || after < 0)
+          return json({ error: 'after_ms must be a nonnegative integer' }, 400)
+        this.crash = after
+        return json({ armed: true, after_ms: after })
       }
 
       return json({ error: 'route not found' }, 404)

@@ -82,6 +82,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
     request: Contracts.RemoteRequest
     scope: string
   }): Promise<Lease.Stale | { kind: 'recorded' }>
+  takeCrash(): Promise<number | null>
   handRecover(request: {
     call_id?: unknown
     epoch: number
@@ -799,7 +800,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const host: SessionOptions.Host = {
       blocked: () => ref.abort.signal.aborted || ref.cancelled.size > 0,
-      chaos() {},
+      chaos(name) {
+        if (!app.chaos) return
+        void ref.stub.takeCrash().then(
+          (after) => {
+            if (after !== null)
+              setTimeout(() => {
+                const reason = new Error(`chaos: the runner was reset during ${name}`)
+                ref.stub = new Proxy({} as AgentSessionStub, {
+                  get: (_, key) => (key === 'then' ? undefined : () => Promise.reject(reason)),
+                })
+                ref.abort.abort(reason)
+                void evictAccountSession(descriptor.account_id, descriptor.session_name)
+              }, after)
+          },
+          () => undefined,
+        )
+      },
       children: {
         close() {},
         open() {},
