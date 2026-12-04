@@ -429,7 +429,17 @@ function gateCheckSigned(body: Uint8Array): string {
 
 export function create<E extends Env>(options: create.Options<E>): create.ReturnType<E> {
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
-  const runner = AppRunner.create<E>({ app: options, valueLimit })
+  const runner = AppRunner.create<E>({
+    app: options,
+    session: async (env, target) =>
+      (await sessionObject(env, {
+        account: target.account,
+        bound,
+        host: 'session.internal',
+        name: target.name,
+      })) as unknown as AppRunner.AgentSessionStub,
+    valueLimit,
+  })
   const plans = runner.plans
   const egress = (env: E): PrivateBinding =>
     plans ? plans.egress(env as E & Plans.Env) : options.egress(env)
@@ -651,11 +661,22 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             ? currentEpoch
             : Lease.take(this.metadata)
         const sessionId = this.sessionId(request.scope)
-        return { epoch, session_id: sessionId }
+        if (request.child) {
+          this.metadata.insert('child', request.child.info)
+          this.metadata.set('child_turn', request.child.turn)
+        }
+        const notices = this.metadata.get('child_notices')
+        if (notices !== undefined) this.metadata.delete('child_notices')
+        return { epoch, notices, session_id: sessionId }
       })
+      const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
       return {
         attached_hands: this.attachedHands(request.scope),
+        ...(child === undefined ? {} : { child }),
+        ...(leased.notices === undefined
+          ? {}
+          : { child_notices: JSON.parse(leased.notices) as Lease.ChildNotice[] }),
         epoch: leased.epoch,
         has_gates: this.hasRows('mws_gate'),
         has_legacy_log: this.hasRows('nanocode_log'),
@@ -701,6 +722,30 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.counts.rpcs++
       this.cancelled.add(request.request_id)
       return { cancelled: false, running: true }
+    }
+
+    async childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      this.metadata.transaction(() => {
+        const notices = JSON.parse(
+          this.metadata.get('child_notices') ?? '[]',
+        ) as Lease.ChildNotice[]
+        const kept = notices.filter(
+          (notice) =>
+            notice.session_id !== request.session_id || notice.request_id !== request.request_id,
+        )
+        this.metadata.set('child_notices', JSON.stringify([...kept, request]))
+      })
+      await this.writeAlarm(Date.now())
+      return { kind: 'stored' }
+    }
+
+    async childPending(): Promise<AppRunner.ChildPending | null> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const turn = this.metadata.get('child_turn')
+      return turn === undefined ? null : (JSON.parse(turn) as AppRunner.ChildPending)
     }
 
     async clearCancelled(request: {

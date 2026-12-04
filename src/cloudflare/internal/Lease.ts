@@ -9,6 +9,7 @@ export type AttachedHand = {
 }
 
 export type BeginRequest = {
+  child?: { info: string; turn: string } | undefined
   reuse_epoch?: number | undefined
   scope: string
 }
@@ -16,6 +17,8 @@ export type BeginRequest = {
 export type Begun =
   | {
       attached_hands?: AttachedHand[] | undefined
+      child?: string | undefined
+      child_notices?: ChildNotice[] | undefined
       epoch: number
       has_gates?: boolean | undefined
       has_legacy_log?: boolean | undefined
@@ -41,6 +44,12 @@ export type CancelRequest = {
 export type CancelResult = {
   cancelled: boolean
   running: boolean
+}
+
+export type ChildNotice = {
+  request_id: string
+  session_id: string
+  turn: Contracts.ChildTurn
 }
 
 export type DeliverEventsRequest = {

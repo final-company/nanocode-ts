@@ -47,6 +47,8 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Stale | { kind: 'acked' }>
   begin(request: Lease.BeginRequest): Promise<Lease.Begun>
   cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult>
+  childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }>
+  childPending(): Promise<ChildPending | null>
   clearCancelled(request: {
     epoch: number
     request_id: string
@@ -114,6 +116,12 @@ export type AgentSessionStub = RemoteSql.Stub & {
   subagentDirectory(request: { scope: string }): Promise<string | null>
 }
 
+export type ChildPending = {
+  instruction_revision: number | null
+  prompt: string
+  request_id: string
+}
+
 export type SessionParams = {
   account: string
   descriptor: App.SessionDescriptor
@@ -174,6 +182,22 @@ type ActiveDrive = {
   steer: (steer: Lease.PendingSteer) => Promise<void>
 }
 
+type ChildRequest = {
+  id: string
+  key: string
+  parentSessionId: string
+  prompt: string
+  requestId: string
+  revision: number | null
+  spec: Contracts.ChildOpen
+}
+
+type ChildRun = {
+  done: Promise<Contracts.ChildTurn>
+  started: Promise<Contracts.ChildStart>
+  turn: Contracts.ChildTurn | undefined
+}
+
 type HeldSpare = {
   expiresAt: number
   spare: Contracts.SpareSocket
@@ -183,6 +207,10 @@ type RunnerRef<E extends App.Env> = {
   abort: AbortController
   attachedHands: Lease.AttachedHand[]
   cancelled: Set<string>
+  child: SessionOptions.Child | undefined
+  childAlarm: boolean
+  childNotices: Lease.ChildNotice[]
+  childSpecs: Map<string, Contracts.ChildOpen>
   descriptor: App.SessionDescriptor
   env: E
   epoch: number
@@ -212,6 +240,37 @@ type WarmSession<E extends App.Env> = {
   sessionDate: string
   sessionId: string
   watched: boolean
+}
+
+function childEvents(events: readonly Contracts.LoggedEvent[]): unknown[] {
+  const forwarded: unknown[] = []
+  for (const entry of events) {
+    const event = (typeof entry.event === 'string' ? JSON.parse(entry.event) : entry.event) as {
+      payload?: unknown
+      type?: unknown
+    } | null
+    if (!entry.seq || typeof event?.type !== 'string' || event.type.endsWith('.delta')) continue
+    forwarded.push({ payload: event.payload ?? null, type: event.type })
+  }
+  return forwarded
+}
+
+function childTurn(report: Contracts.TurnReport): Contracts.ChildTurn {
+  if (report.status === 'completed') {
+    const ok = report.ok as { message?: unknown; usage?: unknown } | undefined
+    return {
+      final_message: String(ok?.message ?? ''),
+      status: 'completed',
+      turn_id: null,
+      usage: ok?.usage ?? null,
+    }
+  }
+  if (report.status === 'cancelled') return { status: 'cancelled' }
+  return { detail: String(report.error ?? report.status), status: 'failed' }
+}
+
+function failure(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function handName(value: unknown): value is string {
@@ -483,6 +542,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   const offered: readonly Contracts.Payer[] =
     app.payers ?? (plans || app.subscription ? ['deployment', 'plan'] : ['deployment'])
   const warm = new Map<string, WarmSession<E>>()
+  const childRuns = new Map<string, ChildRun>()
   const driving = new Map<string, ActiveDrive>()
   const resuming = new Set<string>()
   const spares = new Map<string, HeldSpare[]>()
@@ -511,6 +571,209 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
   function warmKey(account: string, name: string, scope: string): string {
     return `${account}\0${name}\0${scope}`
+  }
+
+  function childName(ref: RunnerRef<E>, id: string): string {
+    return `${ref.descriptor.session_name}/child/${id}`
+  }
+
+  function childKey(ref: RunnerRef<E>, id: string): string {
+    return warmKey(ref.descriptor.account_id, childName(ref, id), ref.scope)
+  }
+
+  function childStub(ref: RunnerRef<E>, id: string): Promise<AgentSessionStub> {
+    return options.session(ref.env, {
+      account: ref.descriptor.account_id,
+      name: childName(ref, id),
+    })
+  }
+
+  function parentKey(child: SessionOptions.Child, scope: string): string {
+    const parent = JSON.parse(child.parent) as { account_id: string; session_name: string }
+    return warmKey(parent.account_id, parent.session_name, scope)
+  }
+
+  async function childProvider(ref: RunnerRef<E>, model: string): Promise<Contracts.ModelProvider> {
+    const parent = warm.get(
+      warmKey(ref.descriptor.account_id, ref.descriptor.session_name, ref.scope),
+    )
+    const catalog = await parent?.runtime.modelCatalog().catch(() => undefined)
+    return (
+      catalog?.harnesses.find((harness) => harness.models.some((entry) => entry.id === model))
+        ?.id ??
+      ref.descriptor.provider ??
+      'claude'
+    )
+  }
+
+  async function runChild(
+    ref: RunnerRef<E>,
+    start: ChildRequest,
+    settle: (turn: Contracts.ChildTurn) => Contracts.ChildTurn,
+  ): Promise<Contracts.ChildStart> {
+    const root = ref.descriptor
+    const scope = ref.scope
+    const env = ref.env
+    const key = childKey(ref, start.id)
+    const rootKey = warmKey(root.account_id, root.session_name, scope)
+    const stub = await childStub(ref, start.id)
+    if (!ref.childAlarm) {
+      ref.childAlarm = true
+      await ref.stub.setAlarm({
+        delay_ms: policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
+        epoch: ref.epoch,
+      })
+    }
+
+    const info: SessionOptions.Child = {
+      parent: JSON.stringify({ account_id: root.account_id, session_name: root.session_name }),
+      parent_session_id: start.parentSessionId,
+      spec: start.spec,
+    }
+    const turn: ChildPending = {
+      instruction_revision: start.revision,
+      prompt: start.prompt,
+      request_id: start.requestId,
+    }
+    const input: Record<string, unknown> = {
+      model: start.spec.model,
+      prompt: start.prompt,
+      provider: await childProvider(ref, start.spec.model),
+      request_id: start.requestId,
+      thinking: start.spec.thinking,
+      ...(root.claude_orchestration ? { claude_orchestration: root.claude_orchestration } : {}),
+      ...(root.codex_orchestration ? { codex_orchestration: root.codex_orchestration } : {}),
+      ...(root.payer ? { payer: root.payer } : {}),
+    }
+    const acquired = await acquireSession({
+      child: { info: JSON.stringify(info), turn: JSON.stringify(turn) },
+      descriptor: {
+        account_id: root.account_id,
+        ...(root.codex_subscription === undefined
+          ? {}
+          : { codex_subscription: root.codex_subscription }),
+        ...(root.grant === undefined ? {} : { grant: root.grant }),
+        recorded: true,
+        session_id: '',
+        session_name: childName(ref, start.id),
+        subscription: root.subscription,
+      },
+      env,
+      forceBegin: true,
+      input,
+      key,
+      scope,
+      stub,
+    })
+    if (acquired.error)
+      return {
+        detail: `remote child ${start.id} refused the turn: ${acquired.error.status} ${await acquired.error.text()}`,
+        status: 'failed',
+      }
+
+    const session = acquired.session!
+    const child = session.ref
+    let forwarding = Promise.resolve()
+    child.published = (events, bytes) => {
+      if (child.watched)
+        void stub
+          .deliverEvents({ epoch: session.epoch, published: events, published_bytes: bytes, scope })
+          .catch(() => undefined)
+      const forwarded = childEvents(events)
+      if (forwarded.length === 0) return
+      forwarding = forwarding
+        .then(() => warm.get(rootKey)?.runtime.children.events(start.id, forwarded))
+        .then(
+          () => undefined,
+          () => undefined,
+        )
+    }
+    child.live = (events) => {
+      if (child.watched)
+        void stub
+          .deliverEvents({ epoch: session.epoch, live: events, scope })
+          .catch(() => undefined)
+    }
+
+    const rejected = await session.runtime.admit(
+      start.requestId,
+      session.metadata.model_provider ?? null,
+      child.descriptor.provider ?? 'claude',
+    )
+    if (rejected)
+      return { detail: `remote child ${start.id} refused the turn: ${rejected}`, status: 'failed' }
+    const submitted = await session.runtime.submit(scope, {
+      ...(start.revision === null ? {} : { instruction_revision: start.revision }),
+      metadata: child.descriptor,
+      prompt: start.prompt,
+      request_id: start.requestId,
+    })
+    if (submitted.submitted === 'too_large' || submitted.submitted === 'conflict')
+      return {
+        detail: `remote child ${start.id} refused the turn: ${submitted.submitted}`,
+        status: 'failed',
+      }
+    if (!unfinishedStatuses.has(submitted.turn.report.status))
+      return childTurn(submitted.turn.report)
+
+    void driveToCompletion({
+      activeKey: key,
+      descriptor: child.descriptor,
+      ref: child,
+      remoteSql: session.remoteSql,
+      requestId: start.requestId,
+      runtime: session.runtime,
+      scope,
+      sessionId: session.sessionId,
+    }).then(
+      async (report) => {
+        await forwarding
+        const finished = settle(childTurn(report))
+        if (driving.has(rootKey)) return
+        const rootStub = await options.session(child.env, {
+          account: root.account_id,
+          name: root.session_name,
+        })
+        await rootStub
+          .childDone({ request_id: start.requestId, session_id: start.id, turn: finished })
+          .catch(() => undefined)
+      },
+      async (error: unknown) => {
+        await evict(key)
+        settle({ detail: failure(error), status: 'failed' })
+      },
+    )
+    return { status: 'running' }
+  }
+
+  function startChild(ref: RunnerRef<E>, start: ChildRequest): ChildRun {
+    let finish!: (turn: Contracts.ChildTurn) => void
+    const run: ChildRun = {
+      done: new Promise((resolve) => (finish = resolve)),
+      started: Promise.resolve({ status: 'running' }),
+      turn: undefined,
+    }
+    const settle = (turn: Contracts.ChildTurn) => {
+      run.turn ??= turn
+      finish(run.turn)
+      return run.turn
+    }
+    run.started = runChild(ref, start, settle).then((started) =>
+      started.status === 'running' ? started : settle(started),
+    )
+    run.started.catch(() => {
+      if (childRuns.get(start.key) === run) childRuns.delete(start.key)
+    })
+    childRuns.set(start.key, run)
+    return run
+  }
+
+  async function releaseChildAlarm(ref: RunnerRef<E>): Promise<void> {
+    if (!ref.childAlarm) return
+    const prefix = `${ref.descriptor.account_id}\0${ref.descriptor.session_name}/child/`
+    for (const [key, run] of childRuns) if (key.startsWith(prefix) && !run.turn) return
+    ref.childAlarm = false
+    await ref.stub.setAlarm({ delay_ms: null, epoch: ref.epoch }).catch(() => undefined)
   }
 
   async function evict(key: string): Promise<void> {
@@ -717,12 +980,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const { descriptor, env, ref, scope, sessionId, sql } = openOptions
     const provider = descriptor.provider ?? 'claude'
     const model = descriptor.model ?? defaultModel(env, provider)
+    const parent = ref.child
+      ? (JSON.parse(ref.child.parent) as { account_id: string; session_name: string })
+      : undefined
     const authority: App.SessionAuthority = {
       account_id: descriptor.account_id,
       ...(descriptor.executor_id ? { executor_id: descriptor.executor_id } : {}),
-      session_id: sessionId,
-      session_name: descriptor.session_name,
+      session_id: ref.child ? ref.child.parent_session_id : sessionId,
+      session_name: parent ? parent.session_name : descriptor.session_name,
     }
+    const parentRuntime = () =>
+      ref.child ? warm.get(parentKey(ref.child, ref.scope))?.runtime : undefined
     const both = app.harnesses === 'both' && (provider === 'claude' || provider === 'codex')
     const other: 'claude' | 'codex' = provider === 'codex' ? 'claude' : 'codex'
     const limits = await app.limits?.({ authority, model, provider }, env)
@@ -824,16 +1092,77 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         )
       },
       children: {
-        close() {},
-        open() {},
-        async post() {
-          return json({ error: 'remote subagents are not supported on this route' }, 501)
+        async cancel(id, requestId) {
+          const active = driving.get(childKey(ref, id))
+          if (active && active.requestId === requestId) {
+            active.cancelled.add(requestId)
+            active.abort.abort(new Error('turn cancelled'))
+          }
+          await (await childStub(ref, id)).cancelTurn({ request_id: requestId, scope: ref.scope })
         },
-        async run() {
-          throw new Error('remote subagents are not supported on this route')
+        async close(id) {
+          ref.childSpecs.delete(id)
+          const key = childKey(ref, id)
+          if (!driving.has(key)) await evict(key)
         },
-        async wait() {
-          throw new Error('remote subagents are not supported on this route')
+        open(spec) {
+          ref.childSpecs.set(spec.session_id, spec)
+        },
+        async pending(id) {
+          return (await childStub(ref, id)).childPending()
+        },
+        async run(id, requestId, prompt, revision) {
+          const notice = ref.childNotices.find(
+            (entry) => entry.session_id === id && entry.request_id === requestId,
+          )
+          if (notice) {
+            ref.childNotices = ref.childNotices.filter((entry) => entry !== notice)
+            return notice.turn
+          }
+          const key = `${childKey(ref, id)}\0${requestId}`
+          const spec = ref.childSpecs.get(id)
+          const run =
+            childRuns.get(key) ??
+            (spec &&
+              startChild(ref, {
+                id,
+                key,
+                parentSessionId: sessionId,
+                prompt,
+                requestId,
+                revision,
+                spec,
+              }))
+          if (!run) return { detail: `remote child ${id} is not open`, status: 'failed' }
+          const started = await run.started
+          if (!run.turn) return started
+          childRuns.delete(key)
+          return run.turn
+        },
+        async steer(id, requestId, steerId, prompt) {
+          const active = driving.get(childKey(ref, id))
+          if (!active || active.requestId !== requestId) return false
+          const steer = steerId ?? crypto.randomUUID()
+          const queued = await (
+            await childStub(ref, id)
+          ).enqueueSteer({ prompt, request_id: steer, scope: ref.scope })
+          if (!queued.accepted || queued.id === undefined) return queued.accepted
+          await active.steer({
+            created_at: Date.now(),
+            id: queued.id,
+            prompt,
+            request_id: steer,
+            scope: ref.scope,
+          })
+          return true
+        },
+        async wait(id, requestId) {
+          const key = `${childKey(ref, id)}\0${requestId}`
+          const run = childRuns.get(key)
+          if (!run) throw new Error(`remote child ${id} runs no turn ${requestId}`)
+          const turn = await run.done
+          childRuns.delete(key)
+          return turn
         },
       },
       count() {},
@@ -890,10 +1219,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       },
       modelStarted() {},
       parent: {
-        async post() {
-          return json({ error: 'no parent session' }, 404)
+        async subagent() {
+          const runtime = parentRuntime()
+          return runtime && ref.child ? runtime.children.subagent(ref.child.spec.session_id) : null
         },
-        take: () => undefined,
+        async tool(name, input, context) {
+          const runtime = parentRuntime()
+          if (!runtime || !ref.child) throw new Error('parent session is not open')
+          return runtime.children.tool(ref.child.spec.session_id, name, input, context)
+        },
       },
       sleep: undefined,
       spares: {
@@ -948,7 +1282,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       app,
       attached: openOptions.attachedHands,
       both,
-      child: undefined,
+      child: ref.child,
       codexEndpoint,
       date: () => openOptions.sessionDate,
       enabled,
@@ -968,7 +1302,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const rtOptions = SessionOptions.runtime(descriptor, {
       app,
       authority,
-      child: undefined,
+      child: ref.child,
       codexEndpoint,
       env,
       fetch: cellFetch,
@@ -1180,6 +1514,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await ref.stub.ackSteers({ epoch: ref.epoch, ids: acked }).catch(() => undefined)
       }
 
+      await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
       void remoteSql
@@ -1352,6 +1687,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function acquireSession(acquireOptions: {
+    child?: Lease.BeginRequest['child']
     descriptor: App.SessionDescriptor
     env: E
     forceBegin?: boolean | undefined
@@ -1419,6 +1755,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const begun = await stub.begin({
+      ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
       ...(existing ? { reuse_epoch: existing.epoch } : {}),
       scope,
     })
@@ -1497,6 +1834,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing.ref.descriptor = descriptor
       existing.ref.env = env
       existing.ref.stub = stub
+      if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
       if (begun.sideband) applySideband(existing.ref, begun.sideband)
       if (begun.pending_turns?.length)
         await runQueued({
@@ -1520,6 +1858,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       abort: new AbortController(),
       attachedHands,
       cancelled: new Set(begun.sideband?.cancelled ?? []),
+      child:
+        begun.child === undefined ? undefined : (JSON.parse(begun.child) as SessionOptions.Child),
+      childAlarm: false,
+      childNotices: [...(begun.child_notices ?? [])],
+      childSpecs: new Map(),
       descriptor,
       env,
       epoch: begun.epoch,
@@ -2052,6 +2395,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       abort: new AbortController(),
       attachedHands: meta.attached_hands,
       cancelled: new Set(),
+      child: undefined,
+      childAlarm: false,
+      childNotices: [],
+      childSpecs: new Map(),
       descriptor: readDescriptor,
       env,
       epoch: 0,
@@ -2639,6 +2986,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 export declare namespace create {
   type Options<E extends App.Env> = {
     app: App.create.Options<E>
+    session(env: E, target: { account: string; name: string }): Promise<AgentSessionStub>
     valueLimit: number
   }
 

@@ -14,15 +14,19 @@ export type Host = {
   blocked(): boolean
   chaos(name: string): void
   children: {
-    close(id: string): void
+    cancel(id: string, requestId: string): Promise<void>
+    close(id: string): Promise<void>
     open(spec: Contracts.ChildOpen): void
-    post(id: string, action: string, body: unknown): Promise<Response>
+    pending(
+      id: string,
+    ): Promise<{ instruction_revision: number | null; prompt: string; request_id: string } | null>
     run(
       id: string,
       requestId: string,
       prompt: string,
       revision: number | null,
     ): Promise<Contracts.ChildStart>
+    steer(id: string, requestId: string, steerId: string | null, prompt: string): Promise<boolean>
     wait(id: string, requestId: string): Promise<Contracts.ChildTurn>
   }
   count(name: 'host_tool_calls' | 'model_dispatches'): void
@@ -48,8 +52,8 @@ export type Host = {
   ): Promise<Response>
   modelStarted(): void
   parent: {
-    post(action: string, body: unknown): Promise<Response>
-    take(): Contracts.Subagent | undefined
+    subagent(): Promise<Contracts.Subagent | null>
+    tool(name: string, input: unknown, context: unknown): Promise<unknown>
   }
   sleep: ((milliseconds: number, signal: AbortSignal) => Promise<void>) | undefined
   spares: {
@@ -356,49 +360,17 @@ export function runtime<E extends App.Env>(
             open: async (spec: Contracts.ChildOpen) => {
               host.children.open(spec)
             },
-            pending: async (id: string) => {
-              const response = await host.children.post(id, 'child_pending', {})
-              if (!response.ok) throw new Error(await response.text())
-              return (
-                (await response.json()) as {
-                  pending: {
-                    request_id: string
-                    prompt: string
-                    instruction_revision: number | null
-                  } | null
-                }
-              ).pending
-            },
+            pending: (id: string) => host.children.pending(id),
             run: (id: string, requestId: string, prompt: string, revision: number | null) =>
               host.children.run(id, requestId, prompt, revision),
-            steer: async (
-              id: string,
-              requestId: string,
-              steerId: string | null,
-              prompt: string,
-              revision: number | null,
-            ) => {
-              const response = await host.children.post(id, 'child_steer', {
-                request_id: requestId,
-                id: steerId,
-                prompt,
-                instruction_revision: revision,
-              })
-              return (
-                response.ok && ((await response.json()) as { steered?: boolean }).steered === true
-              )
-            },
+            steer: (id: string, requestId: string, steerId: string | null, prompt: string) =>
+              host.children.steer(id, requestId, steerId, prompt),
             cancel: async (id: string, requestId: string | null) => {
               if (requestId === null)
                 throw new Error('a remote child cancels only an identified turn')
-              const response = await host.children.post(id, 'child_cancel', {
-                request_id: requestId,
-              })
-              if (!response.ok) throw new Error(await response.text())
+              await host.children.cancel(id, requestId)
             },
-            close: async (id: string) => {
-              host.children.close(id)
-            },
+            close: (id: string) => host.children.close(id),
             wait: (id: string, requestId: string) => host.children.wait(id, requestId),
           },
         }
@@ -411,25 +383,9 @@ export function runtime<E extends App.Env>(
               (context as { session_id?: string } | null)?.session_id !== child.spec.session_id
             )
               throw new Error('only the coordinator session reports to its parent')
-            const response = await host.parent.post('child_tool', {
-              session_id: child.spec.session_id,
-              name: name === parentSubmit ? 'submit_result' : name,
-              input,
-              context,
-            })
-            const body = (await response.json()) as { output?: unknown; error?: string }
-            if (!response.ok) throw new Error(body.error ?? String(response.status))
-            return body.output
+            return host.parent.tool(name === parentSubmit ? 'submit_result' : name, input, context)
           },
-          childSubagent: async () => {
-            const record = host.parent.take()
-            if (record) return record
-            const response = await host.parent.post('child_subagent', {
-              session_id: child.spec.session_id,
-            })
-            if (!response.ok) throw new Error(await response.text())
-            return ((await response.json()) as { subagent: Contracts.Subagent | null }).subagent
-          },
+          childSubagent: () => host.parent.subagent(),
         }
       : {}),
     tools: app.tools && {

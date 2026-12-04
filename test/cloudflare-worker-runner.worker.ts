@@ -10,8 +10,11 @@ import * as WorkerRunner from '../src/cloudflare/internal/WorkerRunner.ts'
 
 type Env = App.Env & {
   ACCESS_TOKEN: string
+  CHILD_DELAY_MS?: string
   GATE_STORE: DurableObjectNamespace<GateStore.Store>
+  LOG_URL?: string
   MODEL_DELAY_FIXED_MS?: string
+  REMOTE_CHILDREN?: string
   SUBSCRIBED?: string
 }
 
@@ -129,6 +132,195 @@ async function fakeModel(
     ],
     ['message_stop', { type: 'message_stop' }],
   ])
+}
+
+type Block = { content?: unknown; id?: string; input?: unknown; name?: string; type?: string }
+
+function blocks(message: { content: unknown }): Block[] {
+  return Array.isArray(message.content) ? (message.content as Block[]) : []
+}
+
+async function record(env: Env, entry: Record<string, unknown>): Promise<void> {
+  if (env.LOG_URL)
+    await (await fetch(env.LOG_URL, { body: JSON.stringify(entry), method: 'POST' })).body?.cancel()
+}
+
+async function childrenModel(
+  request: Request,
+  env: Env,
+  forwarded?: App.ModelDispatch | App.SocketDispatch,
+): Promise<Response> {
+  const url = new URL(request.url)
+  if (url.pathname === '/warm' || url.pathname === '/prime')
+    return new Response(null, { status: 204 })
+  if (url.pathname === '/metrics') return Response.json({ ok: true })
+  const body = (await request.json()) as {
+    messages?: { content: unknown; role: string }[]
+    model?: string
+  }
+  const messages = body.messages ?? []
+  const prompt = textOf(messages.find((message) => message.role === 'user')?.content)
+  const uses = messages.flatMap((message) =>
+    message.role === 'assistant'
+      ? blocks(message).filter((block) => block.type === 'tool_use')
+      : [],
+  )
+  const child = /child task (\d+)/.exec(prompt)?.[1]
+  const who = child ? 'child-' + child : 'root'
+
+  const step = ((): { input?: unknown; name?: string; phase: string; text?: string } => {
+    if (child) {
+      if (uses.length === 0) return { input: { key: who }, name: 'Lookup', phase: 'lookup' }
+      if (!uses.some((use) => use.name === 'submit_result'))
+        return {
+          input: { output: 'child-result-' + child },
+          name: 'submit_result',
+          phase: 'submit',
+        }
+      return { phase: 'final', text: 'child done ' + child }
+    }
+    if (!prompt.includes('SPAWN3')) return { phase: 'reply', text: 'reply:' + prompt.slice(0, 64) }
+    const spawned = uses.filter((use) => use.name === 'spawn_agent').length
+    if (spawned < 3)
+      return {
+        input: { role: 'worker', task: 'USE_TOOL child task ' + (spawned + 1) },
+        name: 'spawn_agent',
+        phase: 'spawn',
+      }
+    const history = JSON.stringify(messages)
+    if ([1, 2, 3].some((k) => !history.includes('child-result-' + k)))
+      return { input: { key: 'root-poll' }, name: 'Lookup', phase: 'poll' }
+    return { phase: 'final', text: 'root done' }
+  })()
+
+  await record(env, {
+    kind: 'model',
+    messages: JSON.stringify(messages),
+    phase: step.phase,
+    subagent: (forwarded as App.ModelDispatch | undefined)?.subagent ?? null,
+    who,
+  })
+  if (step.phase === 'submit') await sleep(Number(env.CHILD_DELAY_MS ?? '0'))
+  if (step.phase === 'poll') await sleep(100)
+
+  modelSeq++
+  const block: [unknown, unknown] = step.name
+    ? [
+        { id: 'toolu_' + modelSeq, input: {}, name: step.name, type: 'tool_use' },
+        { partial_json: JSON.stringify(step.input), type: 'input_json_delta' },
+      ]
+    : [
+        { text: '', type: 'text' },
+        { text: step.text, type: 'text_delta' },
+      ]
+  return sse([
+    [
+      'message_start',
+      {
+        message: {
+          content: [],
+          id: 'msg_' + modelSeq,
+          model: body.model ?? 'claude-haiku-5-5',
+          role: 'assistant',
+          stop_reason: null,
+          stop_sequence: null,
+          type: 'message',
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+        type: 'message_start',
+      },
+    ],
+    ['content_block_start', { content_block: block[0], index: 0, type: 'content_block_start' }],
+    ['content_block_delta', { delta: block[1], index: 0, type: 'content_block_delta' }],
+    ['content_block_stop', { index: 0, type: 'content_block_stop' }],
+    [
+      'message_delta',
+      {
+        delta: { stop_reason: step.name ? 'tool_use' : 'end_turn', stop_sequence: null },
+        type: 'message_delta',
+        usage: { output_tokens: 4 },
+      },
+    ],
+    ['message_stop', { type: 'message_stop' }],
+  ])
+}
+
+export const children = App.create<Env>({
+  authenticate: (request, env) =>
+    Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
+  egress: (env) =>
+    Forward.create({ fetch: (request, dispatch) => childrenModel(request, env, dispatch) }),
+  hands: 'attached',
+  remoteSubagents: true,
+  subagents: true,
+  tools: {
+    call: async (call, env) => {
+      await record(env, {
+        input: call.input,
+        kind: 'tool',
+        name: call.name,
+        session: call.authority.session_name,
+        session_id: (call.context as { session_id?: unknown } | null)?.session_id ?? null,
+      })
+      return 'value-of-' + String((call.input as { key?: unknown } | null)?.key)
+    },
+    definitions: [
+      {
+        description: 'Looks up a key.',
+        effect: 'idempotent',
+        name: 'Lookup',
+        parameters: {
+          properties: { key: { type: 'string' } },
+          required: ['key'],
+          type: 'object',
+        },
+      },
+    ],
+  },
+  workspace: false,
+})
+
+export class ChildrenSession extends children.AgentSession {
+  private readonly objectEnv: Env
+  private readonly objectState: DurableObjectState
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    this.objectEnv = env
+    this.objectState = ctx
+  }
+
+  override async begin(request: Parameters<typeof children.AgentSession.prototype.begin>[0]) {
+    if (request.child)
+      await record(this.objectEnv, {
+        kind: 'child',
+        session_id: (JSON.parse(request.child.info) as { spec: { session_id: string } }).spec
+          .session_id,
+        turn: JSON.parse(request.child.turn) as unknown,
+      })
+    return super.begin(request)
+  }
+
+  async testInspect(): Promise<{
+    metadata: Record<string, string>
+    tables: Record<string, number>
+  }> {
+    const sql = this.objectState.storage.sql
+    const tables: Record<string, number> = {}
+    for (const row of sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'")
+      .toArray())
+      if (!row.name.startsWith('_cf_'))
+        tables[row.name] = Number(
+          sql.exec<{ n: number }>('SELECT count(*) AS n FROM "' + row.name + '"').one().n,
+        )
+    const metadata: Record<string, string> = {}
+    for (const row of sql
+      .exec<{ key: string; value: string }>('SELECT key, value FROM metadata')
+      .toArray())
+      metadata[row.key] = row.value
+    return { metadata, tables }
+  }
 }
 
 export const nanocode = App.create<Env>({
@@ -335,6 +527,14 @@ export default {
         'write',
       )
       return Response.json({ ok: true, session_id: begun.session_id })
+    }
+
+    if (url.pathname === '/test/child-inspect') {
+      const name = url.searchParams.get('session') ?? ''
+      const stub = env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify(['acct', name])))
+      return Response.json(
+        await (stub as unknown as DurableObjectStub<ChildrenSession>).testInspect(),
+      )
     }
 
     if (url.pathname === '/test/exec' && request.method === 'POST') {
@@ -570,6 +770,7 @@ export default {
       return Response.json({ killed, next, retried })
     }
 
+    if (env.REMOTE_CHILDREN === '1') return children.fetch(request, env, ctx)
     return nanocode.fetch(request, env, ctx)
   },
 } satisfies ExportedHandler<Env>
