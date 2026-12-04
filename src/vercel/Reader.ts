@@ -8,6 +8,11 @@ import * as Wasm from './Wasm.ts'
 
 export type Reader = {
   close(): Promise<void>
+  page(
+    after: number,
+    limit: number,
+    options?: string | Contracts.LogPageOptions,
+  ): Promise<Contracts.LogPage>
   turn(request_id: string): Promise<Contracts.TurnView | null>
 }
 
@@ -40,10 +45,20 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
         thinking: session.thinking,
         max_tokens: session.max_tokens,
         service_tier: session.service_tier,
-        code_mode: false,
+        ...(session.code_mode === false ? { code_mode: false } : {}),
+        ...(session.log_query ? { log_query: true } : {}),
         subscription: false,
         endpoint: Gateway.endpoint(session.provider),
-        tools: [],
+        tools: (session.tools ?? []).map((name) => ({
+          description: '',
+          name,
+          parameters: { properties: {}, type: 'object' },
+        })),
+        ...(session.web_search === false ? { web_search: false } : {}),
+        ...(session.workspace ? { workspace: session.workspace } : {}),
+        ...(session.workspace && session.workspace_tools
+          ? { workspace_tools: session.workspace_tools }
+          : {}),
       },
       {
         dispatch: () => Promise.reject(new Error('a session reader sends no model requests')),
@@ -63,7 +78,27 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
       await runtime.dispose()
       journal.close()
     },
-    turn: (request_id) => runtime.turn(Harness.scope, request_id),
+    page: (after, limit, pageOptions) => runtime.page(Harness.scope, after, limit, pageOptions),
+    async turn(request_id) {
+      const view = await runtime.turn(Harness.scope, request_id)
+      if (!view || view.report.status !== 'completed' || view.report.ok !== undefined) return view
+
+      let message: string | undefined
+      for (let after = 0; ; ) {
+        const chunk = await runtime.page(Harness.scope, after, 1000, request_id)
+        for (const entry of chunk.events) {
+          const inner = (
+            entry.event as { event?: { payload?: { text?: unknown }; type?: unknown } }
+          ).event
+          if (inner?.type === 'assistant.message' && typeof inner.payload?.text === 'string')
+            message = inner.payload.text
+        }
+        if (!chunk.has_more || chunk.next_cursor <= after) break
+        after = chunk.next_cursor
+      }
+      if (message === undefined) return view
+      return { ...view, report: { ...view.report, ok: { message } } }
+    },
   }
 }
 

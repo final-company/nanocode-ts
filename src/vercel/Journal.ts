@@ -1283,7 +1283,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
         rows = sql.run(statements, access)
         wrote = sql.version() !== before
       } catch (error) {
-        if (access === 'read' && !flushing && queue.length === 0) throw error
+        if (access === 'read' && !flushing && uncoalesced === 0) throw error
         return Promise.reject(error)
       }
 

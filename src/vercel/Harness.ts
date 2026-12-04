@@ -261,14 +261,22 @@ export type SubagentCommand =
 export type SubagentOutcome = { error: string } | { ok: unknown }
 
 export type Session = {
-  session_id: string
-  provider: Contracts.ModelProvider
-  model?: string
-  thinking?: Contracts.Thinking
-  max_tokens?: number
-  service_tier?: Contracts.ServiceTier
-  payer?: Contracts.Payer
+  code_mode?: boolean
   gates?: { retained_turns: number }
+  log_query?: boolean
+  max_tokens?: number
+  model?: string
+  payer?: Contracts.Payer
+  provider: Contracts.ModelProvider
+  service_tier?: Contracts.ServiceTier
+  session_id: string
+  thinking?: Contracts.Thinking
+  tools?: readonly string[]
+  web_search?: boolean
+  workspace?: string
+  workspace_tools?:
+    | Contracts.WorkspaceTools
+    | Partial<Record<Contracts.ToolProvider, Contracts.WorkspaceTools>>
 }
 
 export type Rotate = {
@@ -375,6 +383,7 @@ export function create(options: create.Options = {}): create.ReturnType {
     warm: Warm | undefined,
     settled: () => Promise<void>,
     rotating: Rotating = { due: () => false, key: rotateKey },
+    workspaceSetup: { active: boolean } = { active: false },
   ): Promise<Warm | undefined> {
     const opening = performance.now()
     const channel = (ctx.config as { hand?: unknown } | undefined)?.hand
@@ -492,18 +501,26 @@ export function create(options: create.Options = {}): create.ReturnType {
             ...(githubToken ? { token: () => githubToken(ctx.runId) } : {}),
           }),
         })
+    const workspaceOptions = options.workspace === false ? undefined : options.workspace
     const shell =
       !workspace || !files || options.workspace === false
         ? undefined
-        : await workspace[0].create({
-            fs: files,
-            cwd: options.workspace?.cwd ?? '/workspace',
-            python: options.workspace?.python ?? {},
-            ...(options.workspace?.files ? { files: options.workspace.files } : {}),
-            ...(options.workspace?.github ? { github: options.workspace.github } : {}),
-            ...(options.workspace?.psh ? { psh: options.workspace.psh } : {}),
-            ...(configuredFetch ? { fetch: cellFetch } : {}),
-          })
+        : await (async () => {
+            workspaceSetup.active = true
+            try {
+              return await workspace[0].create({
+                fs: files,
+                cwd: workspaceOptions?.cwd ?? '/workspace',
+                python: workspaceOptions?.python ?? {},
+                ...(workspaceOptions?.files ? { files: workspaceOptions.files } : {}),
+                ...(workspaceOptions?.github ? { github: workspaceOptions.github } : {}),
+                ...(workspaceOptions?.psh ? { psh: workspaceOptions.psh } : {}),
+                ...(configuredFetch ? { fetch: cellFetch } : {}),
+              })
+            } finally {
+              workspaceSetup.active = false
+            }
+          })()
     const mcpServers = options.mcp?.servers ?? []
     const mcpFetch =
       options.mcp?.fetch?.(ctx.runId) ??
@@ -801,6 +818,10 @@ export function create(options: create.Options = {}): create.ReturnType {
           published: () => undefined,
         },
       )
+      const agentWorkspace =
+        session.workspace ??
+        (options.workspace === false ? undefined : (options.workspace?.cwd ?? '/workspace'))
+      const agentWorkspaceTools = session.workspace_tools ?? options.workspaceTools
       try {
         await runtime.open(
           {
@@ -813,11 +834,17 @@ export function create(options: create.Options = {}): create.ReturnType {
             service_tier: session.service_tier,
             subagents: options.subagents,
             ...(options.gateLog?.durableSubagents ? { subagent_facts: 'list' } : {}),
-            ...(options.codeMode === false ? { code_mode: false } : {}),
+            ...((session.code_mode ?? options.codeMode) === false ? { code_mode: false } : {}),
             subscription: false,
             endpoint: options.endpoint ?? Gateway.endpoint(session.provider),
             gateway,
+            ...((session.log_query ?? options.logQuery) ? { log_query: true } : {}),
             tools: definitions,
+            ...((session.web_search ?? options.webSearch) === false ? { web_search: false } : {}),
+            ...(agentWorkspace ? { workspace: agentWorkspace } : {}),
+            ...(agentWorkspace && agentWorkspaceTools
+              ? { workspace_tools: agentWorkspaceTools }
+              : {}),
           },
           {
             dispatch: () => Promise.reject(new Error('a subagent listing sends no model requests')),
@@ -913,8 +940,10 @@ export function create(options: create.Options = {}): create.ReturnType {
         return { gates: { retained_turns: gateLog.retainedTurns }, migrating: true }
       })()
       await Journal.load(ctx.world, ctx.state())
+      const workspaceSetup = { active: false }
       const journal = Journal.create(ctx, {
-        coalesce: setupWrite,
+        coalesce: (transaction) =>
+          setupWrite(transaction) || (workspaceSetup.active && transaction.kind === 'store'),
         fold: true,
         places: gateWrite,
         ...(layout.migrating ? { deferred: true } : {}),
@@ -969,6 +998,8 @@ export function create(options: create.Options = {}): create.ReturnType {
       try {
         const derived =
           recordedSession(ctx.state()) || rotated ? undefined : runSessionUuid(ctx.runId)
+        const sessionWorkspace =
+          options.workspace === false ? undefined : (options.workspace?.cwd ?? '/workspace')
         const chosenSession: Session = rotated?.session ?? {
           session_id: derived ?? Contracts.sessionUuid(),
           provider,
@@ -977,6 +1008,14 @@ export function create(options: create.Options = {}): create.ReturnType {
           ...(max_tokens ? { max_tokens } : {}),
           ...(service_tier ? { service_tier } : {}),
           ...(payer ? { payer } : {}),
+          ...(options.codeMode === false ? { code_mode: false } : {}),
+          ...(options.logQuery ? { log_query: true } : {}),
+          ...(definitions.length ? { tools: definitions.map((tool) => tool.name) } : {}),
+          ...(options.webSearch === false ? { web_search: false } : {}),
+          ...(sessionWorkspace ? { workspace: sessionWorkspace } : {}),
+          ...(sessionWorkspace && options.workspaceTools
+            ? { workspace_tools: options.workspaceTools }
+            : {}),
           gates: layout.gates,
         }
         const recording = ctx.effect(
@@ -1040,6 +1079,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           reusable,
           settled,
           rotating,
+          workspaceSetup,
         )
         rotatingDispose = rotating.dispose
         await recorded
