@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto'
 import * as zlib from 'node:zlib'
 import { type DriveContext, Fatal, Restart, type SessionState } from 'durable-harness'
 import type * as Contracts from '../Contracts.ts'
+import * as Base91 from './internal/Base91.ts'
 import * as LocalSql from './internal/LocalSql.ts'
 
 export const sqlStep = 'nanocode.sql'
@@ -33,6 +34,8 @@ type Carried = { bytes: number; digest: string; run: string }
 
 type Packed = { transactions: Transaction[]; sizes: number[] }
 
+const baseBrotliQuality = 6
+
 const brotliQuality = 3
 
 const compressThreshold = 96
@@ -62,13 +65,6 @@ const baseTemplateRowSql = 'INSERT INTO "mws_template" ("digest", "body") VALUES
 const unsignedInt = /^\d+$/
 
 const maxU64 = 0xffffffffffffffffn
-
-const base91 = Array.from({ length: 94 }, (_, n) => String.fromCharCode(33 + n))
-  .filter((char) => char !== '"' && char !== '<' && char !== '\\')
-  .join('')
-
-const base91Values = new Int16Array(128).fill(-1)
-for (let n = 0; n < base91.length; n++) base91Values[base91.charCodeAt(n)] = n
 
 type Committed = { writer: string } | string
 
@@ -197,35 +193,6 @@ function weight(transaction: Transaction | undefined): number {
               ? value.length
               : 8
   return bytes
-}
-
-function pack(transactions: Transaction[]): Uint8Array {
-  const blobs: Uint8Array[] = []
-  const encoded = transactions.map((transaction) => ({
-    ...transaction,
-    statements: transaction.statements.map((statement) =>
-      statement.map((value) => {
-        if (value instanceof ArrayBuffer) return { $b: blobs.push(new Uint8Array(value)) - 1 }
-        if (typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0)))
-          return { $n: String(value) }
-        return value
-      }),
-    ),
-  }))
-  const header = Buffer.from(
-    JSON.stringify({ transactions: encoded, sizes: blobs.map((blob) => blob.length) }),
-  )
-  const length = Buffer.alloc(4)
-  length.writeUInt32LE(header.length)
-  const raw = Buffer.concat([length, header, ...blobs])
-  return new Uint8Array(
-    zlib.brotliCompressSync(raw, {
-      params: {
-        [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality,
-        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-      },
-    }),
-  )
 }
 
 function unpack(packed: Uint8Array): Transaction[] {
@@ -463,6 +430,7 @@ function packCompact(transactions: Transaction[]): Uint8Array {
   putVarInt(countHeader, transactions.length)
   parts.push(Uint8Array.from(countHeader))
   let compressible = 0
+  let hasBaseRows = false
 
   for (const transaction of transactions) {
     const access = transaction.access ?? 'write'
@@ -486,7 +454,8 @@ function packCompact(transactions: Transaction[]): Uint8Array {
       access === 'write' &&
       transaction.kind === 'log' &&
       (transaction.operation === 'mws_put_template' ||
-        transaction.operation === 'mws_put_record') &&
+        transaction.operation === 'mws_put_record' ||
+        transaction.operation === 'mws_put_snapshot') &&
       transaction.statements.length === 1 &&
       first &&
       first.length === 3 &&
@@ -514,6 +483,7 @@ function packCompact(transactions: Transaction[]): Uint8Array {
       continue
     }
     if (access === 'write' && transaction.kind === 'log' && transaction.operation === 'base.rows') {
+      hasBaseRows = true
       const header: number[] = [5]
       putVarInt(header, transaction.statements.length)
       parts.push(Uint8Array.from(header))
@@ -584,12 +554,12 @@ function packCompact(transactions: Transaction[]): Uint8Array {
 
   const raw = Buffer.concat(parts)
   if (
-    compressible >= compressThreshold &&
-    (raw.length <= 65_536 || compressible * 4 >= raw.length)
+    hasBaseRows ||
+    (compressible >= compressThreshold && (raw.length <= 65_536 || compressible * 4 >= raw.length))
   ) {
     const compressed = zlib.brotliCompressSync(raw, {
       params: {
-        [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality,
+        [zlib.constants.BROTLI_PARAM_QUALITY]: hasBaseRows ? baseBrotliQuality : brotliQuality,
         [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
       },
     })
@@ -703,60 +673,14 @@ function unpackCompact(framed: Uint8Array): Transaction[] {
   return transactions
 }
 
-function encode91(data: Uint8Array): string {
-  const out = Buffer.allocUnsafe(Math.ceil((data.length * 16) / 13) + 2)
-  let bits = 0
-  let count = 0
-  let length = 0
-  for (const byte of data) {
-    bits |= byte << count
-    count += 8
-    if (count <= 13) continue
-    let value = bits & 8191
-    if (value > 88) {
-      bits >>= 13
-      count -= 13
-    } else {
-      value = bits & 16383
-      bits >>= 14
-      count -= 14
-    }
-    out[length++] = base91.charCodeAt(value % 91)
-    out[length++] = base91.charCodeAt((value / 91) | 0)
-  }
-  if (count) {
-    out[length++] = base91.charCodeAt(bits % 91)
-    if (count > 7 || bits > 90) out[length++] = base91.charCodeAt((bits / 91) | 0)
-  }
-  return out.toString('latin1', 0, length)
-}
-
 function decode91(text: string): Uint8Array {
-  const out = new Uint8Array(Math.ceil((text.length * 14) / 16))
-  let bits = 0
-  let count = 0
-  let length = 0
-  let value = -1
-  for (let n = 0; n < text.length; n++) {
-    const code = text.charCodeAt(n)
-    const digit = code < 128 ? base91Values[code]! : -1
-    if (digit < 0) throw new Fatal(`nanocode: a SQL batch holds a character outside base91 at ${n}`)
-    if (value < 0) {
-      value = digit
-      continue
-    }
-    value += digit * 91
-    bits |= value << count
-    count += (value & 8191) > 88 ? 13 : 14
-    do {
-      out[length++] = bits & 255
-      bits >>= 8
-      count -= 8
-    } while (count > 7)
-    value = -1
+  try {
+    return Base91.decode(text)
+  } catch (error) {
+    if (error instanceof Base91.InvalidCharacterError)
+      throw new Fatal(`nanocode: a SQL batch holds a character outside base91 at ${error.index}`)
+    throw error
   }
-  if (value >= 0) out[length++] = (bits | (value << count)) & 255
-  return out.subarray(0, length)
 }
 
 function decodeBatch(input: Batch): Transaction[] {
@@ -782,7 +706,11 @@ function batchDigest(input: Batch): string {
     return crypto.createHash('sha256').update('b:').update(input.base91).digest('hex')
   if ('packed' in input)
     return crypto.createHash('sha256').update('p:').update(input.packed).digest('hex')
-  return crypto.createHash('sha256').update('t:').update(pack(input.transactions)).digest('hex')
+  return crypto
+    .createHash('sha256')
+    .update('t:')
+    .update(packCompact(input.transactions))
+    .digest('hex')
 }
 
 function release(replica: Replica): void {
@@ -991,7 +919,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
   const sql = replica.sql
   const retained = replica.retained
   replica.retained = undefined
-  const writer = crypto.randomBytes(16).toString('base64url')
+  const writer = crypto.randomBytes(8).toString('base64url')
   const stats: Stats = {
     replayed_batches: replayed.batches,
     replayed_transactions: replayed.transactions,
@@ -1077,7 +1005,7 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
     const n = replica.batches
     const started = performance.now()
     const input: Batch = {
-      ...(batch.carried ? { c: batch.carried } : { g: encode91(packCompact(transactions)) }),
+      ...(batch.carried ? { c: batch.carried } : { g: Base91.encode(packCompact(transactions)) }),
       ...(batch.base ? { base: batch.base } : {}),
     }
     const holder = armed && !armed.opened ? armed : undefined

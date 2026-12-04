@@ -11,8 +11,11 @@ type Run = { carried: string[]; run: string }
 
 function child(args: readonly string[]): {
   answered?: boolean
+  expandedTypes?: string[]
+  liveTypes?: string[]
   prompts?: string[]
   runs: Run[]
+  sawTurnMessage?: boolean
   unloaded?: string
 } {
   const result = ChildProcess.spawnSync(
@@ -30,7 +33,7 @@ const turns = (from: number, to: number) =>
 test('a session without gateLog.rotate.carry reads and continues runs that carry wrote', () => {
   const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
   try {
-    const written = child(['run', dir, '1', '12', '1'])
+    const written = child(['run', dir, '1', '12', 'default'])
     const carried = written.runs.filter((run) => run.carried.length > 0)
     assert.ok(carried.length >= 2, JSON.stringify(written.runs))
     assert.ok(
@@ -42,6 +45,11 @@ test('a session without gateLog.rotate.carry reads and continues runs that carry
     const read = child(['read', dir, '0', '0', '0'])
     assert.equal(read.unloaded, 'Journal.NotLoadedError')
     assert.equal(read.answered, true)
+    assert.ok(read.liveTypes?.includes('live_batch'), JSON.stringify(read.liveTypes))
+    assert.ok(read.liveTypes?.includes('idle'), JSON.stringify(read.liveTypes))
+    assert.ok(read.expandedTypes?.includes('text'), JSON.stringify(read.expandedTypes))
+    assert.ok(read.expandedTypes?.includes('turn'), JSON.stringify(read.expandedTypes))
+    assert.equal(read.sawTurnMessage, false)
 
     const continued = child(['run', dir, '13', '24', '0'])
     assert.deepEqual(continued.prompts, turns(1, 24))
@@ -56,10 +64,22 @@ test('a session without gateLog.rotate.carry reads and continues runs that carry
   }
 })
 
+test('an unadopted rotated successor recovers a prompt stranded on its completed predecessor', () => {
+  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
+  try {
+    const recovered = child(['stranded', dir, '0', '0', 'default'])
+    assert.deepEqual(recovered.prompts, ['Turn 1: before rotate.', 'Turn 2: stranded prompt.'])
+    assert.equal(recovered.runs.length, 2, JSON.stringify(recovered.runs))
+    assert.deepEqual(recovered.runs[1]!.carried, [recovered.runs[1]!.run])
+  } finally {
+    Fs.rmSync(dir, { force: true, recursive: true })
+  }
+})
+
 test('a carried run opens after the World deleted the data of every run before it', async () => {
   const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
   try {
-    const written = child(['run', dir, '1', '12', '1'])
+    const written = child(['run', dir, '1', '12', 'default'])
     const head = written.runs.at(-1)!
     assert.ok(written.runs.length >= 3, JSON.stringify(written.runs))
     assert.deepEqual(head.carried, [head.run])

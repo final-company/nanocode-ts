@@ -1,3 +1,4 @@
+import * as zlib from 'node:zlib'
 import {
   type DriveContext,
   type DurableSessions,
@@ -24,6 +25,7 @@ import type * as Python from '../bash/Python.ts'
 import * as Files from '../internal/Files.ts'
 import * as HandStreams from './Hands.ts'
 import * as Attachments from './internal/Attachments.ts'
+import * as Base91 from './internal/Base91.ts'
 import * as Egress from './internal/Egress.ts'
 
 export const cancelText = '\u0000nanocode:cancel'
@@ -33,6 +35,8 @@ export const defaultEventCoalesceMs = 50
 export const defaultRetainedTurns = 8
 
 export const defaultRotateEvents = 400
+
+export const defaultRotateGrowth = 4
 
 export const effortCommand = /^\/effort\s+(\S+)\s*$/
 
@@ -51,6 +55,12 @@ export const waitPollMs = 250
 const adoptedKey = 'nanocode.adopted'
 
 const streamedWasmCalls = 20
+
+const liveBatchType = 'live_batch'
+
+const liveCompressThreshold = 256
+
+const liveDeflateLevel = 6
 
 export type DriveReport = {
   run_id: string
@@ -87,7 +97,12 @@ type Counts = {
 
 type Gates = { retained_turns: number }
 
-type Rotating = { due(): boolean; hold?: Journal.Hold | undefined; key: string }
+type Rotating = {
+  dispose?: (() => Promise<void>) | undefined
+  due(): boolean
+  hold?: Journal.Hold | undefined
+  key: string
+}
 
 type Layout = { gates: Gates; migrating: boolean }
 
@@ -129,9 +144,39 @@ type LiveCoalescer = {
 
 const immediateLiveTypes = new Set(['effort', 'error', 'idle', 'steered', 'subagent_control'])
 
+export function expandLive(event: unknown): readonly unknown[] | undefined {
+  if (!event || typeof event !== 'object') return undefined
+  const candidate = event as { type?: unknown; z?: unknown }
+  if (candidate.type !== liveBatchType || typeof candidate.z !== 'string') return undefined
+  try {
+    const parsed = JSON.parse(zlib.inflateRawSync(Base91.decode(candidate.z)).toString('utf8'))
+    return Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isImmediateLive(event: unknown): boolean {
+  const type = (event as { type?: unknown } | undefined)?.type
+  return typeof type === 'string' && immediateLiveTypes.has(type)
+}
+
 function liveCoalescer(ctx: DriveContext, coalesceMs: number): LiveCoalescer {
   const pending: unknown[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
+
+  const emitSegment = (segment: unknown[]) => {
+    if (segment.length === 0) return
+    const json = Buffer.from(JSON.stringify(segment))
+    if (json.length >= liveCompressThreshold) {
+      const encoded = Base91.encode(zlib.deflateRawSync(json, { level: liveDeflateLevel }))
+      if (encoded.length + 32 < json.length) {
+        ctx.live({ type: liveBatchType, z: encoded })
+        return
+      }
+    }
+    for (const event of segment) ctx.live(event)
+  }
 
   const flush = () => {
     if (timer !== undefined) {
@@ -140,13 +185,22 @@ function liveCoalescer(ctx: DriveContext, coalesceMs: number): LiveCoalescer {
     }
     if (pending.length === 0) return
     const batch = pending.splice(0)
-    for (const event of batch) ctx.live(event)
+    let segment: unknown[] = []
+    for (const event of batch) {
+      if (isImmediateLive(event)) {
+        emitSegment(segment)
+        segment = []
+        ctx.live(event)
+      } else {
+        segment.push(event)
+      }
+    }
+    emitSegment(segment)
   }
 
   return {
     emit(event) {
-      const type = (event as { type?: unknown } | undefined)?.type
-      if (coalesceMs <= 0 || (typeof type === 'string' && immediateLiveTypes.has(type))) {
+      if (coalesceMs <= 0 || isImmediateLive(event)) {
         pending.push(event)
         flush()
         return
@@ -640,6 +694,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             if (rotating.due()) {
               await settled()
               rotating.hold = held
+              rotating.dispose = () => runtime.dispose()
               held = undefined
               return undefined
             }
@@ -705,7 +760,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       unhint?.()
       await held?.end()
       await executor?.dispose().catch(() => undefined)
-      if (!kept) await runtime.dispose().catch(() => undefined)
+      if (!kept && !rotating.dispose) await runtime.dispose().catch(() => undefined)
     }
   }
 
@@ -775,6 +830,8 @@ export function create(options: create.Options = {}): create.ReturnType {
       const warm =
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
       const arrived = warm ? arrival(ctx, warm) : undefined
+      const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
+      const needsAdopt = rotated !== undefined && !adopted(ctx.state())
       const rotateAt = Journal.writable(ctx.state(), { key: rotateKey })
       const rotating = ctx.state().effects.get(rotateAt)?.status
       if (rotating === 'completed' && gateLog.rotate)
@@ -787,6 +844,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       if (
         rotatedAway(ctx.state(), rotateAt) ||
         (rotating !== 'pending' &&
+          !needsAdopt &&
           !arrived &&
           isIdle(ctx.state(), { batches: Journal.count(ctx.state()) }))
       ) {
@@ -833,7 +891,6 @@ export function create(options: create.Options = {}): create.ReturnType {
       const service_tier = chosen?.provider ? chosen.service_tier : undefined
       const payer = chosen?.provider ? chosen.payer : undefined
       const recorded = recordedSession(ctx.state())
-      const rotated = (ctx.config as { rotated?: Rotated } | undefined)?.rotated
       const rotation = gateLog.rotate
       const layout = ((): Layout => {
         if (!recorded && rotated?.session.gates)
@@ -893,6 +950,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       let kept: Warm | undefined
       let ran = false
       let moved = false
+      let rotatingDispose: (() => Promise<void>) | undefined
       const live = liveCoalescer(ctx, options.eventCoalesceMs ?? defaultEventCoalesceMs)
       try {
         const derived =
@@ -932,14 +990,16 @@ export function create(options: create.Options = {}): create.ReturnType {
         const session = derived ? chosenSession : await recorded
         if (rotated && !(await adopt(ctx, journal, rotation, rotated, handoffs, options.replicas)))
           return
+        if (needsAdopt && !arrived && isIdle(ctx.state(), { batches: Journal.count(ctx.state()) }))
+          return
+        const growth = rotation?.growth === undefined ? defaultRotateGrowth : rotation.growth
         const rotating: Rotating = {
           key: rotateAt,
           due: () =>
             rotation !== undefined &&
             layout.gates !== undefined &&
             ctx.state().eventCount >= rotation.events &&
-            (rotation.growth === undefined ||
-              ctx.state().eventCount * rotation.growth >= (rotated?.prior ?? 0)),
+            (growth <= 0 || ctx.state().eventCount * growth >= (rotated?.prior ?? 0)),
         }
         ran = true
         const settled = async () => {
@@ -967,6 +1027,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           settled,
           rotating,
         )
+        rotatingDispose = rotating.dispose
         await recorded
         if (ctx.signal.aborted) {
           outcome = 'stopped'
@@ -980,7 +1041,11 @@ export function create(options: create.Options = {}): create.ReturnType {
             handoff.retained = undefined
             handoffs.keep(handoff)
           }
-          await rotate(ctx, { rotation, session, hold: rotating.hold, key: rotateAt })
+          try {
+            await rotate(ctx, { rotation, session, hold: rotating.hold, key: rotateAt })
+          } finally {
+            await rotating.hold.end().catch(() => undefined)
+          }
           return
         }
         if (served && waiting(ctx.state()).length === 0 && journal.idle) return
@@ -997,6 +1062,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         const owned = ran ? kept : reusable
         const retain = !moved && (outcome === 'settled' || outcome === 'idle') ? owned : undefined
         journal.close({ retain })
+        await rotatingDispose?.().catch(() => undefined)
         if (moved || rotatedAway(ctx.state(), rotateAt)) {
           const dropped = options.replicas?.take(ctx.runId)
           dropped?.retained?.dispose()
@@ -1232,7 +1298,7 @@ async function adopt(
     })()
     await journal.seed(transactions, {
       ...(rotated.session.gates ? { base: { gates: rotated.session.gates } } : {}),
-      ...(rotation.carry ? { carry: true } : {}),
+      ...(rotation.carry !== false ? { carry: true } : {}),
     })
   }
 
@@ -1806,6 +1872,7 @@ function cancels(submission: Submission): boolean {
 function publisher(emit: (event: unknown) => void): (events: Contracts.LoggedEvent[]) => void {
   const calls = new Map<string, number>()
   const quiet = new Set<string>()
+  const streamedText = new Set<string>()
   return (events) => {
     for (const logged of events) {
       if (
@@ -1819,6 +1886,16 @@ function publisher(emit: (event: unknown) => void): (events: Contracts.LoggedEve
       if (!live) continue
       const parent = typeof live['parent'] === 'string' ? live['parent'] : undefined
       const id = typeof live['call_id'] === 'string' ? live['call_id'] : undefined
+      const requestId = typeof live['request_id'] === 'string' ? live['request_id'] : undefined
+      if (live.type === 'text' && requestId && typeof live['delta'] === 'string' && live['delta'])
+        streamedText.add(requestId)
+      if (live.type === 'turn' && requestId) {
+        if (streamedText.delete(requestId) && live['status'] === 'completed') delete live['message']
+      }
+      if (live.type === 'tool_end') {
+        if (typeof live['structured'] !== 'object' || live['structured'] === null)
+          delete live['structured']
+      }
       if (
         live.type === 'tool_start' &&
         parent &&

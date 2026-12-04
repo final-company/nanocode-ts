@@ -288,7 +288,13 @@ export function create(options: create.Options) {
         }
         return current?.fresh ? Promise.resolve(0) : sessions.liveEnd(id)
       },
-      liveEntries: (id, entries) => agent.sessions.liveEntries(id, entries),
+      async *liveEntries(id, entries) {
+        for await (const entry of agent.sessions.liveEntries(id, entries)) {
+          const expanded = Harness.expandLive(entry.value)
+          if (expanded) for (const value of expanded) yield { cursor: entry.cursor, value }
+          else yield entry
+        }
+      },
     },
     {
       ...(authorize ? { authorize } : {}),

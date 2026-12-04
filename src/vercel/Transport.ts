@@ -5,6 +5,7 @@ import * as ServerEvents from '../client/ServerEvents.ts'
 import * as ClientTransport from '../client/Transport.ts'
 import type * as Contracts from '../Contracts.ts'
 import * as Files from '../internal/Files.ts'
+import * as Base91 from './internal/Base91.ts'
 
 export const attachmentBytes = 3 * 1024 * 1024
 
@@ -34,6 +35,22 @@ export type Transport = ClientTransport.Transport &
     session(): Session
     warm(): void
   }
+
+async function expandLive(
+  event: LiveEvent.LiveEvent,
+): Promise<readonly LiveEvent.LiveEvent[] | undefined> {
+  if (event.type !== 'live_batch' || typeof event['z'] !== 'string') return undefined
+  try {
+    const bytes = Base91.decode(event['z'])
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
+    const parsed = JSON.parse(await new Response(stream).text())
+    return Array.isArray(parsed) ? (parsed as LiveEvent.LiveEvent[]) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 export function create(options: create.Options): Transport {
   const url = options.url ?? '/api/chat'
@@ -80,7 +97,12 @@ export function create(options: create.Options): Transport {
           save(session)
         }
         if (message.event === 'end') return true
-        if (message.data) parameters.push(JSON.parse(message.data) as LiveEvent.LiveEvent)
+        if (message.data) {
+          const event = JSON.parse(message.data) as LiveEvent.LiveEvent
+          const expanded = await expandLive(event)
+          if (expanded) for (const item of expanded) parameters.push(item)
+          else parameters.push(event)
+        }
       }
     } catch {
       if (signal?.aborted) return true
