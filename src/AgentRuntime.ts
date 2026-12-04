@@ -1731,6 +1731,10 @@ async function create(
         headers: JSON.stringify(rendered.headers),
         response,
       }
+      // The agent's open runs next and holds the isolate until it finishes, so give the event loop a few
+      // turns to put this request on the wire first. A cold isolate needs more than one: its connection
+      // is not open yet.
+      for (let turn = 0; turn < 4; turn++) await new Promise((resolve) => setTimeout(resolve, 0))
     },
 
     async adopt(
