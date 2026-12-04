@@ -1644,7 +1644,7 @@ async function create(
       const resend = hostOptions.log_retained_turns
       if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
       if (input.instruction_revision !== undefined) return
-      if (state.sql.sole_writer) {
+      if (soleWriter(state.sql)) {
         const pending = await state.sql.transaction(
           'log',
           'speculate_migrate_check',
@@ -1805,7 +1805,7 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
-          if ((hostOptions.gate_log ?? true) && sql.sole_writer) {
+          if ((hostOptions.gate_log ?? true) && soleWriter(sql)) {
             const sessionId = cold?.config?.session_id ?? opening?.session_id ?? ''
             const scope = cold?.config?.scope ?? opening?.scope
             const provider = cold?.config?.provider ?? opening?.provider
@@ -2788,7 +2788,7 @@ async function create(
     throw new Error('gate_shard.shards must be a positive integer')
 
   await internal.instantiate()
-  if (!(options.gate_log ?? true) || (!options.resume && !sql.sole_writer)) await internal.warm()
+  if (!(options.gate_log ?? true) || (!options.resume && !soleWriter(sql))) await internal.warm()
 
   return self
 }
@@ -2811,6 +2811,7 @@ async function configure(
     options.memory_budget !== undefined ||
     options.published === undefined ||
     sql.sole_writer !== undefined ||
+    sql.dialect !== undefined ||
     options.websocket_message_bytes_max !== undefined ||
     options.blobs
   ) {
@@ -2828,7 +2829,7 @@ async function configure(
       published: options.published !== undefined,
       restarts: options.log_restarts,
       retain_finished: options.log_retained_turns,
-      sole_writer: sql.sole_writer,
+      sole_writer: soleWriter(sql),
       value_limit: sql.value_limit,
       websocket_message_bytes_max: options.websocket_message_bytes_max,
     })
@@ -2870,6 +2871,10 @@ function isEncoded(value: unknown): value is Encoded {
 }
 
 type Framed = { [FRAMED]: true; head: unknown; body: Uint8Array }
+
+function soleWriter(sql: Contracts.SqlHost): boolean {
+  return sql.sole_writer === true || sql.dialect === 'sqlite'
+}
 
 function liveFrom(live: Contracts.GateLive, after: number): Contracts.GateLive {
   const first = live.head.root === 0 ? 1 : live.head.root

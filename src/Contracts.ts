@@ -404,6 +404,7 @@ export type SqlAccess = 'read' | 'write' | 'schema'
 export type SqlReach = { readonly reach: 'none' | 'others'; readonly from?: unknown }
 
 export type SqlHost = {
+  readonly dialect?: 'sqlite' | 'postgres'
   readonly sole_writer?: boolean
   readonly value_limit?: number
   transaction(
