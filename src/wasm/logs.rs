@@ -78,7 +78,10 @@ impl Log {
     #[cfg(feature = "full")]
     pub async fn journals(&self) -> Result<CellJournals, StoreError> {
         match self {
-            Self::Gates(_) => Ok(CellJournals::new()),
+            Self::Gates(gates) => Ok(gates
+                .facts()
+                .cell_journals()
+                .map_or_else(CellJournals::new, |cells| CellJournals::with_sink(cells))),
             Self::One(log) => log.journals().await,
         }
     }

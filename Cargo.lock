@@ -844,6 +844,7 @@ dependencies = [
 name = "nanocode-gates"
 version = "0.7.0"
 dependencies = [
+ "nanocode-code-mode",
  "nanocode-durability-core",
  "nanocode-gatelog",
  "nanocode-platform",

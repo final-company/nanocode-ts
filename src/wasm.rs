@@ -1851,7 +1851,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if config.remote_children {
         log.settle_durably();
     }
-    if placement && matches!(log.as_ref(), Log::Gates(_)) {
+    if (placement || code_mode) && matches!(log.as_ref(), Log::Gates(_)) {
         for name in gates::CODE_MODE_TOOLS {
             log.declare(name, nanocode_turnlog::EffectClass::External);
         }
