@@ -551,16 +551,21 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         session_name: authority.session_name,
         subscription: this.env.MODEL_AUTH === 'subscription',
       }
+      let state: 'busy' | 'done' = 'done'
       try {
-        await runner.resumeSession(this.env, {
+        state = await runner.resumeSession(this.env, {
           account: authority.account_id,
           descriptor,
           name: authority.session_name,
           scope: ownerScope,
           stub: this,
         })
+        if (state === 'busy') {
+          const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+          await this.ctx.storage.setAlarm(Date.now() + recoveryMs)
+        }
       } finally {
-        await runner.evict(authority.account_id, authority.session_name)
+        if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
       }
     }
 

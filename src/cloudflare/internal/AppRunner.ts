@@ -1734,7 +1734,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             await evict(key)
             return json({ error: 'runner lease moved; retry request' }, 409)
           }
-          session.remoteSql.commitNext({ alarm_ms: null, clear_pending_turn: requestId })
+          session.remoteSql.commitNext({ clear_pending_turn: requestId })
           const background = driveToCompletion({
             activeKey: key,
             descriptor,
@@ -1746,6 +1746,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             sessionId: session.sessionId,
           })
             .then(async () => {
+              await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
               session.lastUsedAt = Date.now()
               if (session.runtime.memoryBytes > retireBytes) await evict(key)
             })
@@ -1884,10 +1885,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E,
     params: SessionParams,
     seedInput: Record<string, unknown> = {},
-  ): Promise<void> {
+  ): Promise<'busy' | 'done'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
-    if (driving.has(key) || resuming.has(key)) return
+    if (driving.has(key) || resuming.has(key)) return 'busy'
     resuming.add(key)
     try {
       const acquired = await acquireSession({
@@ -1899,7 +1900,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         scope,
         stub,
       })
-      if (acquired.error || !acquired.session) return
+      if (acquired.error || !acquired.session) return 'done'
       const session = acquired.session
       const queuedInputs = session.pendingTurns.splice(0)
       for (const queued of queuedInputs) {
@@ -1920,13 +1921,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             prompt,
             request_id: queued.request_id,
           })
-          session.remoteSql.commitNext({ alarm_ms: null, clear_pending_turn: queued.request_id })
+          session.remoteSql.commitNext({ clear_pending_turn: queued.request_id })
         }
       }
       const pending = await session.runtime.pending(scope).catch(() => [])
       if (pending.length === 0 && session.ref.pendingSteers.length === 0) {
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
-        return
+        return 'done'
       }
       const requestId =
         pending[0]?.report.request_id ?? session.ref.pendingSteers[0]?.request_id ?? 'resume'
@@ -1943,6 +1944,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await evict(key)
       })
       await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+      return 'done'
     } finally {
       resuming.delete(key)
     }
@@ -2495,7 +2497,7 @@ export declare namespace create {
       stub: AgentSessionStub
     }): Promise<SessionMigration.toGateStore.ReturnType>
     plans: Plans.create.ReturnType<E & Plans.Env> | undefined
-    resumeSession(env: E, params: SessionParams): Promise<void>
+    resumeSession(env: E, params: SessionParams): Promise<'busy' | 'done'>
     warmCount(): number
   }
 }
