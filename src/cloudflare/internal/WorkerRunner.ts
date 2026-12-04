@@ -156,12 +156,21 @@ export type TurnResult = {
 type WarmEntry = {
   configKey: string
   epoch: number | undefined
+  fresh: number | undefined
   last: number | undefined
   lastUsedAt: number
   live: Contracts.HostOptions['live']
   published: Contracts.HostOptions['published']
   runtime: AgentRuntime.AgentRuntime
   sessionKeyHash: bigint | undefined
+}
+
+function grown(entry: WarmEntry, options: grown.Options): boolean {
+  return entry.fresh !== undefined && entry.runtime.memoryBytes - entry.fresh > options.retireBytes
+}
+
+declare namespace grown {
+  type Options = { retireBytes: number }
 }
 
 type DispatchRef = {
@@ -519,7 +528,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           const usable =
             held.entry.runtime.reusable &&
             held.entry.configKey === configKey &&
-            held.entry.runtime.memoryBytes <= retireBytes &&
+            !grown(held.entry, { retireBytes }) &&
             (idleMs <= 0 || Date.now() - held.entry.lastUsedAt <= idleMs)
           if (!usable) {
             await evict(sessionKey)
@@ -612,6 +621,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             entry: {
               configKey,
               epoch: trackedHead?.epoch,
+              fresh: undefined,
               last: trackedHead?.last,
               lastUsedAt: Date.now(),
               live: ref.live,
@@ -638,7 +648,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             scope,
           })
           held.entry.lastUsedAt = Date.now()
-          if (idleMs <= 0 || held.entry.runtime.memoryBytes > retireBytes) await evict(sessionKey)
+          held.entry.fresh ??= held.entry.runtime.memoryBytes
+          if (idleMs <= 0 || grown(held.entry, { retireBytes })) await evict(sessionKey)
           return result
         } catch (error) {
           await evict(sessionKey)
