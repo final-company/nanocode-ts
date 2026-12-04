@@ -1,0 +1,571 @@
+import wasm from 'nanocode-ts/nanocode_wasm.wasm'
+import * as AgentRuntime from '../src/AgentRuntime.ts'
+import * as Remote from '../src/Remote.ts'
+import * as App from '../src/cloudflare/App.ts'
+import * as Forward from '../src/cloudflare/Forward.ts'
+import * as GateStore from '../src/cloudflare/internal/GateStore.ts'
+import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
+import * as SessionMigration from '../src/cloudflare/internal/SessionMigration.ts'
+import * as WorkerRunner from '../src/cloudflare/internal/WorkerRunner.ts'
+
+type Env = App.Env & {
+  ACCESS_TOKEN: string
+  GATE_STORE: DurableObjectNamespace<GateStore.Store>
+  MODEL_DELAY_FIXED_MS?: string
+  SUBSCRIBED?: string
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const recordedRequests = new Map<string, { messages: unknown[]; subscription: boolean }[]>()
+
+function sse(events: readonly [string, unknown][]): Response {
+  const body = events
+    .map((entry) => `event: ${entry[0]}\ndata: ${JSON.stringify(entry[1])}\n\n`)
+    .join('')
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      const record = part as { content?: unknown; text?: unknown } | null
+      return typeof record?.text === 'string'
+        ? record.text
+        : typeof record?.content === 'string'
+          ? record.content
+          : ''
+    })
+    .join('')
+}
+
+let modelSeq = 0
+
+async function fakeModel(
+  request: Request,
+  env: Env,
+  forwarded?: App.ModelDispatch | App.SocketDispatch,
+): Promise<Response> {
+  const url = new URL(request.url)
+  if (url.pathname === '/warm' || url.pathname === '/prime')
+    return new Response(null, { status: 204 })
+  if (url.pathname === '/metrics') return Response.json({ ok: true })
+  const header = request.headers.get('x-nanocode-model')
+  const dispatch =
+    forwarded ??
+    (header
+      ? (JSON.parse(header) as { authority?: { session_name?: string }; subscription?: boolean })
+      : {})
+  const sessionName = dispatch.authority?.session_name ?? 'default'
+  const raw = await request.text()
+  const body = JSON.parse(raw) as {
+    messages?: { content: unknown; role: string }[]
+    model?: string
+  }
+  const messages = body.messages ?? []
+  const list = recordedRequests.get(sessionName) ?? []
+  list.push({ messages, subscription: dispatch.subscription === true })
+  recordedRequests.set(sessionName, list)
+
+  const delay = Number(env.MODEL_DELAY_FIXED_MS ?? '0')
+  if (delay > 0) await sleep(delay)
+
+  const last = messages[messages.length - 1]
+  const lastBlocks = Array.isArray(last?.content)
+    ? (last.content as { content?: unknown; type?: string }[])
+    : []
+  const toolResult = lastBlocks.find((block) => block.type === 'tool_result')
+  const promptText =
+    [...messages]
+      .reverse()
+      .map((message) => (message.role === 'user' ? textOf(message.content) : ''))
+      .find((value) => value.length > 0) ?? ''
+
+  modelSeq++
+  const id = 'msg_' + modelSeq
+  const useTool = !toolResult && promptText.includes('USE_TOOL')
+  const block: [unknown, unknown] = useTool
+    ? [
+        { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
+        {
+          partial_json: JSON.stringify({ key: 'alpha' }),
+          type: 'input_json_delta',
+        },
+      ]
+    : [
+        { text: '', type: 'text' },
+        { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
+      ]
+
+  return sse([
+    [
+      'message_start',
+      {
+        message: {
+          content: [],
+          id,
+          model: body.model ?? 'claude-haiku-5-5',
+          role: 'assistant',
+          stop_reason: null,
+          stop_sequence: null,
+          type: 'message',
+          usage: { input_tokens: Math.ceil(raw.length / 4), output_tokens: 0 },
+        },
+        type: 'message_start',
+      },
+    ],
+    ['content_block_start', { content_block: block[0], index: 0, type: 'content_block_start' }],
+    ['content_block_delta', { delta: block[1], index: 0, type: 'content_block_delta' }],
+    ['content_block_stop', { index: 0, type: 'content_block_stop' }],
+    [
+      'message_delta',
+      {
+        delta: { stop_reason: useTool ? 'tool_use' : 'end_turn', stop_sequence: null },
+        type: 'message_delta',
+        usage: { output_tokens: 4 },
+      },
+    ],
+    ['message_stop', { type: 'message_stop' }],
+  ])
+}
+
+export const nanocode = App.create<Env>({
+  authenticate: (request, env) =>
+    Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
+  egress: (env) =>
+    Forward.create({ fetch: (request, dispatch) => fakeModel(request, env, dispatch) }),
+  hands: 'attached',
+  payers: ['deployment', 'plan'],
+  subagents: false,
+  subscription: (_account, env) => env.SUBSCRIBED === '1',
+  tools: {
+    call: async () => 'file-content-ok',
+    definitions: [
+      {
+        description: 'Looks up a key.',
+        effect: 'idempotent',
+        name: 'Lookup',
+        parameters: {
+          properties: { key: { type: 'string' } },
+          required: ['key'],
+          type: 'object',
+        },
+      },
+    ],
+  },
+  workspace: {},
+})
+
+export const legacyApp = App.create<Env>({
+  authenticate: (request, env) =>
+    Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
+  egress: (env) =>
+    Forward.create({ fetch: (request, dispatch) => fakeModel(request, env, dispatch) }),
+  gateLog: false,
+  hands: 'attached',
+  subagents: false,
+  workspace: false,
+})
+
+const gateStoreFactory = GateStore.create()
+export const GateStoreObject = gateStoreFactory.GateStore
+
+const BaseSession = nanocode.AgentSession
+
+const trackedRpcs = [
+  'ackSteers',
+  'begin',
+  'blobGet',
+  'blobPut',
+  'cancelTurn',
+  'clearCancelled',
+  'clearPartialGates',
+  'deliverEvents',
+  'enqueueSteer',
+  'enqueueTurn',
+  'exportGateLog',
+  'handAllowed',
+  'handCancel',
+  'handExecute',
+  'handList',
+  'handRecord',
+  'handRecover',
+  'markGateStoreMigrated',
+  'markRecorded',
+  'readMeta',
+  'saveSubagentDirectory',
+  'setAlarm',
+  'setMigrating',
+  'sqlRead',
+  'sqlTransaction',
+  'subagentDirectory',
+] as const
+
+const proto = BaseSession.prototype as unknown as Record<string, (...args: unknown[]) => unknown>
+for (const name of trackedRpcs) {
+  const original = proto[name]
+  if (typeof original !== 'function') continue
+  proto[name] = function (this: AgentSession, ...args: unknown[]) {
+    return this.trackRpc(name, () => original.apply(this, args))
+  }
+}
+
+export class AgentSession extends BaseSession {
+  private activeCount = 0
+  private activeMs = 0
+  private activeStart = 0
+  private readonly doState: DurableObjectState
+  private rpcBreakdown: Record<string, number> = {}
+  private rpcTotal = 0
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    this.doState = ctx
+  }
+
+  trackRpc<T>(name: string, run: () => T): T {
+    this.rpcTotal++
+    this.rpcBreakdown[name] = (this.rpcBreakdown[name] ?? 0) + 1
+    this.enterActive()
+    try {
+      const result = run()
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        return Promise.resolve(result).finally(() => this.leaveActive()) as unknown as T
+      }
+      this.leaveActive()
+      return result
+    } catch (error) {
+      this.leaveActive()
+      throw error
+    }
+  }
+
+  private enterActive(): void {
+    if (this.activeCount++ === 0) this.activeStart = performance.now()
+  }
+
+  private leaveActive(): void {
+    if (--this.activeCount === 0) this.activeMs += performance.now() - this.activeStart
+  }
+
+  async testInspect(): Promise<{
+    active_ms: number
+    metadata: Record<string, string>
+    rpc_breakdown: Record<string, number>
+    rpc_total: number
+    tables: Record<string, number>
+  }> {
+    const tableNames = this.doState.storage.sql
+      .exec<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'")
+      .toArray()
+      .map((row) => row.name)
+      .filter((name) => !name.startsWith('_cf_'))
+    const tables: Record<string, number> = {}
+    for (const name of tableNames) {
+      const row = this.doState.storage.sql
+        .exec<{ n: number }>('SELECT count(*) AS n FROM "' + name + '"')
+        .one()
+      tables[name] = Number(row.n)
+    }
+    const metadata: Record<string, string> = {}
+    if (tables.metadata !== undefined) {
+      for (const row of this.doState.storage.sql
+        .exec<{ key: string; value: string }>('SELECT key, value FROM metadata')
+        .toArray()) {
+        metadata[row.key] = row.value
+      }
+    }
+    const out = {
+      active_ms: Math.round(this.activeMs * 1000) / 1000,
+      metadata,
+      rpc_breakdown: { ...this.rpcBreakdown },
+      rpc_total: this.rpcTotal,
+      tables,
+    }
+    this.activeMs = 0
+    this.rpcBreakdown = {}
+    this.rpcTotal = 0
+    return out
+  }
+
+  async testExec(statements: readonly [string, ...SqlStorageValue[]][]): Promise<void> {
+    this.doState.storage.transactionSync(() => {
+      for (const statement of statements) {
+        const [sql, ...params] = statement
+        this.doState.storage.sql.exec(sql, ...params)
+      }
+    })
+  }
+}
+
+type TestStub = DurableObjectStub<AgentSession>
+
+function stubFor(env: Env, name: string): TestStub {
+  const id = env.SESSIONS.idFromName(JSON.stringify(['acct', name]))
+  return env.SESSIONS.get(id) as TestStub
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url)
+
+    if (url.pathname === '/test/requests') {
+      const name = url.searchParams.get('session') ?? ''
+      return Response.json({ requests: recordedRequests.get(name) ?? [] })
+    }
+
+    if (url.pathname === '/test/inspect') {
+      const name = url.searchParams.get('session') ?? ''
+      return Response.json(await stubFor(env, name).testInspect())
+    }
+
+    if (url.pathname === '/test/seed-legacy' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        prompts: string[]
+        session: string
+        unfinished_prompt?: string
+      }
+      const stub = stubFor(env, body.session)
+      const begun = await stub.begin({ scope: 'owner' })
+      if (begun.kind !== 'leased') return Response.json({ error: 'busy' }, 500)
+      const sql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
+      sql.commitNext({
+        bind: {
+          authority: JSON.stringify({ account_id: 'acct', session_name: body.session }),
+          'claude_orchestration:owner': 'direct',
+          'codex_orchestration:owner': 'code_mode',
+          'executor:owner': '',
+          'model:owner': 'claude-haiku-5-5',
+          'model_provider:owner': 'claude',
+        },
+        session_id: begun.session_id,
+      })
+      const runtime = await AgentRuntime.instantiate(wasm, sql, {
+        gate_log: false,
+        published() {},
+      })
+      try {
+        await runtime.open(
+          {
+            claude_orchestration: 'direct',
+            code_mode: false,
+            endpoint: 'https://api.anthropic.com/v1/messages',
+            hands: false,
+            model: 'claude-haiku-5-5',
+            provider: 'claude',
+            scope: 'owner',
+            session_id: begun.session_id,
+            subscription: false,
+            tools: [],
+          },
+          {
+            dispatch: async (call, signal) =>
+              fakeModel(
+                new Request('https://egress.internal/model', {
+                  body:
+                    call.body instanceof Uint8Array
+                      ? (call.body as Uint8Array<ArrayBuffer>)
+                      : call.body.pipeThrough(new FixedLengthStream(call.length)),
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'x-nanocode-model': JSON.stringify({
+                      authority: {
+                        account_id: 'acct',
+                        session_id: begun.session_id,
+                        session_name: body.session,
+                      },
+                      endpoint: call.endpoint,
+                      headers: call.headers,
+                      origin: call.origin,
+                      provider: call.provider,
+                      subagent: call.subagent,
+                      subscription: false,
+                    }),
+                  },
+                  method: 'POST',
+                  signal,
+                }),
+                env,
+              ),
+          },
+        )
+        for (let index = 0; index < body.prompts.length; index++) {
+          const reqId = 'seed' + (index + 1)
+          await runtime.submit('owner', {
+            metadata: {},
+            prompt: body.prompts[index]!,
+            request_id: reqId,
+          })
+          for (;;) {
+            const pending = await runtime.pending('owner')
+            if (pending.length === 0) break
+            await runtime.drive(pending[0]!.report.request_id)
+          }
+        }
+        if (body.unfinished_prompt) {
+          await runtime.submit('owner', {
+            metadata: {},
+            prompt: body.unfinished_prompt,
+            request_id: 'unfinished1',
+          })
+        }
+      } finally {
+        await runtime.dispose()
+      }
+      return Response.json({ ok: true, session_id: begun.session_id })
+    }
+
+    if (url.pathname === '/test/legacy-turn' && request.method === 'POST') {
+      const name = url.searchParams.get('session') ?? ''
+      const target = new URL(request.url)
+      target.pathname = '/sessions/' + encodeURIComponent(name) + '/turns'
+      return legacyApp.fetch(new Request(target, request), env, ctx)
+    }
+
+    if (url.pathname === '/test/exec' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        session: string
+        statements: [string, ...SqlStorageValue[]][]
+      }
+      await stubFor(env, body.session).testExec(body.statements)
+      return Response.json({ ok: true })
+    }
+
+    if (url.pathname === '/test/enqueue-steer' && request.method === 'POST') {
+      const body = (await request.json()) as { prompt: string; request_id: string; session: string }
+      const result = await stubFor(env, body.session).enqueueSteer({
+        prompt: body.prompt,
+        request_id: body.request_id,
+        scope: 'owner',
+      })
+      return Response.json(result)
+    }
+
+    if (url.pathname === '/test/fence' && request.method === 'POST') {
+      const body = (await request.json()) as { session: string }
+      const stub = stubFor(env, body.session)
+      const a = await stub.begin({ scope: 'owner' })
+      const b = await stub.begin({ scope: 'owner' })
+      if (a.kind !== 'leased' || b.kind !== 'leased')
+        return Response.json({ error: 'failed to lease' }, 500)
+
+      const staleSql = await stub.sqlTransaction({
+        access: 'write',
+        epoch: a.epoch,
+        kind: 'log',
+        operation: 'fence_test',
+        statements: [['SELECT 1']],
+      })
+      const staleBlobPut = await stub.blobPut({
+        bytes: new Uint8Array([1, 2, 3]),
+        epoch: a.epoch,
+        key: 'k1',
+      })
+      const staleBlobGet = await stub.blobGet({ epoch: a.epoch, key: 'k1' })
+      const staleDeliver = await stub.deliverEvents({ epoch: a.epoch, scope: 'owner' })
+      const staleExport = await stub.exportGateLog({ epoch: a.epoch, scope: 'owner' })
+      const staleMark = await stub.markGateStoreMigrated({
+        epoch: a.epoch,
+        session_id: a.session_id,
+      })
+
+      let remoteSqlThrewStale = false
+      const staleHost = RemoteSql.create(stub, { epoch: a.epoch, valueLimit: a.value_limit })
+      try {
+        await staleHost.transaction('log', 'fence_host', [['SELECT 1']], 'write')
+      } catch (error) {
+        remoteSqlThrewStale = error instanceof RemoteSql.StaleLeaseError
+      }
+
+      const validBlobPut = await stub.blobPut({
+        bytes: new Uint8Array([4, 5, 6]),
+        epoch: b.epoch,
+        key: 'k2',
+      })
+      const validBlobGet = await stub.blobGet({ epoch: b.epoch, key: 'k2' })
+
+      return Response.json({
+        epoch_a: a.epoch,
+        epoch_b: b.epoch,
+        remote_sql_threw_stale: remoteSqlThrewStale,
+        stale_blob_get: staleBlobGet.kind,
+        stale_blob_put: staleBlobPut.kind,
+        stale_deliver: staleDeliver.kind,
+        stale_export: staleExport.kind,
+        stale_mark: staleMark.kind,
+        stale_sql: staleSql.kind,
+        valid_blob_bytes: validBlobGet.kind === 'blob' ? [...(validBlobGet.bytes ?? [])] : null,
+        valid_blob_put: validBlobPut.kind,
+      })
+    }
+
+    if (url.pathname === '/test/migrate-gatestore' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        continue_prompt?: string
+        continue_request_id?: string
+        session: string
+      }
+      const stub = stubFor(env, body.session)
+      const router = GateStore.connect(env.GATE_STORE)
+      const gsStub = router.get('acct\0' + body.session)
+      const first = await SessionMigration.toGateStore({
+        gateStore: gsStub,
+        scope: 'owner',
+        stub,
+      })
+      const second = await SessionMigration.toGateStore({
+        gateStore: gsStub,
+        scope: 'owner',
+        stub,
+      })
+      let continued: unknown = null
+      if (body.continue_prompt && body.continue_request_id && first.status === 'migrated') {
+        const turnResult = await WorkerRunner.runTurn({
+          claudeOrchestration: 'direct',
+          dispatch: async (call, signal) =>
+            fakeModel(
+              new Request('https://egress.internal/model', {
+                body:
+                  call.body instanceof Uint8Array
+                    ? (call.body as Uint8Array<ArrayBuffer>)
+                    : call.body.pipeThrough(new FixedLengthStream(call.length)),
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'x-nanocode-model': JSON.stringify({
+                    authority: {
+                      account_id: 'acct',
+                      session_id: first.session_id,
+                      session_name: body.session,
+                    },
+                    endpoint: call.endpoint,
+                    headers: call.headers,
+                    origin: call.origin,
+                    provider: call.provider,
+                    subagent: call.subagent,
+                    subscription: false,
+                  }),
+                },
+                method: 'POST',
+                signal,
+              }),
+              env,
+            ),
+          model: 'claude-haiku-5-5',
+          prompt: body.continue_prompt,
+          provider: 'claude',
+          requestId: body.continue_request_id,
+          scope: 'owner',
+          sessionId: first.session_id,
+          store: gsStub,
+          wasm,
+        })
+        continued = turnResult.report
+      }
+      return Response.json({ continued, first, second })
+    }
+
+    return nanocode.fetch(request, env, ctx)
+  },
+} satisfies ExportedHandler<Env>

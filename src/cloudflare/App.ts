@@ -1,77 +1,56 @@
 import { DurableObject } from 'cloudflare:workers'
-import interpreter from 'nanocode-ts/interpreter.wasm'
-import wasm from 'nanocode-ts/nanocode_wasm.wasm'
-import * as AgentRuntime from '../AgentRuntime.ts'
-import * as Bash from '../bash/Bash.ts'
+import type * as Bash from '../bash/Bash.ts'
 import type * as FileSystem from '../bash/FileSystem.ts'
-import * as GitHub from '../bash/GitHub.ts'
-import * as Mount from '../bash/Mount.ts'
+import type * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
-import * as PythonSci from '../bash/PythonSci.ts'
-import * as SqlFileSystem from '../bash/SqlFileSystem.ts'
 import * as Contracts from '../Contracts.ts'
 import * as EventHub from '../EventHub.ts'
-import * as Egress from '../internal/Egress.ts'
-import * as Files from '../internal/Files.ts'
 import * as Remote from '../Remote.ts'
-import * as Timing from '../Timing.ts'
+import type * as Handoff from './Handoff.ts'
+import * as AppRunner from './internal/AppRunner.ts'
 import * as Blobs from './internal/Blobs.ts'
 import * as Checkpoints from './internal/Checkpoints.ts'
 import * as Executor from './internal/Executor.ts'
+import type * as GateStore from './internal/GateStore.ts'
 import * as HandToken from './internal/HandToken.ts'
 import { headerJson, json } from './internal/Http.ts'
 import * as Lease from './internal/Lease.ts'
 import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
-import * as SessionOptions from './internal/SessionOptions.ts'
-import * as WorkerDriver from './internal/WorkerDriver.ts'
-import {
-  codexOptions,
-  codexSwitches,
-  duration,
-  finishLevers,
-  modelBody,
-  policy,
-  raced,
-  workersAiModel,
-} from './internal/SessionOptions.ts'
-import * as PlanModels from '../client/Plans.ts'
-import * as Subagents from '../client/Subagents.ts'
-import type * as GateStore from './internal/GateStore.ts'
-import * as Handoff from './Handoff.ts'
-import * as Plans from './Plans.ts'
+import { codexSwitches, finishLevers, policy } from './internal/SessionOptions.ts'
+import type * as Plans from './Plans.ts'
 import * as Pool from './Pool.ts'
 import * as Relay from './Relay.ts'
 import * as Sql from './Sql.ts'
 
 export type Env = {
+  CLAUDE_MODEL?: string
+  EVENT_COALESCE_MS: string
+  EVENT_PAGE_SIZE: string
+  EVENT_STREAM_KEEPALIVE_MS: string
+  EVENT_TAIL_BYTES: string
   GATE_STORE?: DurableObjectNamespace<GateStore.Store>
-  SESSIONS: DurableObjectNamespace
   MODEL_AUTH?: string
   MODEL_HANDOFF?: Handoff.Producer
   MODEL_HANDOFF_DEADLINE_MS?: string
-  CLAUDE_MODEL?: string
-  WORKERS_AI_ACCOUNT_ID?: string
-  RECOVERY_DELAY_MS: string
-  RECOVERY_BACKOFF_MS?: string
-  EVENT_STREAM_KEEPALIVE_MS: string
-  EVENT_PAGE_SIZE: string
-  EVENT_TAIL_BYTES: string
-  EVENT_COALESCE_MS: string
-  MODEL_SOCKET_LINGER_MS: string
   MODEL_PRIME_IDLE_MS?: string
+  MODEL_SOCKET_LINGER_MS: string
   MODEL_WEBSOCKET_MESSAGE_BYTES_MAX?: string
   OBJECT_MEMORY_BUDGET_BYTES?: string
   PROMPT_CACHE_PRIME_MS?: string
-  RUNTIME_MEMORY_BUDGET_BYTES: string
   PYTHON_CPU_MS?: string
-  RUNNER_ENABLED?: string
+  RECOVERY_BACKOFF_MS?: string
+  RECOVERY_DELAY_MS: string
   REMOTE_MAX_FRAME_BYTES: string
   REMOTE_TIMEOUT_MS: string
+  RUNNER_ENABLED?: string
+  RUNTIME_MEMORY_BUDGET_BYTES: string
   SESSION_LOCATION_HINT?: DurableObjectLocationHint
   SESSION_POOL?: DurableObjectNamespace<Pool.SessionPool>
   SESSION_POOL_BINDING_CACHE_S?: string
   SESSION_POOL_CACHED_NAMES?: string
+  SESSIONS: DurableObjectNamespace
+  WORKERS_AI_ACCOUNT_ID?: string
 }
 
 export type Thinking = Contracts.Thinking
@@ -94,11 +73,6 @@ export const refusalFallbacks: readonly Contracts.RefusalFallback[] = ['return_o
 
 export const defaultProvider: Contracts.ModelProvider = 'claude'
 
-const instructionsError = 'project_instructions must be a string of at most 32768 characters'
-function instructionsText(value: unknown): boolean {
-  return typeof value === 'string' && value.length <= 32_768
-}
-
 export { codexSwitches, finishLevers }
 
 export const codexLimits = ['context_window', 'max_output_tokens', 'min_wait_ms'] as const
@@ -113,167 +87,89 @@ export const codexOrchestrations: readonly Contracts.CodexOrchestration[] = [
 
 export type SessionAuthority = {
   account_id: string
-  session_id: string
   executor_id?: string
+  session_id: string
   session_name?: string
 }
 
 export type SessionDescriptor = SessionAuthority & {
-  provider?: Contracts.ModelProvider
-  model?: string
-  thinking?: Contracts.Thinking
-  web_search?: boolean
-  project_instructions?: string
-  claude_orchestration?: Contracts.ClaudeOrchestration
-  codex_orchestration?: Contracts.CodexOrchestration
-  deadline?: Contracts.Deadline
-  refusal_fallback?: Contracts.RefusalFallback
   brief_final?: boolean
   brief_finish?: boolean
+  claude_orchestration?: Contracts.ClaudeOrchestration
   clearing_cache_floors?: boolean
   codesign?: boolean
+  codex_orchestration?: Contracts.CodexOrchestration
+  codex_subscription?: boolean
+  compact_instructions?: boolean
+  context_window?: number
+  deadline?: Contracts.Deadline
   escalate?: Contracts.Escalate
-  fold_finish?: boolean
+  expires_at?: number
   finish_ambiguity?: boolean
   finish_check?: boolean
   finish_check_min_requests?: number
   finish_retries?: number
+  fold_finish?: boolean
+  grant?: unknown
+  hand?: string
+  hand_token?: string
   late_finish_check_ms?: number
   lean_cells?: boolean
-  tool_repair?: boolean
-  low_effort_rounds?: boolean
-  persist_finish?: boolean
-  omit_media_on_empty_cut?: boolean
-  persistence_nudge?: boolean
-  result_effort?: Contracts.Effort
-  skip_finish_check?: boolean
-  stop_at_target?: boolean
-  subagents?: boolean
-  tool_result_clearing?: Contracts.ToolResultClearing
-  tool_result_tokens?: number
-  yield_floor_ms?: number
-  stall_nudge_ms?: number
-  yield_share?: number
-  compact_instructions?: boolean
-  context_window?: number
   lean_tool_arguments?: boolean
   lenient_patches?: boolean
+  low_effort_rounds?: boolean
   max_output_tokens?: number
   min_wait_ms?: number
-  session_name: string
-  verification_requested?: boolean
-  single_verification?: boolean
-  subscription: boolean
-  codex_subscription?: boolean
+  model?: string
+  omit_media_on_empty_cut?: boolean
   payer?: Contracts.Payer
-  hand?: string
+  persist_finish?: boolean
+  persistence_nudge?: boolean
+  project_instructions?: string
+  provider?: Contracts.ModelProvider
   read_only?: boolean
   recorded?: boolean
-  grant?: unknown
-  expires_at?: number
-  hand_token?: string
+  refusal_fallback?: Contracts.RefusalFallback
+  result_effort?: Contracts.Effort
+  session_name: string
+  single_verification?: boolean
+  skip_finish_check?: boolean
+  stall_nudge_ms?: number
+  stop_at_target?: boolean
+  subagents?: boolean
+  subscription: boolean
+  thinking?: Contracts.Thinking
+  tool_repair?: boolean
+  tool_result_clearing?: Contracts.ToolResultClearing
+  tool_result_tokens?: number
+  verification_requested?: boolean
+  web_search?: boolean
+  yield_floor_ms?: number
+  yield_share?: number
 }
 
 export type ModelDispatch = {
-  provider?: Contracts.ModelProvider
   authority: SessionAuthority
   endpoint: string
   headers: [string, string][]
   length?: number
   origin: string | null
+  payer?: Contracts.Payer
+  provider?: Contracts.ModelProvider
   subagent: Contracts.Subagent | null
   subscription: boolean
-  payer?: Contracts.Payer
 }
-
-type ModelHead = {
-  abort: AbortController
-  chained: boolean
-  digest: Promise<string>
-  id: string
-  key: string
-  length: number
-  response: Promise<Response>
-}
-
-type ModelChain = { body: Uint8Array<ArrayBuffer>; delta: number; id: string; next: number | null }
-
-type ModelChainNode = {
-  base: string | null
-  bytes: Uint8Array
-  length: number
-  prefix: number
-  suffix: number
-}
-
-function chainPieces(
-  nodes: Map<string, ModelChainNode>,
-  id: string,
-  start: number,
-  end: number,
-  into: Uint8Array[],
-): boolean {
-  const node = nodes.get(id)
-  if (!node || end > node.length) return false
-  if (node.base === null) {
-    into.push(node.bytes.subarray(start, end))
-    return true
-  }
-  const base = nodes.get(node.base)
-  if (!base || node.prefix + node.suffix > base.length) return false
-  const literal = node.prefix + node.bytes.byteLength
-  if (
-    start < node.prefix &&
-    !chainPieces(nodes, node.base, start, Math.min(end, node.prefix), into)
-  )
-    return false
-  if (start < literal && end > node.prefix)
-    into.push(
-      node.bytes.subarray(
-        Math.max(start, node.prefix) - node.prefix,
-        Math.min(end, literal) - node.prefix,
-      ),
-    )
-  if (end > literal) {
-    const shift = base.length - node.length
-    if (!chainPieces(nodes, node.base, Math.max(start, literal) + shift, end + shift, into))
-      return false
-  }
-  return true
-}
-
-function sharedEnds(previous: Uint8Array, next: Uint8Array): [number, number] {
-  const most = Math.min(previous.byteLength, next.byteLength)
-  let prefix = 0
-  while (prefix < most && previous[prefix] === next[prefix]) prefix++
-  let suffix = 0
-  while (
-    suffix < most - prefix &&
-    previous[previous.byteLength - 1 - suffix] === next[next.byteLength - 1 - suffix]
-  )
-    suffix++
-  return [prefix, suffix]
-}
-
-async function bodyDigest(body: Uint8Array<ArrayBuffer>): Promise<string> {
-  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))]
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('')
-}
-
-const modelHeadKey = (dispatch: ModelDispatch): string =>
-  headerJson([dispatch.endpoint, dispatch.headers, dispatch.origin, dispatch.provider])
 
 export type SocketDispatch = Pick<
   ModelDispatch,
-  | 'provider'
   | 'authority'
   | 'endpoint'
   | 'headers'
   | 'origin'
+  | 'payer'
+  | 'provider'
   | 'subagent'
   | 'subscription'
-  | 'payer'
 >
 
 export type PrivateBinding = {
@@ -282,123 +178,176 @@ export type PrivateBinding = {
 
 export type HostToolCall = {
   authority: SessionAuthority
-  name: string
-  input: unknown
   context: Contracts.ToolCallContext
   grant?: unknown
-}
-
-const workspaceMemoryBytes = 48 * 1024 * 1024
-
-const workspaceFileBytes = 32 * 1024 * 1024
-const pythonStepsPerMs = 42_000
-const pythonCpuMs = 5_000
-
-function sciOption(
-  sci: Python.Sci | { fetch(input: string, init?: RequestInit): Promise<Response> } | undefined,
-): { sci?: Python.Sci } {
-  if (!sci) return {}
-  return { sci: 'run' in sci || 'module' in sci ? sci : PythonSci.remote(sci) }
-}
-
-// Where the default python.data loader finds the image in the Worker's static assets (env.ASSETS).
-const pythonDataPath = '/nanocode-ts/python.data'
-
-async function assetData(env: unknown): Promise<ArrayBuffer | undefined> {
-  const assets = (env as { ASSETS?: { fetch(input: string): Promise<Response> } } | undefined)
-    ?.ASSETS
-  if (!assets) return undefined
-  const response = await assets.fetch('https://assets.invalid' + pythonDataPath)
-  if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + pythonDataPath)
-  return response.arrayBuffer()
+  input: unknown
+  name: string
 }
 
 export type Principal = {
   account: string
+  expires_at?: number | null
+  grant?: unknown
   read_only?: boolean
   recorded?: boolean
-  grant?: unknown
-  expires_at?: number | null
-}
-
-type TurnTiming = {
-  started: number
-  admitted_at?: number
-  admission_ms?: number
-  alarm_commit_ms?: number
-  commit_wait_ms?: number
-  consumed_ms?: number
-  log_commit_ms?: number
-  pump_wait_ms?: number
-  respond_ms?: number
-  runtime_open_ms?: number
-  runtime_reused?: boolean
-  run_started?: number
-  run_ms?: number
-  recovered?: boolean
-  checkpoints: Timing.Snapshot
-  runtime?: Timing.Snapshot
-}
-type LegacyJob = {
-  request_id: string
-  prompt: string
-  status: string
-  result: string | null
-  scope?: string
-  descriptor?: string
-  cancel_requested?: number
-  first_seq?: number | null
-  last_seq?: number | null
 }
 
 type Binding = {
   account: string
   bound: Map<string, string>
-  host?: string | undefined
+  host: string
   name: string
 }
 
-function bindingCache(env: Env, options: Binding) {
-  if (env.SESSION_POOL_BINDING_CACHE_S === undefined || options.host === undefined) return
-  if (options.host.endsWith('.workers.dev')) return
-  const pool = env.SESSION_POOL!.idFromName('pool').toString()
-  return {
-    seconds: policy(env.SESSION_POOL_BINDING_CACHE_S, 'SESSION_POOL_BINDING_CACHE_S'),
-    url: `https://${options.host}/internal/session-pool/${pool}/${encodeURIComponent(sessionKey(options))}`,
+type HandExecutor = Remote.Executor<WebSocket>
+
+type Watch = {
+  cursor: number
+  live?: boolean
+  watch: string
+}
+
+type Watcher = {
+  descriptor: SessionDescriptor
+  scope: string
+  state: Watch
+}
+
+const decoder = new TextDecoder()
+
+const encoder = new TextEncoder()
+
+const gateSlotSpan = 4294967296n
+
+const handReplaced = 'another hand attached under this name'
+
+const handTag = 'hand'
+
+const invalidHand =
+  'hand names are 1 to 48 lowercase letters, digits, _ or -, starting with a letter or digit; pass --name'
+
+const ownerScope = 'owner'
+
+const tooLarge = "request exceeds the session's storage limit"
+
+const watchTag = 'watch'
+
+const optionalTables = {
+  hand_requests: [
+    'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, reply TEXT, replied INTEGER, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
+    'CREATE INDEX IF NOT EXISTS hand_request_calls ON hand_requests (session_id, call_id)',
+  ],
+  hand_sockets: [
+    'CREATE TABLE IF NOT EXISTS hand_sockets (connection TEXT PRIMARY KEY, scope TEXT NOT NULL, hand TEXT NOT NULL, catalog TEXT NOT NULL, descriptor TEXT NOT NULL DEFAULT "") WITHOUT ROWID',
+  ],
+  hand_updates: [
+    'CREATE TABLE IF NOT EXISTS hand_updates (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, frame TEXT NOT NULL, PRIMARY KEY (hand, runtime, id, seq)) WITHOUT ROWID',
+  ],
+  pending_steers: [
+    'CREATE TABLE IF NOT EXISTS pending_steers (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, request_id TEXT NOT NULL, prompt TEXT NOT NULL, created_at INTEGER NOT NULL)',
+  ],
+  pending_turns: [
+    'CREATE TABLE IF NOT EXISTS pending_turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID',
+  ],
+  subagent_directories: [
+    'CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID',
+  ],
+  watch_sockets: [
+    'CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID',
+  ],
+} as const
+
+type OptionalTable = keyof typeof optionalTables
+
+function handName(value: unknown): value is string {
+  return typeof value === 'string' && Executor.idPattern.test(value)
+}
+
+function handRequestKey(hand: string, runtime: string, id: number): string {
+  return `${hand}\0${runtime}\0${id}`
+}
+
+function runtimeOf(catalog: string | undefined): string | undefined {
+  if (!catalog) return undefined
+  try {
+    const parsed = JSON.parse(catalog) as { runtime_id?: unknown }
+    return typeof parsed.runtime_id === 'string' && parsed.runtime_id
+      ? parsed.runtime_id
+      : undefined
+  } catch {
+    return undefined
   }
 }
 
-function sessionKey(options: Binding): string {
+function advertisedNameOf(catalog: string | undefined): string | undefined {
+  if (!catalog) return undefined
+  try {
+    const parsed = JSON.parse(catalog) as { hand?: unknown; name?: unknown }
+    const candidate = typeof parsed.name === 'string' ? parsed.name : parsed.hand
+    return typeof candidate === 'string' && handName(candidate) ? candidate : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function requestedYield(operation: unknown): number {
+  const value = (operation as { yield_time_ms?: unknown } | null)?.yield_time_ms
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.min(value, 600_000)
+    : 0
+}
+
+function resetAfterDelete(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /deleted|reset|abort/i.test(message)
+}
+
+function sessionKey(options: Pick<Binding, 'account' | 'name'>): string {
   return JSON.stringify([options.account, options.name])
 }
 
-async function boundSession(env: Env, options: Binding): Promise<string | undefined> {
-  const cached = options.bound.get(sessionKey(options))
-  if (cached) return cached
+function bindingCache(env: Env, options: Binding): Request | undefined {
+  if (!env.SESSION_POOL || !env.SESSION_POOL_BINDING_CACHE_S) return undefined
+  return new Request(
+    `https://${options.host}/_nanocode/session-pool/${encodeURIComponent(sessionKey(options))}`,
+  )
+}
 
+async function boundSession(env: Env, options: Binding): Promise<string | undefined> {
+  const key = sessionKey(options)
+  const hit = options.bound.get(key)
+  if (hit) {
+    options.bound.delete(key)
+    options.bound.set(key, hit)
+    return hit
+  }
   const shared = bindingCache(env, options)
-  const stored = shared ? await caches.default.match(shared.url) : undefined
-  if (!stored) return
-  const id = await stored.text()
-  remember(env, options, { id, shared: undefined })
+  if (!shared) return undefined
+  const cached = await caches.default.match(shared)
+  const id = cached ? await cached.text() : undefined
+  if (id) remember(env, options, { id, shared: undefined })
   return id
 }
 
 function remember(
   env: Env,
   options: Binding,
-  binding: { id: string; shared: ReturnType<typeof bindingCache> },
+  value: { id: string; shared: Request | undefined },
 ): void {
-  if (binding.shared)
-    void caches.default.put(
-      binding.shared.url,
-      new Response(binding.id, {
-        headers: { 'cache-control': `max-age=${binding.shared.seconds}` },
-      }),
-    )
-  options.bound.set(sessionKey(options), binding.id)
-  if (options.bound.size > policy(env.SESSION_POOL_CACHED_NAMES ?? '', 'SESSION_POOL_CACHED_NAMES'))
-    options.bound.delete(options.bound.keys().next().value!)
+  const key = sessionKey(options)
+  options.bound.delete(key)
+  options.bound.set(key, value.id)
+  const cap = env.SESSION_POOL_CACHED_NAMES ? Number(env.SESSION_POOL_CACHED_NAMES) : 1024
+  while (options.bound.size > cap) options.bound.delete(options.bound.keys().next().value!)
+  if (value.shared && env.SESSION_POOL_BINDING_CACHE_S) {
+    const ttl = Number(env.SESSION_POOL_BINDING_CACHE_S)
+    void caches.default
+      .put(
+        value.shared,
+        new Response(value.id, { headers: { 'cache-control': `public, max-age=${ttl}` } }),
+      )
+      .catch(() => undefined)
+  }
 }
 
 async function sessionObject(env: Env, options: Binding): Promise<DurableObjectStub> {
@@ -467,2347 +416,729 @@ async function sessionFetch(
   }
 }
 
-const handName = (value: unknown): value is string =>
-  typeof value === 'string' && Executor.idPattern.test(value)
-const decoder = new TextDecoder()
-
-async function bodyText(request: Request, limit: number): Promise<string | undefined> {
-  if (!request.body) return ''
-  const reader = request.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    total += value.byteLength
-    if (total > limit) {
-      await reader.cancel().catch(() => {})
-      return undefined
-    }
-    chunks.push(value)
-  }
-  const bytes = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return decoder.decode(bytes)
-}
-const handTag = 'hand'
-const handReplaced = 'another hand attached under this name'
-const invalidHand =
-  'hand names are 1 to 48 lowercase letters, digits, _ or -, starting with a letter or digit; pass --name'
-const watchTag = 'watch'
-
-type Watch = { watch: string; cursor: number; live?: boolean }
-type Watcher = { state: Watch; scope: string; descriptor: SessionDescriptor }
-type HandExecutor = Remote.Executor<WebSocket>
-type Admission = Omit<Parameters<AgentRuntime.AgentRuntime['submit']>[1], 'buffered'>
-const perRequestSocketHeaders = new Set(['thread-id', 'x-client-request-id', 'x-codex-turn-state'])
-
-function spareKey(request: Contracts.SpareSocket['request']): string {
-  return JSON.stringify([
-    request.provider,
-    request.origin,
-    request.subagent,
-    request.headers
-      .map(([name, value]) => [name.toLowerCase(), value])
-      .filter(([name]) => !perRequestSocketHeaders.has(name!))
-      .sort(([a], [b]) => (a! < b! ? -1 : a! > b! ? 1 : 0)),
-  ])
+function toBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value
+  if (value instanceof ArrayBuffer) return new Uint8Array(value)
+  throw new Error('expected blob bytes from SQLite')
 }
 
-function socketOpen(socket: Contracts.MessageSocket): boolean {
-  const state = (socket as { readyState?: number }).readyState
-  return state === undefined || state === 1
-}
-
-function closeQuietly(socket: Contracts.MessageSocket): void {
-  try {
-    socket.close(1000, 'closed')
-  } catch {}
-}
-
-type ParkedHandshake = {
-  key: string
-  settled: Promise<Contracts.SpareSocket | undefined>
-  claimed: boolean
-}
-
-type Opened = {
-  opening: string
-  runtime: Promise<AgentRuntime.AgentRuntime>
-  resident?: AgentRuntime.AgentRuntime
-}
-type Lifecycle = {
-  instance?: Promise<AgentRuntime.AgentRuntime>
-  opened?: Opened
-  prewarmed?: { session: string; provider: string; model: string; executor: string }
-}
-type Connection = { executor: HandExecutor; hand: string; runtime: string | null }
-type HandCheck = {
-  allowed: boolean | Promise<boolean>
-  descriptor: SessionDescriptor
-  expires: number
-}
-const ownerScope = 'owner'
-const unfinishedStatuses = new Set(['queued', 'running'])
-const interruptedNote = 'Agent execution interrupted; recovery scheduled'
-
-const pumpResets = 4
-
-const subagentScanPages = 32
-
-const prestartKey = 'prestarted'
-const waitingKey = 'retry_waiting'
-const schemaKey = 'schema'
-const schemaVersion = '1'
-
-const optionalTables = {
-  hand_requests: [
-    'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, replied INTEGER, reply TEXT, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
-    'CREATE INDEX IF NOT EXISTS hand_request_calls ON hand_requests (session_id, call_id)',
-  ],
-  hand_sockets: [
-    'CREATE TABLE IF NOT EXISTS hand_sockets (connection TEXT PRIMARY KEY, scope TEXT NOT NULL, hand TEXT NOT NULL, catalog TEXT NOT NULL, descriptor TEXT) WITHOUT ROWID',
-  ],
-  hand_updates: [
-    'CREATE TABLE IF NOT EXISTS hand_updates (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, frame TEXT NOT NULL, PRIMARY KEY (hand, runtime, id, seq)) WITHOUT ROWID',
-  ],
-  model_head_chain: [
-    'CREATE TABLE IF NOT EXISTS model_head_chain (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT, base TEXT, prefix INTEGER NOT NULL, suffix INTEGER NOT NULL, length INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID',
-  ],
-  model_heads: [
-    'CREATE TABLE IF NOT EXISTS model_heads (scope TEXT NOT NULL, id TEXT NOT NULL, dispatch TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (scope, id)) WITHOUT ROWID',
-  ],
-  subagent_directories: [
-    'CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID',
-  ],
-  watch_sockets: [
-    'CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID',
-  ],
-} as const
-
-type OptionalTable = keyof typeof optionalTables
-
-function requestedYield(operation: unknown): number {
-  const body = operation as { input?: unknown; run_time_ms?: unknown; source?: unknown } | undefined
-  if (typeof body?.run_time_ms === 'number') return body.run_time_ms
-  const requested = (() => {
-    try {
-      if (typeof body?.source === 'string') {
-        const pragma = body.source.split('\n', 1)[0]?.trimStart()
-        return pragma?.startsWith('// @exec:')
-          ? JSON.parse(pragma.slice('// @exec:'.length))
-          : undefined
-      }
-      if (typeof body?.input === 'string') return JSON.parse(body.input)
-      return body?.input
-    } catch {
-      return undefined
-    }
-  })() as { yield_time_ms?: unknown } | undefined
-  return typeof requested?.yield_time_ms === 'number' ? requested.yield_time_ms : 0
-}
-
-function childTurn(report: Contracts.TurnReport): Contracts.ChildTurn {
-  if (report.status === 'completed')
-    return {
-      status: 'completed',
-      final_message: String((report['ok'] as { message?: unknown } | undefined)?.message ?? ''),
-      turn_id: null,
-      usage: (report['ok'] as { usage?: unknown } | undefined)?.usage ?? null,
-    }
-  if (report.status === 'cancelled') return { status: 'cancelled' }
-  return { status: 'failed', detail: String(report['error'] ?? report.status) }
-}
-
-function nextTask(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0))
-}
-
-function runtimeOf(catalog: string | undefined): string | null {
-  if (catalog === undefined) return null
-  try {
-    const runtime = (JSON.parse(catalog) as { runtime_id?: unknown }).runtime_id
-    return typeof runtime === 'string' ? runtime : null
-  } catch {
-    return null
-  }
-}
-
-function handRequestKey(hand: string, runtime: string, id: number): string {
-  return `${hand}\u0000${runtime}\u0000${id}`
-}
-
-function executorFailure(error: unknown): Contracts.HostFailureError {
-  const message = error instanceof Error ? error.message : String(error)
-  if (!(error instanceof Executor.RejectedError))
-    return new Contracts.HostFailureError(message, 'unreachable', false)
-  if (error.status === 401 || error.status === 403)
-    return new Contracts.HostFailureError(message, 'unauthorized', true)
-  if (
-    error.status === 501 ||
-    (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429)
-  )
-    return new Contracts.HostFailureError(message, 'rejected', true)
-  return new Contracts.HostFailureError(message, 'unavailable', false)
+function gateCheckSigned(body: Uint8Array): string {
+  if (body.length < 8) throw new Error('a gate body is shorter than its check word')
+  const view = new DataView(body.buffer, body.byteOffset + body.byteLength - 8, 8)
+  return BigInt.asIntN(64, view.getBigUint64(0, true)).toString()
 }
 
 export function create<E extends Env>(options: create.Options<E>): create.ReturnType<E> {
-  const plans = options.plans
-    ? Plans.create<E & Plans.Env>({
-        ...options.plans,
-        egress: options.egress,
-        authenticate: options.authenticate,
-      })
-    : undefined
+  const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
+  const runner = AppRunner.create<E>({ app: options, valueLimit })
+  const plans = runner.plans
   const egress = (env: E): PrivateBinding =>
     plans ? plans.egress(env as E & Plans.Env) : options.egress(env)
   const bound = new Map<string, string>()
-  const primed = new Map<Contracts.ModelProvider, number>()
-  let promptCachePrimedAt: number | undefined
-  const primeModel = (env: E, provider: unknown, model: unknown): Promise<void> =>
-    egress(env)
-      .fetch(
-        new Request('https://egress.internal/prime', {
-          method: 'POST',
-          headers: {
-            'x-nanocode-model': headerJson({
-              provider,
-              model:
-                typeof model === 'string' && model
-                  ? model
-                  : provider === 'codex'
-                    ? 'gpt-6.1-sol'
-                    : (env.CLAUDE_MODEL ?? 'claude-opus-5-5'),
-            }),
-          },
-        }),
-      )
-      .then((response) => response.body?.cancel())
-      .catch(() => undefined)
-  const subscribes =
-    options.subscription ??
-    (plans &&
-      ((account: string, env: E, provider: Contracts.ModelProvider) =>
-        plans.subscription(account, env as E & Plans.Env, provider)))
-  const served = (
-    provider: Contracts.ModelProvider,
-    model: string | undefined,
-    subscribed: boolean,
-    payer?: Contracts.Payer,
-  ) =>
-    payer !== 'deployment' &&
-    payer !== 'wallet' &&
-    subscribed &&
-    !(provider === 'codex' && workersAiModel(model)) &&
-    (!plans || PlanModels.serves(provider, model))
-  const offered: readonly Contracts.Payer[] =
-    options.payers ?? (plans || options.subscription ? ['deployment', 'plan'] : ['deployment'])
-  const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
-  const driver = options.driver === 'worker' ? WorkerDriver.create() : undefined
-  const tooLarge = `request bodies are limited to ${valueLimit} bytes`
-  const isolate: { loaded?: number; objects: number; prestarted?: number } = { objects: 0 }
-  class AgentSession extends DurableObject<E> {
-    private readonly store: Checkpoints.Checkpoints
+
+  class AgentSession extends DurableObject<E> implements AppRunner.AgentSessionStub {
+    private activeCache = new Map<string, { allowed: boolean; at: number }>()
     private readonly blobs: Blobs.Blobs
-    private readonly metadata: Metadata.Metadata
-    private readonly lifecycles = new Map<string, Lifecycle>()
-    private readonly buffered = new WeakMap<AgentRuntime.AgentRuntime, Map<string, Admission>>()
-    private readonly efforts = new WeakMap<AgentRuntime.AgentRuntime, Thinking>()
-    private readonly blocked = new Set<string>()
-    private readonly driving = new Map<string, string>()
-    private binding?: Promise<void>
-    private dispatching?: () => void
-    private readonly watchers = new Map<WebSocket, Watcher>()
-    private queue: 'unknown' | 'pending' | 'empty' = 'unknown'
-    private admissions = 0
-    private watcherFlush: 'idle' | 'running' | 'again' = 'idle'
+    private readonly cancelled = new Set<string>()
+    private readonly checkpoints: Checkpoints.Checkpoints
+    private readonly connections = new Map<
+      string,
+      { executor: HandExecutor; hand: string; runtime: string | undefined }
+    >()
+    private readonly counts = {
+      alarms: 0,
+      events_written: 0,
+      requests: 0,
+      rpcs: 0,
+    }
+    private deleted = false
+    private readonly eventHub: EventHub.EventHub
+    private readonly handAuthority = new Map<string, SessionDescriptor>()
+    private readonly handChecks = new Map<string, { allowed: boolean; at: number }>()
+    private readonly handRequested = new Map<string, number>()
+    private handRequestsPruned = 0
+    private readonly handSockets = new Map<WebSocket, HandExecutor>()
+    private readonly handUpdates = new Map<string, { bytes: number; frames: string[] }>()
+    private handVersion = 0
     private readonly hands = new Map<
       string,
       Map<string, { connection: string; executor: HandExecutor; ready: boolean }>
     >()
-    private readonly connections = new Map<string, Connection>()
-    private readonly handSockets = new Map<WebSocket, HandExecutor>()
     private readonly heldCatalogs = new Map<string, { definitions: string; holders: number }>()
-    private readonly handAuthority = new Map<string, SessionDescriptor>()
-    private readonly handChecks = new Map<string, HandCheck>()
-    private readonly rechecks = new Set<WebSocket>()
-    private readonly handFrames = new Map<WebSocket, Promise<void>>()
-    private readonly handReplies = new Map<string, Set<(frame: string) => void>>()
-    private handRequestsPruned = 0
-    private readonly handRequested = new Map<string, number>()
-    private effectSync?: Promise<void>
-    private readonly handUpdates = new Map<string, { bytes: number; frames: string[] }>()
-    private linger?: ReturnType<typeof setTimeout>
-    private readonly spares = new Map<
-      string,
-      { key: string; spare: Contracts.SpareSocket; timer: ReturnType<typeof setTimeout> }
-    >()
-    private readonly handshakes = new Map<string, ParkedHandshake>()
-    private pumping = false
-    private handReady = false
-    private modelAt?: number
-    private compiled?: Promise<void>
-    private readonly steps = new WeakMap<Request, string[]>()
-    private readonly born = Date.now()
-    private hold?: ReturnType<typeof setTimeout>
-    private prestartCommit?: number
-    private prestarted?: number
-
-    private readonly tripwires = new Map<string, string>()
-    private directoryBodies = new Map<string, string>()
-    private directoryEpoch = 0
-    private recorded = false
-    private deleted = false
-    private readonly liveSockets = new WeakMap<WebSocket, EventHub.Cursor>()
-    private eventHub = EventHub.create(
-      () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
-      () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
-    )
-    private leased?: number
-    private retiring?: Promise<void>
-    private runner?: Lease.Held
-    private readonly runnerCancels = new Map<string, Set<(cancel: Lease.Cancel) => void>>()
-    private readonly runnerWaiters = new Set<() => void>()
-    private writing = 0
-    private readonly tables = new Set<string>()
-    private readonly modelDiagnostics: { scope: string; value: unknown }[] = []
-    private readonly modelChains = new Map<string, ModelChain>()
-    private readonly modelChainsSlotted = new Set<string>()
-    private readonly modelHeads = new Map<string, ModelHead[]>()
-    private readonly modelHeadsLive = new Map<string, number>()
-    private readonly handoff: Handoff.Host | undefined
-    private readonly wakers = new Set<() => void>()
-    private readonly begun = new Set<string>()
-    private remoteCalls = 0
-    private readonly timings = new Map<string, Timing.Timings>()
-    private readonly turnTimings = new Map<string, TurnTiming>()
-    private crash?: number
-    private readonly counts = {
-      runtime_initializations: 0,
-      model_dispatches: 0,
-      model_head_aborts: 0,
-      model_head_claims: 0,
-      model_head_prefetches: 0,
-      model_head_skips: 0,
-      model_head_writes: 0,
-      events_written: 0,
-      preparation_writes: 0,
-      preparation_writes_skipped: 0,
-      effect_syncs: 0,
-      alarms: 0,
-      direct_starts: 0,
-      recoveries: 0,
-      runtime_retirements: 0,
-      model_socket_spares: 0,
-      model_socket_reuses: 0,
-      model_socket_adoptions: 0,
-      host_tool_calls: 0,
-      prompt_cache_primes: 0,
-      prompt_cache_prime_failures: 0,
-      requests: 0,
-      child_requests: 0,
-    }
+    private readonly metadata: Metadata.Metadata
+    private sseWatchers = 0
+    private readonly store: Sql.Host
+    private readonly tables: Set<string>
+    private readonly watchSockets = new Map<WebSocket, Watcher>()
 
     constructor(ctx: DurableObjectState, env: E) {
       super(ctx, env)
-      isolate.loaded ??= this.born
-      isolate.objects++
-      this.store = Checkpoints.create(ctx.storage, { valueLimit })
+      this.checkpoints = Checkpoints.create(ctx.storage, { valueLimit })
+      this.store = this.checkpoints
       this.metadata = Metadata.create(ctx.storage)
-      for (const row of ctx.storage.sql
-        .exec("SELECT name FROM sqlite_schema WHERE type = 'table'")
-        .raw())
-        this.tables.add(String(row[0]))
-      const hasMetadata = this.tables.has('metadata')
-      const migrated = hasMetadata && this.metadata.get(schemaKey) === schemaVersion
-      if (!migrated) {
-        ctx.storage.transactionSync(() => {
-          if (!hasMetadata) {
-            ctx.storage.sql.exec(
-              'CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
-            )
-            this.tables.add('metadata')
-          } else {
-            ctx.storage.sql.exec(
-              'DROP INDEX IF EXISTS scoped_events; DROP INDEX IF EXISTS scoped_request_events; DROP TABLE IF EXISTS grant_fences',
-            )
-            Blobs.migrate(ctx.storage)
-            if (
-              !this.store
-                .row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'metadata'")
-                ?.sql?.toString()
-                .includes('WITHOUT ROWID')
-            )
-              ctx.storage.sql.exec(
-                'CREATE TABLE metadata_rows (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID; INSERT INTO metadata_rows SELECT key, value FROM metadata; DROP TABLE metadata; ALTER TABLE metadata_rows RENAME TO metadata',
-              )
-            if (
-              this.tables.has('hand_sockets') &&
-              !ctx.storage.sql
-                .exec('PRAGMA table_info(hand_sockets)')
-                .toArray()
-                .some((column) => column.name === 'descriptor')
-            )
-              ctx.storage.sql.exec('ALTER TABLE hand_sockets ADD COLUMN descriptor TEXT')
-          }
-          if (!this.tables.has('jobs')) this.metadata.set(schemaKey, schemaVersion)
-        })
-      }
-      this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
-      this.handoff =
-        env.MODEL_HANDOFF === undefined
-          ? undefined
-          : Handoff.host({
-              awake: () => this.ctx.waitUntil(this.awake()),
-              deadlineMs: () =>
-                policy(this.env.MODEL_HANDOFF_DEADLINE_MS ?? '', 'MODEL_HANDOFF_DEADLINE_MS'),
-              idle: () => this.nap(),
-              key: (dispatch) => modelHeadKey(dispatch as ModelDispatch),
-              object: () => this.ctx.id.toString(),
-              producer: () => this.env.MODEL_HANDOFF!,
-              start: () => {
-                if (!this.pumping) this.ctx.waitUntil(this.held(this.pump(true)))
-              },
-              storage: {
-                getAlarm: () => this.ctx.storage.getAlarm(),
-                setAlarm: (at) => this.ctx.storage.setAlarm(at),
-              },
-              watched: () =>
-                this.ctx.getWebSockets(watchTag).length > 0 || this.eventHub.listening(),
-            })
-      ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
-      this.restoreHands()
-      this.restoreHandRequests()
-      this.restoreWatchers()
-      this.retryWaiting()
-      this.prefetchModelHeads()
-      if (migrated) return
-
-      if (this.tables.has('jobs')) void ctx.blockConcurrencyWhile(() => this.migrate())
-    }
-
-    private ensureTable(name: OptionalTable): void {
-      if (this.tables.has(name)) return
-      for (const statement of optionalTables[name]) this.ctx.storage.sql.exec(statement)
-      this.tables.add(name)
-    }
-
-    private async migrate(): Promise<void> {
-      const columns = new Set(
-        this.ctx.storage.sql
-          .exec('PRAGMA table_info(jobs)')
+      this.tables = new Set(
+        ctx.storage.sql
+          .exec<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'")
           .toArray()
           .map((row) => row.name),
       )
-      const select = [
-        'request_id',
-        'prompt',
-        'status',
-        'result',
-        ...['scope', 'descriptor', 'cancel_requested', 'first_seq', 'last_seq'].filter((column) =>
-          columns.has(column),
-        ),
-      ].join(', ')
-      const jobs = this.ctx.storage.sql
-        .exec<LegacyJob>(`SELECT ${select} FROM jobs ORDER BY rowid`)
-        .toArray()
-      const ranges = new Map<string, { first: number | null; last: number | null }>()
-      if (this.store.row("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'events'")) {
-        for (const row of this.ctx.storage.sql.exec<{
-          request_id: string
-          first: number | null
-          last: number | null
-        }>(
-          'SELECT request_id, MIN(seq) AS first, MAX(CASE WHEN body LIKE \'{"type":"result"%\' THEN seq END) AS last FROM events WHERE request_id IS NOT NULL GROUP BY request_id',
-        ))
-          ranges.set(row.request_id, row)
-      }
-      const scopes = new Map<string, unknown[]>()
-      for (const job of jobs) {
-        const scope = job.scope ?? ownerScope
-        let descriptor: SessionDescriptor | Record<string, never>
-        try {
-          descriptor = this.descriptorOf(JSON.parse(job.descriptor ?? '{}'))
-        } catch {
-          descriptor = {}
-        }
-        const result = job.result ? JSON.parse(job.result) : undefined
-        const unfinished = unfinishedStatuses.has(job.status)
-        const range = ranges.get(job.request_id)
-        let list = scopes.get(scope)
-        if (!list) scopes.set(scope, (list = []))
-        list.push({
-          request_id: job.request_id,
-          status: job.status,
-          prompt: job.prompt,
-          hand: descriptor.hand,
-          metadata: descriptor,
-          cancel_requested: !!job.cancel_requested,
-          note: unfinished && typeof result?.error === 'string' ? result.error : undefined,
-          first_seq: job.first_seq ?? range?.first ?? undefined,
-          last_seq: unfinished ? undefined : (job.last_seq ?? range?.last ?? undefined),
-          result: unfinished ? undefined : result,
+      if (!this.tables.has('metadata')) {
+        ctx.storage.transactionSync(() => {
+          ctx.storage.sql.exec(
+            'CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
+          )
+          this.metadata.insert('schema', '1')
+        })
+        this.tables.add('metadata')
+      } else if (this.metadata.get('schema') !== '1') {
+        ctx.storage.transactionSync(() => {
+          for (const legacy of ['scoped_events', 'scoped_request_events', 'grant_fences']) {
+            if (this.tables.has(legacy)) {
+              ctx.storage.sql.exec(`DROP TABLE IF EXISTS ${legacy}`)
+              this.tables.delete(legacy)
+            }
+          }
+          if (this.tables.has('blobs')) {
+            Blobs.migrate(ctx.storage)
+            this.tables.delete('blobs')
+            this.tables.add('blob_parts')
+          }
+          this.metadata.set('schema', '1')
         })
       }
-      for (const [scope, turns] of scopes) await (await this.instance(scope)).import(scope, turns)
-      this.ctx.storage.sql.exec('DROP TABLE IF EXISTS event_turns; DROP TABLE jobs')
-      this.metadata.set(schemaKey, schemaVersion)
+      this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
+      this.eventHub = EventHub.create(
+        () => policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
+        () => policy(env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
+      )
+      ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
+      this.restoreHands()
+      this.restoreWatchers()
     }
 
-    async fetch(request: Request): Promise<Response> {
-      this.counts.requests++
-      const arrived = Date.now()
-      const started = performance.now()
-      const writing = options.driver === 'worker' && request.method !== 'GET'
-      if (writing) this.writing++
-      const response = await this.serve(request).finally(() => {
-        if (writing) this.writing--
+    async ackSteers(request: {
+      epoch: number
+      ids: readonly number[]
+    }): Promise<Lease.Stale | { kind: 'acked' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.ctx.storage.transactionSync(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        if (this.tables.has('pending_steers') && request.ids.length > 0) {
+          for (const id of request.ids)
+            this.ctx.storage.sql.exec('DELETE FROM pending_steers WHERE id = ?', id)
+        }
+        return { kind: 'acked' }
       })
-      if (response.webSocket || response.status === 101) return response
-      const timed = new Response(response.body, response)
-      timed.headers.append(
-        'server-timing',
-        'session;dur=' + Math.round(performance.now() - started),
-      )
-      timed.headers.append('server-timing', this.objectTiming())
-      const sent = request.headers.get(Pool.sentHeader)
-      if (sent !== null)
-        timed.headers.append('server-timing', `object_in;dur=${arrived - Number(sent)}`)
-      const steps = this.steps.get(request)
-      if (steps?.length) timed.headers.append('server-timing', steps.join(', '))
-      timed.headers.set(Pool.returnedHeader, String(Date.now()))
-      return timed
     }
 
-    private objectTiming(): string {
-      const now = Date.now()
-      return [
-        `object_age;dur=${now - this.born};desc=${this.counts.requests}`,
-        `object_isolate;dur=${now - isolate.loaded!};desc=${isolate.objects}`,
-        ...(this.prestarted === undefined ? [] : [`object_prestart;dur=${now - this.prestarted}`]),
-        ...(this.prestartCommit === undefined
-          ? []
-          : [`object_prestart_commit;dur=${Math.round(this.prestartCommit)}`]),
-        ...(isolate.prestarted === undefined
-          ? []
-          : [`object_isolate_prestart;dur=${now - isolate.prestarted}`]),
-      ].join(', ')
-    }
-
-    private async serve(request: Request): Promise<Response> {
-      const admitted = performance.now()
-      let operation = 'route'
-      if (this.deleted) return json({ error: 'session deleted' }, 410)
-      try {
-        const url = new URL(request.url)
-        if (url.pathname === '/internal/prestart' && request.method === 'POST') {
-          this.prestarted = Date.now()
-          isolate.prestarted = this.prestarted
-          const hold = request.headers.get(Pool.holdHeader)
-          if (hold !== null) {
-            if (this.hold !== undefined) clearTimeout(this.hold)
-            this.hold = setTimeout(
-              () => {
-                this.hold = undefined
-              },
-              policy(hold, Pool.holdHeader),
-            )
-          }
-          this.metadata.set(prestartKey, String(this.prestarted))
-          const committed = this.ctx.storage.sync().then(() => {
-            this.prestartCommit = performance.now() - admitted
-          })
-          await this.instance(ownerScope)
-          this.prime(
-            [
-              ['claude', undefined],
-              ['codex', undefined],
-            ],
-            undefined,
-          )
-          void options.mcp
-            ?.store?.(this.env)
-            ?.get('nanocode-mcp:prime')
-            .catch(() => undefined)
-          this.compiled ??= this.compile(false).catch((error) => {
-            this.compiled = undefined
-            throw error
-          })
-          await this.compiled
-          this.primePromptCache()
-          await committed
-          return new Response(null, { status: 204 })
-        }
-        if (this.hold !== undefined) clearTimeout(this.hold)
-        this.hold = undefined
-        let descriptor: SessionDescriptor
-        try {
-          descriptor = JSON.parse(request.headers.get('x-nanocode-descriptor') ?? 'null')
-        } catch {
-          return json({ error: 'invalid session authority' }, 400)
-        }
-        if (
-          !descriptor ||
-          typeof descriptor.account_id !== 'string' ||
-          !descriptor.account_id ||
-          typeof descriptor.session_name !== 'string' ||
-          !descriptor.session_name
-        )
-          return json({ error: 'session authority is required' }, 403)
-        const binding = this.metadata.get('authority')
-        const identity = JSON.stringify({
-          account_id: descriptor.account_id,
-          session_name: descriptor.session_name,
-        })
-        if (binding && binding !== identity)
-          return json({ error: 'session authority mismatch' }, 403)
-        const scope = ownerScope
-        const parts = url.pathname.split('/')
-        if (
-          descriptor.hand_token !== undefined &&
-          (parts[2] !== 'hands' ||
-            request.method !== 'GET' ||
-            !this.handTokenMatches(descriptor.hand_token))
-        )
-          return Relay.refuse(request, {
-            reason: 'this hand token is not valid for the session',
-            status: 403,
-          })
-        if (parts[2] === 'delete' && request.method === 'POST') return await this.destroy()
-        if (
-          descriptor.read_only &&
-          (request.method !== 'GET' ||
-            (parts[2] === 'hands' && request.headers.get('upgrade')?.toLowerCase() === 'websocket'))
-        )
-          return json({ error: 'read-only access' }, 403)
-        if (!this.recorded && options.recordSession) {
-          if (this.metadata.get('recorded') === undefined) {
-            if (
-              !descriptor.recorded &&
-              !(await options.recordSession(
-                descriptor.account_id,
-                descriptor.session_name,
-                this.env,
-              ))
-            ) {
-              await this.destroy()
-              return json({ error: 'account not found' }, 403)
-            }
-            this.metadata.insert('recorded', String(Date.now()))
-          }
-          this.recorded = true
-        }
-        if (request.method === 'GET' && parts[2] === 'metrics')
-          return json({
-            ...this.counts,
-            model_handoff: this.handoff?.counts ?? null,
-            object_id: this.ctx.id.toString(),
-            alarm_at: await this.ctx.storage.getAlarm(),
-            database_bytes: this.ctx.storage.sql.databaseSize,
-            model_diagnostics: this.modelDiagnostics
-              .filter((entry) => entry.scope === scope)
-              .map((entry) => entry.value),
-            timing: this.timings.get(scope)?.snapshot() ?? {},
-            checkpoints: {
-              ...this.store.metrics,
-              timing: this.opened(scope)?.resident?.metrics.timing.checkpoints ?? {},
-            },
-            log: this.store.log,
-            resident_runtimes: [...this.lifecycles.values()].filter((found) => found.opened).length,
-            runtime: this.opened(scope)?.resident?.metrics,
-            persisted: this.store.persisted(scope),
-          })
-        if (request.method === 'GET' && parts[2] === 'events') {
-          const cursor = this.cursor(url, request)
-          if (!cursor)
-            return json(
-              {
-                error: `after must be a nonnegative integer and limit must be between 1 and ${policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')}`,
-              },
-              400,
-            )
-          return await this.events(
-            scope,
-            cursor,
-            request.headers.get('accept')?.includes('text/event-stream'),
-            undefined,
-            descriptor,
-          )
-        }
-        if (options.driver === 'worker' && request.method !== 'GET') {
-          if (parts[2] === 'cancel' && parts.length === 4) {
-            const forwarded = await this.forwardCancel(decodeURIComponent(parts[3]!))
-            if (forwarded) return this.cancelReply(forwarded)
-          } else await this.awaitRunner()
-          this.claim()
-        }
-        await this.planned(scope, descriptor)
-        if (parts[2] === 'socket') return this.watch(scope, url, request, descriptor)
-        if (parts[2] === 'hands') {
-          if (request.method === 'POST' && parts.length === 3) {
-            if (descriptor.read_only) return json({ error: 'read-only access' }, 403)
-            let secret = this.metadata.get('hand_token')
-            if (!secret) {
-              secret = HandToken.secret()
-              this.metadata.insert('hand_token', secret)
-            }
-            return json({ token: HandToken.encode({ account: descriptor.account_id, secret }) })
-          }
-          if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405)
-          if (parts.length === 3 && request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
-            const ready = [...(this.hands.get(scope) ?? [])].filter(([, entry]) => entry.ready)
-            return json({
-              hands: ready.map(([hand]) => hand),
-              tools_only: ready
-                .filter(([, entry]) => Remote.toolsOnly(entry.executor.catalog!))
-                .map(([hand]) => hand),
-            })
-          }
-          return this.attachHand(
-            scope,
-            parts.length === 4 ? decodeURIComponent(parts[3]) : undefined,
-            request,
-            descriptor,
-          )
-        }
-        if (parts[2] === 'cancel' && parts.length === 4 && request.method === 'POST')
-          return await this.cancel(decodeURIComponent(parts[3]), scope)
-        if (parts[2] === 'warm') {
-          if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
-          const input = (await request.json().catch(() => null)) as any
-          const provider =
-            this.metadata.get(`model_provider:${scope}`) ?? input?.provider ?? 'claude'
-          if (provider !== 'antigravity' && provider !== 'claude' && provider !== 'codex')
-            return json({ error: 'provider must be antigravity, claude or codex' }, 400)
-          const webSearch = input?.web_search
-          if (webSearch !== undefined && typeof webSearch !== 'boolean')
-            return json({ error: 'web_search must be a boolean' }, 400)
-          if (webSearch !== undefined) descriptor.web_search = webSearch
-          const project = input?.project_instructions
-          if (project !== undefined && !instructionsText(project))
-            return json({ error: instructionsError }, 400)
-          if (project !== undefined)
-            descriptor.project_instructions = (project as string) || undefined
-          const payer = this.metadata.get(`payer:${scope}`) ?? input?.payer
-          if (payer !== undefined && !offered.includes(payer as Contracts.Payer))
-            return json({ error: `payer must be one of ${offered.join(', ')}` }, 400)
-          descriptor.payer = payer as Contracts.Payer | undefined
-          if (input) {
-            const invalid = this.invalidTurn(input)
-            if (invalid) return invalid
-            descriptor.hand = input.hand
-            descriptor.codex_orchestration = input.codex_orchestration
-            descriptor.claude_orchestration = input.claude_orchestration
-            descriptor.subagents = input.subagents
-            this.shapeTurn(descriptor, input)
-          }
-          const instance = this.instance(scope)
-          void instance.catch(() => {})
-          if (this.metadata.get(`model_provider:${scope}`) === undefined)
-            await this.subscribe(descriptor, provider, descriptor.payer)
-          const model =
-            this.metadata.get(`model:${scope}`) ??
-            (typeof input?.model === 'string' && input.model
-              ? input.model
-              : provider === 'codex'
-                ? 'gpt-6.1-sol'
-                : provider === 'antigravity'
-                  ? 'gemini-4-neon'
-                  : (this.env.CLAUDE_MODEL ?? 'claude-opus-5-5'))
-          const opened = this.prewarm(scope, descriptor, provider, model).catch(() => false)
-          if (provider === 'codex' && workersAiModel(model)) {
-            await Promise.all([instance, opened])
-            return new Response(null, { status: 204 })
-          }
-          this.modelAt = Date.now()
-          const [, warmed] = await Promise.all([
-            instance,
-            egress(this.env).fetch(
-              new Request('https://egress.internal/warm', {
-                method: 'POST',
-                headers: {
-                  'x-nanocode-model': headerJson({
-                    provider,
-                    model,
-                    authority: {
-                      account_id: descriptor.account_id,
-                      session_id: '',
-                      session_name: descriptor.session_name,
-                    },
-                    subscription: served(
-                      provider,
-                      model,
-                      provider === 'codex'
-                        ? (descriptor.codex_subscription ?? true)
-                        : descriptor.subscription,
-                      descriptor.payer,
-                    ),
-                    ...(descriptor.payer ? { payer: descriptor.payer } : {}),
-                  }),
-                },
-              }),
-            ),
-            opened,
-          ])
-          await warmed.body?.cancel()
-          return new Response(null, { status: warmed.ok ? 204 : warmed.status })
-        }
-        if (parts[2] === 'crash' && options.chaos && request.method === 'POST') {
-          const after = Number(
-            ((await request.json().catch(() => null)) as { after_ms?: unknown } | null)?.after_ms ??
-              0,
-          )
-          if (!Number.isSafeInteger(after) || after < 0)
-            return json({ error: 'after_ms must be a nonnegative integer' }, 400)
-          this.crash = after
-          return json({ armed: true, after_ms: after })
-        }
-        if (options.remoteSubagents && parts[1] === 'internal' && parts[2]?.startsWith('child_')) {
-          if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
-          return await this.childRoute(scope, parts[2], await request.json(), descriptor)
-        }
-        if (parts[2] === 'files') return await this.files(scope, url, request)
-        if (parts[2] === 'blobs' && parts.length === 4) {
-          if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405)
-          const bytes = await this.blobs.get(decodeURIComponent(parts[3]!))
-          if (!bytes) return json({ error: 'blob not found' }, 404)
-          return new Response(bytes, {
-            headers: {
-              'content-type': 'application/octet-stream',
-              'cache-control': 'private, max-age=31536000, immutable',
-            },
-          })
-        }
-        if (parts[2] === 'side_question') return await this.sideQuestion(scope, request, descriptor)
-        if (parts[2] === 'subagents')
-          return await this.subagents(scope, parts, url, request, descriptor)
-        if (parts[2] !== 'turns') return json({ error: 'route not found' }, 404)
-        if (request.method === 'GET' && parts.length === 4) {
-          const turn = await (await this.instance(scope)).turn(scope, decodeURIComponent(parts[3]))
-          return turn ? json(turn.report) : json({ error: 'request not found' }, 404)
-        }
-        if (request.method !== 'POST' || parts.length !== 3)
-          return json({ error: 'method not allowed' }, 405)
-        const steps: string[] = []
-        this.steps.set(request, steps)
-        let lapped = performance.now()
-        const lap = (name: string) => {
-          const now = performance.now()
-          steps.push(`object_${name};dur=${Math.round(now - lapped)}`)
-          lapped = now
-        }
-        const body = await bodyText(request, valueLimit)
-        lap('body')
-        if (body === undefined) return json({ error: tooLarge }, 413)
-        let input: any
-        try {
-          input = JSON.parse(body)
-        } catch {
-          return json({ error: 'invalid JSON' }, 400)
-        }
-        if (
-          typeof input?.request_id !== 'string' ||
-          !input.request_id.trim() ||
-          typeof input.prompt !== 'string' ||
-          !input.prompt.trim()
-        )
-          return json({ error: 'request_id and prompt must be nonempty strings' }, 400)
-        const invalid = this.invalidTurn(input)
-        if (invalid) return invalid
-        if (input.steer) {
-          const resident = this.opened(scope)?.resident
-          if (
-            resident &&
-            this.driving.has(scope) &&
-            (await resident.steer(input.request_id, input.prompt))
-          )
-            return json({ request_id: input.request_id, status: 'steered' })
-          return json(
-            { error: 'no running turn takes steering; submit the message as a turn' },
-            409,
-          )
-        }
-        const streaming = request.headers.get('accept')?.includes('text/event-stream')
-        const cursor = streaming ? this.cursor(url, request) : undefined
-        if (streaming && !cursor) return json({ error: 'invalid event cursor' }, 400)
-        const executorKey = `executor:${scope}`
-        const providerKey = `model_provider:${scope}`
-        const modelKey = `model:${scope}`
-        const payerKey = `payer:${scope}`
-        const claudeOrchestrationKey = `claude_orchestration:${scope}`
-        const orchestrationKey = `codex_orchestration:${scope}`
-        const subagentsKey = `subagents:${scope}`
-        this.prime(
-          [
-            [
-              this.metadata.get(providerKey) ?? input.provider ?? 'claude',
-              this.metadata.get(modelKey) ?? input.model,
-            ],
-          ],
-          this.metadata.get(payerKey) ?? input.payer,
-        )
-        if (!this.opened(scope)?.resident)
-          void options.mcp
-            ?.store?.(this.env)
-            ?.get('nanocode-mcp:prime')
-            .catch(() => undefined)
-        const subscribing =
-          this.metadata.get(providerKey) === undefined
-            ? this.subscribe(
-                descriptor,
-                input.provider ?? 'claude',
-                this.metadata.get(payerKey) ?? input.payer,
-              )
-            : undefined
-        void subscribing?.catch(() => {})
-        const sessionKey = this.sessionKey(scope)
-        const unbound = () =>
-          this.metadata.get(executorKey) === undefined &&
-          this.metadata.get(providerKey) === undefined &&
-          this.metadata.get(sessionKey) === undefined
-        while (this.binding && unbound()) await this.binding
-        lap('bind')
-        let bound: (() => void) | undefined
-        if (unbound())
-          this.binding = new Promise<void>((resolve) => {
-            bound = resolve
-          })
-        let submitted: Awaited<ReturnType<AgentRuntime.AgentRuntime['submit']>>
-        try {
-          const storedExecutor = this.metadata.get(executorKey)
-          const initialized = this.metadata.get(sessionKey) !== undefined
-          const legacyExecutor = this.legacyExecutor()
-          const boundExecutor = storedExecutor ?? (initialized ? legacyExecutor : undefined)
-          if (
-            boundExecutor !== undefined &&
-            input.executor !== undefined &&
-            input.executor !== boundExecutor
-          )
-            return json({ error: 'session executor is immutable; create a new session' }, 409)
-          const executor = input.executor ?? boundExecutor ?? legacyExecutor
-          descriptor.executor_id = executor || undefined
-          descriptor.hand = input.hand
-          const boundProvider =
-            this.metadata.get(providerKey) ?? (initialized ? 'claude' : undefined)
-          descriptor.provider = input.provider ?? boundProvider ?? 'claude'
-          operation = 'admit'
-          const admitter = await this.instance(scope)
-          lap('instance')
-          const rejected = await admitter.admit(
-            input.request_id,
-            boundProvider === undefined ? null : String(boundProvider),
-            descriptor.provider!,
-          )
-          lap('admit')
-          if (rejected === 'reserved_request_id')
-            return json({ error: 'request_id prefix is reserved' }, 400)
-          if (rejected === 'provider_changed')
-            return json({ error: 'session provider is immutable; create a new session' }, 409)
-          const boundModel = this.metadata.get(modelKey) ?? (initialized ? null : undefined)
-          if (boundModel !== undefined && input.model !== undefined && input.model !== boundModel)
-            return json({ error: 'session model is immutable; create a new session' }, 409)
-          descriptor.model = input.model ?? (boundModel === null ? undefined : boundModel)
-          const boundPayer = this.metadata.get(payerKey) as Contracts.Payer | undefined
-          if (boundPayer !== undefined && input.payer !== undefined && input.payer !== boundPayer)
-            return json({ error: 'session payer is immutable; create a new session' }, 409)
-          descriptor.payer = input.payer ?? boundPayer
-          const boundOrchestration = (this.metadata.get(orchestrationKey) ??
-            (initialized ? 'code_mode' : undefined)) as Contracts.CodexOrchestration | undefined
-          if (
-            boundOrchestration !== undefined &&
-            input.codex_orchestration !== undefined &&
-            input.codex_orchestration !== boundOrchestration
-          )
-            return json(
-              { error: 'session codex_orchestration is immutable; create a new session' },
-              409,
-            )
-          descriptor.codex_orchestration = input.codex_orchestration ?? boundOrchestration
-          const boundClaudeOrchestration = (this.metadata.get(claudeOrchestrationKey) ??
-            (initialized ? 'code_mode' : undefined)) as Contracts.ClaudeOrchestration | undefined
-          if (
-            boundClaudeOrchestration !== undefined &&
-            input.claude_orchestration !== undefined &&
-            input.claude_orchestration !== boundClaudeOrchestration
-          )
-            return json(
-              { error: 'session claude_orchestration is immutable; create a new session' },
-              409,
-            )
-          descriptor.claude_orchestration = input.claude_orchestration ?? boundClaudeOrchestration
-          const storedSubagents = this.metadata.get(subagentsKey)
-          const sessionSubagents =
-            storedSubagents === undefined ? undefined : storedSubagents === 'true'
-          const boundSubagents =
-            sessionSubagents ?? (initialized ? options.subagents !== false : undefined)
-          if (
-            boundSubagents !== undefined &&
-            input.subagents !== undefined &&
-            input.subagents !== boundSubagents
-          )
-            return json({ error: 'session subagents is immutable; create a new session' }, 409)
-          descriptor.subagents = input.subagents ?? sessionSubagents
-          this.shapeTurn(descriptor, input)
-          descriptor.thinking = input.thinking
-          descriptor.web_search = input.web_search
-          descriptor.project_instructions = input.project_instructions || undefined
-          operation = 'subscribe'
-          await subscribing
-          lap('subscribe')
-          if (descriptor.provider === 'codex')
-            descriptor.subscription = descriptor.codex_subscription ?? true
-          const subscribed = descriptor.subscription
-          descriptor.subscription = served(
-            descriptor.provider ?? 'claude',
-            descriptor.model,
-            descriptor.subscription,
-            descriptor.payer,
-          )
-          if (descriptor.payer === 'plan' && !descriptor.subscription)
-            return json(
-              {
-                error: subscribed
-                  ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(descriptor.provider ?? 'claude')} plan`
-                  : `sign in to your ${PlanModels.name(descriptor.provider ?? 'claude')} plan first, or choose another payer`,
-              },
-              403,
-            )
-          policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-          const current = this.metadata.get('authority')
-          if (current && current !== identity) throw new Error('session authority mismatch')
-          operation = 'images'
-          const images =
-            options.workspace === false ||
-            (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-              ? []
-              : await Files.promptImages(
-                  SqlFileSystem.create(this.store, { scope }),
-                  input.images,
-                  {
-                    root: options.workspace?.cwd ?? '/workspace',
-                  },
-                )
-          lap('images')
-          const admission: Admission = {
-            request_id: input.request_id,
-            prompt: input.prompt,
-            ...(images.length ? { images } : {}),
-            hand: input.hand,
-            ...(Number.isSafeInteger(input.instruction_revision)
-              ? { instruction_revision: input.instruction_revision }
-              : {}),
-            metadata: descriptor,
-          }
-          operation = 'submit'
-          const admitting = await this.instance(scope)
-          submitted = await admitting.submit(
-            scope,
-            streaming ? { buffered: true, ...admission } : admission,
-          )
-          lap('submit')
-          if (submitted.submitted === 'too_large')
-            return json(
-              {
-                error: "request exceeds the session's storage limit",
-                bytes: submitted.bytes,
-                limit: submitted.limit,
-              },
-              413,
-            )
-          if (submitted.submitted === 'conflict')
-            return json(
-              { error: 'request_id already belongs to different input or authority' },
-              409,
-            )
-          if (submitted.submitted === 'accepted') {
-            operation = 'bind'
-            this.metadata.transaction(() => {
-              this.metadata.insert('authority', identity)
-              this.metadata.insert(providerKey, descriptor.provider!)
-              if (descriptor.model !== undefined) this.metadata.insert(modelKey, descriptor.model)
-              if (descriptor.payer !== undefined) this.metadata.insert(payerKey, descriptor.payer)
-              this.metadata.insert(
-                claudeOrchestrationKey,
-                descriptor.claude_orchestration ?? 'code_mode',
-              )
-              this.metadata.insert(orchestrationKey, descriptor.codex_orchestration ?? 'code_mode')
-              if (descriptor.subagents !== undefined)
-                this.metadata.insert(subagentsKey, String(descriptor.subagents))
-              this.metadata.insert(executorKey, executor)
-              this.sessionId(scope, descriptor.session_id || this.claimPrewarmed(scope, descriptor))
-            })
-            if (streaming) {
-              let held = this.buffered.get(admitting)
-              if (!held) this.buffered.set(admitting, (held = new Map()))
-              held.set(admission.request_id, admission)
-            }
-            this.queue = 'pending'
-            this.admissions++
-            this.turnTimings.set(input.request_id, { started: admitted, checkpoints: {} })
-          }
-        } finally {
-          if (bound) {
-            this.binding = undefined
-            bound()
-          }
-        }
-        const turn = submitted.turn
-        if (cursor && submitted.submitted === 'accepted' && cursor.after >= turn.first_seq)
-          cursor.after = turn.first_seq - 1
-        const unfinished = unfinishedStatuses.has(turn.report.status)
-        const accepted = submitted.submitted === 'accepted'
-        const direct =
-          !!cursor &&
-          unfinished &&
-          accepted &&
-          !this.pumping &&
-          scope === ownerScope &&
-          descriptor.hand === undefined &&
-          this.resident(scope, descriptor)
-        operation = 'dispatch'
-        if (direct) await this.dispatchFirst()
-        lap('dispatch')
-        const committing = accepted ? this.turnTimings.get(input.request_id) : undefined
-        if (committing)
-          void this.ctx.storage.sync().then(() => {
-            committing.log_commit_ms = performance.now() - admitted
-          })
-        const recoverBy = Date.now() + policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-        const armed =
-          unfinished && (direct || !this.pumping) ? await this.ctx.storage.getAlarm() : null
-        if (unfinished && (direct || !this.pumping) && (armed === null || armed > recoverBy))
-          await this.ctx.storage.setAlarm(recoverBy).catch((error: unknown) => {
-            if (direct) this.ctx.abort(`admission of ${input.request_id} failed: ${String(error)}`)
-            throw error
-          })
-        if (committing)
-          void this.ctx.storage.sync().then(() => {
-            committing.alarm_commit_ms = performance.now() - admitted
-          })
-        lap('alarm')
-        if (submitted.submitted === 'accepted') {
-          const timing = this.turnTimings.get(input.request_id)
-          if (timing) {
-            timing.admission_ms = performance.now() - admitted
-            timing.admitted_at = performance.now()
-          }
-        }
-        const deferred = !!cursor && unfinished && accepted && !direct
-        if (unfinished && !this.pumping && !deferred && !direct) {
-          this.counts.direct_starts++
-          this.ctx.waitUntil(this.held(this.pump(true)))
-        }
-        if (cursor) {
-          if (!unfinished && (turn.last_seq === null || cursor.after >= turn.last_seq))
-            return new Response(null, {
-              headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-store' },
-            })
-          let consumed!: () => void
-          const taken = new Promise<void>((resolve) => {
-            consumed = resolve
-          })
-          const response = await this.events(
-            scope,
-            cursor,
-            true,
-            input.request_id,
-            descriptor,
-            deferred ? consumed : undefined,
-          )
-          lap('events')
-          if (deferred) {
-            const timing = this.turnTimings.get(input.request_id)
-            if (timing) timing.respond_ms = performance.now() - admitted
-            this.ctx.waitUntil(
-              taken.then(() => {
-                if (timing) timing.consumed_ms = performance.now() - admitted
-                if (this.pumping) return
-                this.counts.direct_starts++
-                return this.held(this.pump(true))
-              }),
-            )
-          }
-          return response
-        }
-        return json(turn.report, unfinished ? 202 : 200)
-      } catch (error) {
-        if (error instanceof URIError) return json({ error: 'invalid request encoding' }, 400)
-        if (error instanceof Error && error.message.includes('SQLITE_TOOBIG'))
-          return json({ error: "request exceeds the session's storage limit" }, 413)
-        console.error('Session operation failed', {
-          object_id: this.ctx.id.toString(),
-          method: request.method,
-          operation,
-          error: error instanceof Error ? (error.stack ?? error.message) : String(error),
-        })
-        return json({ error: 'session operation failed' }, 503)
-      }
-    }
-
-    private childRuns = new Map<
-      string,
-      { done: Promise<Contracts.ChildTurn>; resolve: (turn: Contracts.ChildTurn) => void }
-    >()
-
-    private childSpecs = new Map<string, Contracts.ChildOpen>()
-
-    private childEvents: unknown[] = []
-
-    private childSubagentRecord: Contracts.Subagent | undefined
-
-    private childForwarding: Promise<void> | undefined
-
-    private childOf():
-      | { spec: Contracts.ChildOpen; parent: string; parent_session_id: string }
-      | undefined {
-      const stored = this.metadata.get('child')
-      return stored ? JSON.parse(stored) : undefined
-    }
-
-    private sessionStub(account: string, name: string) {
-      return sessionObject(this.env, { account, bound, name })
-    }
-
-    private async parentPost(action: string, body: unknown): Promise<Response> {
-      const child = this.childOf()
-      if (!child) throw new Error('this session is not a remote child')
-      const parent = JSON.parse(child.parent) as SessionDescriptor
-      return await (
-        await this.sessionStub(parent.account_id, parent.session_name)
-      ).fetch(
-        new Request(`https://session.internal/internal/${action}`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-nanocode-descriptor': child.parent },
-          body: JSON.stringify(body),
-        }),
-      )
-    }
-
-    private async childPost(
-      descriptor: SessionDescriptor,
-      sessionId: string,
-      action: string,
-      body: unknown,
-    ): Promise<Response> {
-      this.counts.child_requests++
-      const name = `${descriptor.session_name}/child/${sessionId}`
-      const child: SessionDescriptor = {
-        account_id: descriptor.account_id,
-        session_id: sessionId,
-        session_name: name,
-        subscription: descriptor.subscription,
-        codex_subscription: descriptor.codex_subscription,
-        recorded: true,
-        ...(descriptor.payer ? { payer: descriptor.payer } : {}),
-      }
-      return await (
-        await this.sessionStub(descriptor.account_id, name)
-      ).fetch(
-        new Request(`https://session.internal/internal/${action}`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-nanocode-descriptor': headerJson(child),
-          },
-          body: JSON.stringify(body),
-        }),
-      )
-    }
-
-    private async childRun(
-      scope: string,
-      descriptor: SessionDescriptor,
-      parentSessionId: string,
-      sessionId: string,
-      requestId: string,
-      prompt: string,
-      revision: number | null,
-    ): Promise<Contracts.ChildStart> {
-      const spec = this.childSpecs.get(sessionId)
-      if (!spec) return { status: 'failed', detail: `remote child ${sessionId} is not open` }
-      const key = `${sessionId}
-${requestId}`
-      const subagent = await this.opened(scope)
-        ?.resident?.children.subagent(sessionId)
-        .catch(() => null)
-      let resolve: (turn: Contracts.ChildTurn) => void = () => undefined
-      const done = new Promise<Contracts.ChildTurn>((settle) => (resolve = settle))
-      this.childRuns.set(key, { done, resolve })
-      const response = await this.childPost(descriptor, sessionId, 'child_turn', {
-        spec,
-        ...(subagent ? { subagent } : {}),
-        parent: headerJson({
-          account_id: descriptor.account_id,
-          session_id: '',
-          session_name: descriptor.session_name,
-          subscription: descriptor.subscription,
-          codex_subscription: descriptor.codex_subscription,
-          recorded: true,
-        }),
-        parent_session_id: parentSessionId,
-        request_id: requestId,
-        prompt,
-        instruction_revision: revision,
-      }).catch((error: unknown) => error as Error)
-      if (response instanceof Error) {
-        this.childRuns.delete(key)
-        throw response
-      }
-      if (!response.ok) {
-        this.childRuns.delete(key)
-        return {
-          status: 'failed',
-          detail: `remote child ${sessionId} refused the turn: ${response.status} ${await response.text()}`,
-        }
-      }
-      const report = (await response.json()) as Contracts.TurnReport
-      if (!unfinishedStatuses.has(report.status)) {
-        this.childRuns.delete(key)
-        return childTurn(report)
-      }
-      return { status: 'running' }
-    }
-
-    private async childWait(sessionId: string, requestId: string): Promise<Contracts.ChildTurn> {
-      const key = `${sessionId}
-${requestId}`
-      const run = this.childRuns.get(key)
-      if (!run) throw new Error(`remote child ${sessionId} runs no turn ${requestId}`)
-      const turn = await run.done
-      this.childRuns.delete(key)
-      return turn
-    }
-
-    private async childRoute(
-      scope: string,
-      action: string,
-      input: any,
-      descriptor: SessionDescriptor,
-    ): Promise<Response> {
-      if (action === 'child_done') {
-        const key = `${input.session_id}
-${input.request_id}`
-        const run = this.childRuns.get(key)
-        run?.resolve(input.turn as Contracts.ChildTurn)
-        return json({ delivered: run !== undefined })
-      }
-      if (action === 'child_tool' || action === 'child_events' || action === 'child_subagent') {
-        const runtime = await this.subagentRuntime(scope, descriptor)
-        if (!runtime) return json({ error: 'parent session is not open' }, 409)
-        if (action === 'child_events')
-          return json({
-            published: await runtime.children.events(input.session_id, input.events),
-          })
-        if (action === 'child_subagent')
-          return json({ subagent: await runtime.children.subagent(input.session_id) })
-        try {
-          return json({
-            output: await runtime.children.tool(
-              input.session_id,
-              input.name,
-              input.input,
-              input.context,
-            ),
-          })
-        } catch (error) {
-          return json({ error: String(error instanceof Error ? error.message : error) }, 409)
-        }
-      }
-      if (action === 'child_turn' && this.childOf()) {
-        const instance = await this.instance(scope)
-        const notices = JSON.parse(this.metadata.get('child_notices') ?? '{}') as Record<
-          string,
-          { delivered?: boolean; turn: Contracts.ChildTurn }
-        >
-        const known = await instance.turn(scope, input.request_id)
-        if (!known && !notices[input.request_id]) this.childSuperseded()
-        const undelivered = notices[input.request_id]
-          ? input.request_id
-          : known
-            ? undefined
-            : Object.keys(notices)
-                .filter((id) => !notices[id]!.delivered)
-                .at(-1)
-        if (undelivered !== undefined) {
-          const { turn } = notices[undelivered]!
-          this.childDelivered(undelivered)
-          return json({
-            request_id: input.request_id,
-            status: turn.status,
-            ...(turn.status === 'completed'
-              ? { ok: { message: turn.final_message ?? '', usage: turn.usage ?? null } }
-              : { error: turn.detail ?? turn.status }),
-          })
-        }
-        if (!known) {
-          const running = (await instance.pending(scope)).find((turn) =>
-            unfinishedStatuses.has(turn.report.status),
-          )
-          if (running) {
-            const aliases = JSON.parse(this.metadata.get('child_aliases') ?? '{}')
-            aliases[running.report.request_id] = input.request_id
-            this.metadata.set('child_aliases', JSON.stringify(aliases))
-            if (!this.pumping) this.ctx.waitUntil(this.held(this.pump(true)))
-            return json({ ...running.report, request_id: input.request_id }, 202)
-          }
-        }
-      }
-      if (action === 'child_pending') {
-        if (!this.childOf()) return json({ pending: null })
-        const inputs = JSON.parse(this.metadata.get('child_inputs') ?? '{}')
-        const running = (await (await this.instance(scope)).pending(scope)).find(
-          (turn) => unfinishedStatuses.has(turn.report.status) && inputs[turn.report.request_id],
-        )?.report.request_id
-        const requestId =
-          running ??
-          Object.keys(JSON.parse(this.metadata.get('child_notices') ?? '{}'))
-            .filter((id) => inputs[id])
-            .at(-1)
-        return json({
-          pending: requestId === undefined ? null : { request_id: requestId, ...inputs[requestId] },
-        })
-      }
-      if (action === 'child_turn') {
-        const inputs = JSON.parse(this.metadata.get('child_inputs') ?? '{}')
-        if (!inputs[input.request_id]) {
-          inputs[input.request_id] = {
-            prompt: input.prompt,
-            instruction_revision: input.instruction_revision ?? null,
-          }
-          this.metadata.set('child_inputs', JSON.stringify(inputs))
-        }
-      }
-      if (action === 'child_turn') {
-        this.childSubagentRecord = input.subagent
-        if (!this.childOf())
-          this.metadata.insert(
-            'child',
-            JSON.stringify({
-              spec: input.spec,
-              parent: input.parent,
-              parent_session_id: input.parent_session_id,
-            }),
-          )
-        return await this.fetch(
-          new Request('https://session.internal/internal/turns', {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              'x-nanocode-descriptor': headerJson(descriptor),
-            },
-            body: JSON.stringify({
-              request_id: input.request_id,
-              prompt: input.prompt,
-              model: input.spec.model,
-              thinking: input.spec.thinking,
-              instruction_revision: input.instruction_revision,
-            }),
-          }),
-        )
-      }
-      if (action === 'child_steer') {
-        const resident = this.opened(scope)?.resident
-        const steered =
-          !!resident &&
-          this.driving.get(scope) === input.request_id &&
-          (await resident.steer(
-            input.id ?? crypto.randomUUID(),
-            input.prompt,
-            input.request_id,
-            input.instruction_revision ?? undefined,
-          ))
-        return json({ steered })
-      }
-      if (action === 'child_cancel') {
-        if (typeof input.request_id !== 'string')
-          return json({ error: 'request_id must be a string' }, 400)
-        return await this.cancel(input.request_id, scope)
-      }
-      return json({ error: 'route not found' }, 404)
-    }
-
-    private childFinished(report: Contracts.TurnReport): void {
-      const child = this.childOf()
-      if (!child) return
-      const aliases = JSON.parse(this.metadata.get('child_aliases') ?? '{}')
-      const requestId = aliases[report.request_id] ?? report.request_id
-      if (aliases[report.request_id] !== undefined) {
-        delete aliases[report.request_id]
-        this.metadata.set('child_aliases', JSON.stringify(aliases))
-      }
-      const notices = JSON.parse(this.metadata.get('child_notices') ?? '{}')
-      notices[requestId] = {
-        session_id: child.spec.session_id,
-        request_id: requestId,
-        turn: childTurn(report),
-      }
-      this.metadata.set('child_notices', JSON.stringify(notices))
-      void this.childNotify()
-    }
-
-    private childDelivered(requestId: string): void {
-      const notices = JSON.parse(this.metadata.get('child_notices') ?? '{}')
-      if (!notices[requestId]) return
-      notices[requestId].delivered = true
-      this.metadata.set('child_notices', JSON.stringify(notices))
-    }
-
-    private childSuperseded(): void {
-      const notices = JSON.parse(this.metadata.get('child_notices') ?? '{}')
-      const inputs = JSON.parse(this.metadata.get('child_inputs') ?? '{}')
-      const delivered = Object.keys(notices).filter((id) => notices[id].delivered)
-      if (!delivered.length) return
-      for (const id of delivered) {
-        delete notices[id]
-        delete inputs[id]
-      }
-      this.metadata.set('child_notices', JSON.stringify(notices))
-      this.metadata.set('child_inputs', JSON.stringify(inputs))
-    }
-
-    private async childNotify(): Promise<void> {
-      const notices = JSON.parse(this.metadata.get('child_notices') ?? '{}') as Record<
-        string,
-        { delivered?: boolean }
-      >
-      let failed = false
-      for (const [id, notice] of Object.entries(notices)) {
-        if (notice.delivered) continue
-        const response = await this.parentPost('child_done', notice).catch(() => undefined)
-        if (!response?.ok) {
-          failed = true
-          continue
-        }
-        if (((await response.json()) as { delivered: boolean }).delivered) this.childDelivered(id)
-      }
-      if (failed)
-        await this.ctx.storage.setAlarm(
-          Date.now() + policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
-        )
-    }
-
-    private childForward(events: Contracts.LoggedEvent[]): void {
-      const child = this.childOf()
-      if (!child) return
-      for (const entry of events) {
-        const event = (typeof entry.event === 'string' ? JSON.parse(entry.event) : entry.event) as {
-          type?: string
-          payload?: unknown
-        }
-        if (!entry.seq || typeof event?.type !== 'string' || event.type.endsWith('.delta')) continue
-        this.childEvents.push({ type: event.type, payload: event.payload ?? null })
-      }
-      if (this.childForwarding || !this.childEvents.length) return
-      this.childForwarding = (async () => {
-        while (this.childEvents.length) {
-          const batch = this.childEvents
-          this.childEvents = []
-          const response = await this.parentPost('child_events', {
-            session_id: child.spec.session_id,
-            events: batch,
-          }).catch(() => undefined)
-          await response?.body?.cancel()
-        }
-        this.childForwarding = undefined
-      })()
-      this.ctx.waitUntil(this.childForwarding)
-    }
-
-    async alarm(): Promise<void> {
+    override async alarm(): Promise<void> {
       if (this.deleted) return
       this.counts.alarms++
-      const held = this.runnerDue()
-      if (held !== undefined) return await this.ctx.storage.setAlarm(held)
-      if (this.metadata.get('child_notices')) void this.childNotify()
-      if (
-        this.handoff &&
-        (await this.handoff.expire({ running: this.pumping })).kind === 'deferred'
-      )
-        return
-      await this.held(this.pump())
-    }
-
-    private async pump(watchdogArmed = false): Promise<void> {
-      const delay = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-      if (this.deleted) return
-      if (this.pumping) {
-        await this.ctx.storage.setAlarm(Date.now() + delay)
-        return
-      }
-      this.pumping = true
-      if (this.linger !== undefined) clearTimeout(this.linger)
-      this.linger = undefined
-      let scope: string | undefined
-      let runtime: AgentRuntime.AgentRuntime | undefined
-      let immediate = false
-      let waiting = false
-      let active: string | undefined
-      let retryAt: number | null | undefined
-      let tripwire: string | undefined
+      const authorityRaw = this.metadata.get('authority')
+      if (!authorityRaw) return
+      let authority: { account_id: string; session_name: string }
       try {
-        if (watchdogArmed) await nextTask()
-        const reader = await this.instance(ownerScope)
-        const admissions = this.admissions
-        const pending = await reader.pending(ownerScope)
-        const next = pending[0]
-        this.queue = next ? 'pending' : admissions === this.admissions ? 'empty' : 'unknown'
-        const background = this.metadata.first('background:')
-        if (!next && !background) {
-          if (this.metadata.get(waitingKey) !== undefined) this.metadata.delete(waitingKey)
-          immediate = admissions !== this.admissions
-          return
-        }
-        if (!watchdogArmed) await this.ctx.storage.setAlarm(Date.now() + delay)
-        scope = next ? ownerScope : background![0].slice('background:'.length)
-        const descriptor: SessionDescriptor = next
-          ? this.descriptorOf(next.metadata)
-          : JSON.parse(background![1])
-        const serialized = JSON.stringify(descriptor)
-        const marked = background?.[0] === `background:${scope}`
-        let sessionId!: string
-        let preparationRequired = false
-        const mark = () => {
-          this.metadata.set(`background:${scope}`, serialized)
-          preparationRequired = true
-        }
-        this.metadata.transaction(() => {
-          if (!next && (!watchdogArmed || !marked || background![1] !== serialized)) mark()
-          sessionId = this.sessionId(scope!, descriptor.session_id, () => {
-            preparationRequired = true
-          })
-          if (this.leased === undefined || Lease.current(this.metadata) !== this.leased)
-            this.leased = Lease.take(this.metadata)
-        })
-        if (next) active = next.report.request_id
-        if (next?.report.status === 'running') this.counts.recoveries++
-        if (!next) {
-          const key = `resets:background:${scope}`
-          const version = options.version?.(this.env) ?? ''
-          const [counted, marked, stamped = '', dispatched = ''] = (
-            this.metadata.get(key) ?? '0'
-          ).split(' ')
-          const resets =
-            stamped === version && (dispatched !== 'dispatched' || marked === this.progress())
-              ? Number(counted)
-              : 0
-          if (resets >= pumpResets) {
-            this.metadata.delete(key)
-            this.metadata.delete(`background:${scope}`)
-            console.error('Session background work reset without progress', { scope })
-            return
-          }
-          this.metadata.set(key, `${resets + 1} ${this.progress()} ${version}`)
-          await this.ctx.storage.sync()
-          tripwire = key
-          this.tripwires.set(scope, key)
-        }
-        const prepared = performance.now()
-        let timing: TurnTiming | undefined
-        if (active) {
-          timing = this.turnTimings.get(active)
-          if (!timing) {
-            timing = { started: prepared, recovered: true, checkpoints: {} }
-            this.turnTimings.set(active, timing)
-          }
-          timing.pump_wait_ms = prepared - (timing.admitted_at ?? prepared)
-          timing.runtime_reused = this.opened(scope) !== undefined
-        }
-        const hand = next && !next.cancel_requested ? descriptor.hand : undefined
-        if (hand !== undefined && !this.hands.get(scope)?.get(hand)?.ready) {
-          this.ctx.waitUntil(this.preopen(scope, sessionId, descriptor))
-          retryAt = await this.unavailable(
-            scope,
-            next,
-            new Contracts.HostFailureError(`hand \`${hand}\` is not attached`, 'detached', false),
-            delay,
-          )
-          immediate = retryAt === undefined || !!this.hands.get(scope)?.get(hand)?.ready
-          return
-        }
-        const runtimeStarted = performance.now()
-        await this.ctx.storage.sync()
-        if (timing) timing.commit_wait_ms = performance.now() - runtimeStarted
-        const initializations = this.counts.runtime_initializations
-        try {
-          runtime = await this.runtime(scope, sessionId, descriptor)
-        } catch (error) {
-          if (active) this.blocked.delete(active)
-          retryAt = await this.unavailable(
-            scope,
-            next,
-            error instanceof Contracts.HostFailureError
-              ? error
-              : new Contracts.HostFailureError(
-                  error instanceof Error ? error.message : String(error),
-                  'runtime',
-                  false,
-                ),
-            delay,
-          )
-          immediate = retryAt === undefined
-          return
-        }
-        this.metadata.transaction(() => {
-          this.metadata.delete(`retries:${scope}`)
-          this.metadata.delete(waitingKey)
-        })
-        const thinking = next && !next.cancel_requested ? descriptor.thinking : undefined
-        if (thinking && this.efforts.get(runtime) !== thinking) {
-          try {
-            await runtime.setThinking(thinking)
-            this.efforts.set(runtime, thinking)
-          } catch (error) {
-            if (active) this.blocked.delete(active)
-            retryAt = await this.unavailable(
-              scope,
-              next,
-              new Contracts.HostFailureError(
-                error instanceof Error ? error.message : String(error),
-                'configuration',
-                true,
-              ),
-              delay,
-            )
-            immediate = retryAt === undefined
-            return
-          }
-        }
-        if (preparationRequired) this.counts.preparation_writes++
-        else this.counts.preparation_writes_skipped++
-        if (timing) {
-          timing.runtime_reused = initializations === this.counts.runtime_initializations
-          timing.runtime_open_ms = performance.now() - runtimeStarted
-          timing.runtime = timing.runtime_reused ? runtime.metrics.timing.spans : undefined
-          timing.checkpoints = timing.runtime_reused ? runtime.metrics.timing.checkpoints : {}
-          timing.run_started = performance.now()
-        }
-        for (const id of this.blocked) if (id !== active) this.blocked.delete(id)
-        if (active && next?.cancel_requested && next.report.status === 'running')
-          this.blocked.add(active)
-        if (active && next?.report.status === 'running') await this.awaitRecoveredHands(scope)
-        if (active) this.driving.set(scope, active)
-        const epoch = ++this.directoryEpoch
-        const driven = await runtime.drive(active)
-        this.driving.delete(scope)
-        if (active) {
-          this.blocked.delete(active)
-          this.begun.delete(active)
-        }
-        if (driven.retry) throw new Error('runtime recovery required')
-        if (driven.finished) {
-          this.buffered.get(runtime)?.delete(driven.finished.report.request_id)
-          if (options.remoteSubagents) this.childFinished(driven.finished.report)
-          this.turnTimings.delete(driven.finished.report.request_id)
-          this.queue =
-            pending.length === 1 &&
-            next!.report.request_id === driven.finished.report.request_id &&
-            admissions === this.admissions
-              ? 'empty'
-              : 'unknown'
-        }
-        waiting = !!driven.waiting
-        const version = this.eventHub.version
-        if (await runtime.settle()) {
-          this.metadata.delete(`background:${scope}`)
-          if (this.queueKnownEmpty())
-            this.remember(scope, epoch, await runtime.subagents.agents().catch(() => undefined))
-        } else {
-          if (this.metadata.get(`background:${scope}`) !== serialized) mark()
-          if (waiting || this.queueKnownEmpty()) await this.eventHub.wait(delay, version)
-        }
-        immediate = !this.queueKnownEmpty()
-      } catch (error) {
-        console.error('Session pump failed', {
-          active,
-          error: String(error),
-          stack: error instanceof Error ? error.stack : undefined,
-        })
-        if (scope) this.driving.delete(scope)
-        if (active) this.blocked.delete(active)
-        if (scope && runtime) {
-          const opened = this.opened(scope)
-          if (opened?.resident === runtime) {
-            this.forget(scope, opened)
-            this.releaseHands(scope)
-          }
-          await runtime.dispose().catch(() => {})
-        }
-        if (active) {
-          const fields = { cancelled: true, error: 'request cancelled', ...this.observed(active) }
-          this.turnTimings.delete(active)
-          this.queue = 'pending'
-          const reader = await this.instance(scope ?? ownerScope).catch(() => undefined)
-          const turn = await reader?.turn(scope ?? ownerScope, active).catch(() => null)
-          if (turn?.cancel_requested && unfinishedStatuses.has(turn.report.status)) {
-            immediate = await reader!.finish(scope ?? ownerScope, active, 'cancelled', fields).then(
-              () => true,
-              () => false,
-            )
-            if (immediate) this.queue = 'unknown'
-          } else
-            await reader?.interrupted(scope ?? ownerScope, active, interruptedNote).catch(() => {})
-        }
-      } finally {
-        if (tripwire) {
-          this.metadata.delete(tripwire)
-          if (this.tripwires.get(scope!) === tripwire) this.tripwires.delete(scope!)
-        }
-        if (this.deleted) {
-          this.pumping = false
-          return
-        }
-        const unfinished = !this.queueKnownEmpty()
-        const background = this.metadata.first('background:')
-        if (!unfinished && !background) {
-          this.releaseIdle()
-          for (const scope of new Set(this.handoff?.unclaimed())) this.handoff?.drop(scope)
-          this.handoff?.doze()
-        }
-        this.pumping = false
-        this.wake()
-        if (retryAt !== null && (unfinished || background))
-          await this.ctx.storage.setAlarm(retryAt ?? Date.now() + delay)
-        else if (retryAt === null) await this.ctx.storage.deleteAlarm()
-        const handReady = this.handReady
-        this.handReady = false
-        if ((immediate || handReady) && unfinished) this.ctx.waitUntil(this.held(this.pump(true)))
+        authority = JSON.parse(authorityRaw) as { account_id: string; session_name: string }
+      } catch {
+        return
       }
-    }
-
-    protected async completionOrigin(turn: string): Promise<string | undefined> {
-      const runtime = this.opened(ownerScope)?.resident
-      if (!runtime?.reusable) return undefined
-      return (await runtime.completionOrigin(turn).catch(() => null)) ?? undefined
-    }
-
-    private dispatched(scope: string): void {
-      const key = this.tripwires.get(scope)
-      if (key === undefined) return
-      this.tripwires.delete(scope)
-      const [counted = '0', , stamped = ''] = (this.metadata.get(key) ?? '').split(' ')
-      this.metadata.set(key, `${counted} ${this.progress()} ${stamped} dispatched`)
-    }
-
-    private progress(): string {
-      const read = (query: string) => {
-        try {
-          return String(this.ctx.storage.sql.exec<{ value: string }>(query).one().value)
-        } catch {
-          return ''
-        }
-      }
-      return read('SELECT coalesce(max(id), 0) AS value FROM mws_gate')
-    }
-
-    private retryWaiting(): void {
-      const waiting = Number(this.metadata.get(waitingKey) ?? 0)
-      const delay = Number(this.env.RECOVERY_DELAY_MS)
-      if (!Number.isSafeInteger(delay) || delay <= 0 || waiting <= Date.now() + delay) return
-      this.metadata.delete(waitingKey)
-      void this.ctx.storage.setAlarm(Date.now() + delay)
-    }
-
-    private queueUnknown(): boolean {
-      return this.queue === 'unknown'
-    }
-
-    private queueKnownEmpty(): boolean {
-      return this.queue === 'empty'
-    }
-
-    private async unavailable(
-      scope: string,
-      next: Contracts.TurnView | undefined,
-      failure: Contracts.HostFailureError,
-      delay: number,
-    ): Promise<number | null | undefined> {
-      const bound =
-        this.env.RECOVERY_BACKOFF_MS === undefined
-          ? delay
-          : policy(this.env.RECOVERY_BACKOFF_MS, 'RECOVERY_BACKOFF_MS')
-      if (!next) {
-        const key = `retries:${scope}`
-        if (failure.permanent) {
-          this.metadata.transaction(() => {
-            this.metadata.delete(`background:${scope}`)
-            this.metadata.delete(key)
-          })
-          return undefined
-        }
-        const attempts = Number(this.metadata.get(key) ?? 0)
-        this.metadata.set(key, String(attempts + 1))
-        return Date.now() + Math.min(delay * 2 ** attempts, bound)
-      }
-      const id = next.report.request_id
-      const reader = await this.instance(scope)
-      let turn: Contracts.TurnView | null = next
-      if (!next.cancel_requested && !failure.permanent) {
-        const attempts = Number(next.report.attempts ?? 0)
-        const waited = Math.min(delay * 2 ** Math.max(attempts - 1, 0), bound)
-        if (
-          failure.kind === 'detached' &&
-          bound > delay &&
-          waited >= bound &&
-          next.report.kind === 'detached'
-        )
-          return null
-        const retryAt = Date.now() + Math.min(delay * 2 ** attempts, bound)
-        turn = await reader.retry(scope, id, failure.message, failure.kind, retryAt)
-        if (turn && unfinishedStatuses.has(turn.report.status) && !turn.cancel_requested) {
-          if (failure.kind !== 'detached') this.metadata.set(waitingKey, String(retryAt))
-          return retryAt
-        }
-      }
-      if (turn && unfinishedStatuses.has(turn.report.status)) {
-        const fields = turn.cancel_requested
-          ? { cancelled: true, error: 'request cancelled' }
-          : { error: failure.message, kind: failure.kind }
-        await reader.finish(scope, id, turn.cancel_requested ? 'cancelled' : 'failed', {
-          ...fields,
-          ...this.observed(id),
-        })
-      }
-      this.turnTimings.delete(id)
-      this.queue = 'unknown'
-      return undefined
-    }
-
-    private descriptorOf(value: unknown): SessionDescriptor {
-      const descriptor = value as SessionDescriptor | null
-      if (descriptor?.account_id) return descriptor
-      const identity = this.metadata.get('authority')
-      if (!identity) throw new Error('turn has no session authority')
-      return {
-        ...JSON.parse(identity),
-        session_id: '',
+      const descriptor: SessionDescriptor = {
+        account_id: authority.account_id,
+        session_id: this.metadata.get('session_id') ?? '',
+        session_name: authority.session_name,
         subscription: this.env.MODEL_AUTH === 'subscription',
       }
-    }
-
-    private sessionKey(scope: string): string {
-      return scope === ownerScope ? 'session_id' : `session_id:${scope}`
-    }
-
-    private sessionDate(scope: string): string {
-      const key = scope === ownerScope ? 'session_date' : `session_date:${scope}`
-      const known = this.metadata.get(key)
-      if (known) return known
-      const date = new Date().toISOString().slice(0, 10)
-      this.metadata.insert(key, date)
-      return date
-    }
-
-    private legacyExecutor(): string {
-      return this.env.RUNNER_ENABLED === 'true' ? Executor.defaultId : ''
-    }
-
-    private sessionId(scope: string, suggested?: string, created?: () => void): string {
-      const key = this.sessionKey(scope)
-      let session = this.metadata.get(key)
-      if (!session) {
-        session = suggested || Contracts.sessionUuid()
-        this.metadata.insert(key, session)
-        created?.()
-      }
-      return session
-    }
-
-    private opening(sessionId: string, descriptor: SessionDescriptor): string {
-      return JSON.stringify([
-        sessionId,
-        descriptor.provider ?? 'claude',
-        descriptor.model ?? null,
-        descriptor.executor_id ?? null,
-        descriptor.web_search ?? null,
-        descriptor.payer ?? null,
-        descriptor.codex_orchestration ?? 'code_mode',
-        descriptor.subagents ?? options.subagents ?? null,
-        descriptor.deadline ?? null,
-        descriptor.claude_orchestration ?? 'code_mode',
-        ...(descriptor.refusal_fallback === undefined ? [] : [descriptor.refusal_fallback]),
-        ...finishLevers.filter((lever) => descriptor[lever] === true),
-        ...(descriptor.escalate === undefined ? [] : [descriptor.escalate]),
-        ...(descriptor.tool_result_clearing === undefined
-          ? []
-          : [{ tool_result_clearing: descriptor.tool_result_clearing }]),
-        ...(descriptor.tool_result_tokens === undefined
-          ? []
-          : [{ tool_result_tokens: descriptor.tool_result_tokens }]),
-        ...(descriptor.finish_check_min_requests === undefined
-          ? []
-          : [{ finish_check_min_requests: descriptor.finish_check_min_requests }]),
-        ...(descriptor.finish_retries === undefined
-          ? []
-          : [{ finish_retries: descriptor.finish_retries }]),
-        ...(descriptor.late_finish_check_ms === undefined
-          ? []
-          : [{ late_finish_check_ms: descriptor.late_finish_check_ms }]),
-        ...(descriptor.result_effort === undefined
-          ? []
-          : [{ result_effort: descriptor.result_effort }]),
-        ...(descriptor.yield_floor_ms === undefined
-          ? []
-          : [{ yield_floor_ms: descriptor.yield_floor_ms }]),
-        ...(descriptor.stall_nudge_ms === undefined
-          ? []
-          : [{ stall_nudge_ms: descriptor.stall_nudge_ms }]),
-        ...(descriptor.yield_share === undefined ? [] : [{ yield_share: descriptor.yield_share }]),
-        ...(descriptor.project_instructions === undefined
-          ? []
-          : [{ project_instructions: descriptor.project_instructions }]),
-        ...(descriptor.context_window === undefined
-          ? []
-          : [{ context_window: descriptor.context_window }]),
-        ...(codexOptions(descriptor) === undefined
-          ? []
-          : [{ codex_options: codexOptions(descriptor) }]),
-        ...(descriptor.codesign === false ? [{ codesign: false }] : []),
-      ])
-    }
-
-    private resident(scope: string, descriptor: SessionDescriptor): boolean {
-      const current = this.opened(scope)
-      const runtime = current?.resident
-      const sessionId = this.metadata.get(this.sessionKey(scope))
-      return (
-        !!runtime &&
-        sessionId !== undefined &&
-        runtime.reusable &&
-        runtime.hands === this.handsMode(scope, descriptor) &&
-        runtime.subscription === descriptor.subscription &&
-        current!.opening === this.opening(sessionId, descriptor)
-      )
-    }
-
-    private async dispatchFirst(): Promise<void> {
-      const dispatched = new Promise<void>((resolve) => {
-        this.dispatching = resolve
-      })
-      this.counts.direct_starts++
-      const pumping = this.pump(true)
-      this.ctx.waitUntil(this.held(pumping))
-      await Promise.race([dispatched, pumping])
-      this.dispatching = undefined
-    }
-
-    private runtime(
-      scope: string,
-      sessionId: string,
-      descriptor: SessionDescriptor,
-    ): Promise<AgentRuntime.AgentRuntime> {
-      const current = this.opened(scope)
-      const opening = this.opening(sessionId, descriptor)
-      if (current)
-        return current.runtime.then(async (runtime) => {
-          if (
-            runtime.reusable &&
-            runtime.hands === this.handsMode(scope, descriptor) &&
-            runtime.subscription === descriptor.subscription &&
-            current.opening === opening
-          )
-            return runtime
-          this.forget(scope, current)
-          this.releaseHands(scope)
-          await runtime.dispose().catch(() => {})
-          const held = this.buffered.get(runtime)
-          this.buffered.delete(runtime)
-          if (held?.size) {
-            const fresh = await this.instance(scope, true)
-            for (const admission of held.values()) {
-              const readmitted = await fresh.submit(scope, admission)
-              if (readmitted.submitted !== 'accepted' && readmitted.submitted !== 'existing')
-                throw new Contracts.HostFailureError(
-                  `buffered turn ${admission.request_id} was not readmitted: ${readmitted.submitted}`,
-                  'runtime',
-                  false,
-                )
-            }
-          }
-          return this.runtime(scope, sessionId, descriptor)
+      try {
+        await runner.resumeSession(this.env, {
+          account: authority.account_id,
+          descriptor,
+          name: authority.session_name,
+          scope: ownerScope,
+          stub: this,
         })
-      this.counts.runtime_initializations++
-      const resident = (async () => {
-        await this.ctx.storage.sync()
-        await nextTask()
-        const child = options.remoteSubagents ? this.childOf() : undefined
-        const parent = child ? (JSON.parse(child.parent) as SessionDescriptor) : undefined
-        const authority = {
-          account_id: descriptor.account_id,
-          session_id: child ? child.parent_session_id : sessionId,
-          executor_id: descriptor.executor_id,
-          session_name: parent ? parent.session_name : descriptor.session_name,
-        }
-        const enabled = this.executorEnabled(descriptor)
-        let remote: HandExecutor | undefined
-        let remoteFailed = false
-        let remoteError: unknown
-        const connectStarted = performance.now()
-        const connecting = enabled
-          ? Executor.connect(egress(this.env), { authority, policy: this.handLimits() })
-              .then(
-                (value) => (remote = value),
-                (error) => {
-                  remoteFailed = true
-                  remoteError = error
-                  throw error
-                },
-              )
-              .finally(() =>
-                this.scopeTimings(scope).record(
-                  'remote.connect',
-                  performance.now() - connectStarted,
-                ),
-              )
-          : undefined
-        void connecting?.catch(() => {})
-        const githubToken = options.github?.token
-        const github = { token: githubToken ? () => githubToken(this.env, authority) : undefined }
-        const guarded = (subagent?: Contracts.Subagent) => {
-          const hostFetch = options.codeMode?.fetch?.(authority, this.env, subagent)
-          return Egress.guard(
-            hostFetch ? GitHub.wrap(hostFetch, github) : GitHub.archives(undefined, github),
-          )
-        }
-        const cellFetch = guarded()
-        const workspaceOptions = options.workspace || undefined
-        const pythonModule = workspaceOptions?.pythonModule
-          ? await workspaceOptions.pythonModule
-          : undefined
-        const mcpServers =
-          typeof options.mcp?.servers === 'function'
-            ? options.mcp.servers(authority, this.env)
-            : (options.mcp?.servers ?? [])
-        const mcpFetch = (subagent?: Contracts.Subagent) =>
-          options.mcp?.fetch?.(authority, this.env, subagent) ??
-          ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init))
-        const sessionMcpFetch = mcpFetch()
-        const mcpStore = mcpServers.length ? options.mcp?.store?.(this.env) : undefined
-        const shell =
-          options.workspace === false || enabled
-            ? undefined
-            : await Bash.create({
-                fs: Mount.create(
-                  SqlFileSystem.create(this.store, {
-                    maxFileBytes: options.workspace?.maxFileBytes ?? workspaceFileBytes,
-                    scope,
-                  }),
-                  {
-                    mounts: options.workspace
-                      ? (options.workspace.mounts?.(authority, this.env) ?? {})
-                      : {},
-                  },
-                ),
-                cwd: options.workspace?.cwd ?? '/workspace',
-                ...(options.workspace?.files ? { files: options.workspace.files } : {}),
-                fetch: cellFetch,
-                github: { archive: false, ...options.workspace?.github },
-                wasm: { interpreter },
-                ...(options.workspace?.psh ? { psh: options.workspace.psh } : {}),
-                ...(pythonModule || workspaceOptions?.pythonUnavailable
-                  ? {
-                      python: {
-                        unavailable: workspaceOptions?.pythonUnavailable,
-                        module: pythonModule,
-                        data: () =>
-                          options.workspace && options.workspace.pythonData
-                            ? options.workspace.pythonData(this.env)
-                            : assetData(this.env),
-                        cpuMs:
-                          options.workspace?.pythonCpuMs ??
-                          (this.env.PYTHON_CPU_MS === undefined
-                            ? pythonCpuMs
-                            : policy(this.env.PYTHON_CPU_MS, 'PYTHON_CPU_MS')),
-                        stepsPerMs: pythonStepsPerMs,
-                        ...sciOption(
-                          options.workspace ? options.workspace.pythonSci?.(this.env) : undefined,
-                        ),
-                      },
-                    }
-                  : {}),
-                limits: { maxMemoryBytes: workspaceMemoryBytes, ...options.workspace?.limits },
-              })
-        const codexEndpoint = descriptor.subscription
-          ? 'https://chatgpt.com/backend-api/codex'
-          : 'https://api.openai.com/v1'
-        const provider = descriptor.provider ?? 'claude'
-        const model =
-          descriptor.model ?? (provider === 'claude' ? this.env.CLAUDE_MODEL : undefined)
-        const other = provider === 'codex' ? 'claude' : 'codex'
-        const both = options.harnesses === 'both'
-        try {
-          const limits = await options.limits?.({ authority, provider, model }, this.env)
-          const otherLimits = both
-            ? await options.limits?.({ authority, provider: other, model: undefined }, this.env)
-            : undefined
-          const created = await this.instance(scope, true)
-          await created.open(
-            SessionOptions.config(descriptor, {
-              app: options,
-              attached: [...(this.hands.get(scope) ?? [])].map(([hand, entry]) => ({
-                connection: entry.connection,
-                hand,
-              })),
-              both,
-              child,
-              codexEndpoint,
-              date: () => this.sessionDate(scope),
-              enabled,
-              env: this.env,
-              hands: this.handsMode(scope, descriptor),
-              limits,
-              mcpServers,
-              model,
-              other,
-              otherLimits,
-              provider,
-              scope,
-              sessionId,
-              shell,
-            }),
-            SessionOptions.runtime(descriptor, {
-              app: options,
-              authority,
-              child,
-              codexEndpoint,
-              env: this.env,
-              fetch: { cell: cellFetch, guarded },
-              host: {
-                blocked: () => this.dispatchBlocked(scope),
-                chaos: (name) => {
-                  const crash = this.crash
-                  this.crash = undefined
-                  if (crash !== undefined)
-                    setTimeout(
-                      () => this.ctx.abort(`chaos: the session object was reset during ${name}`),
-                      crash,
-                    )
-                },
-                children: {
-                  close: (id) => {
-                    this.childSpecs.delete(id)
-                  },
-                  open: (spec) => {
-                    this.childSpecs.set(spec.session_id, spec)
-                  },
-                  post: (id, action, body) => this.childPost(descriptor, id, action, body),
-                  run: (id, requestId, prompt, revision) =>
-                    this.childRun(scope, descriptor, sessionId, id, requestId, prompt, revision),
-                  wait: (id, requestId) => this.childWait(id, requestId),
-                },
-                count: (name) => {
-                  this.counts[name]++
-                },
-                diagnostic: (header, timing) => this.diagnostic(scope, header, timing),
-                dispatched: () => this.dispatched(scope),
-                dispatching: () => this.dispatching?.(),
-                durable: () => this.durable(scope),
-                egress: () => egress(this.env),
-                finishing: (id) => {
-                  this.begun.delete(id)
-                  this.dropModelHeads(scope)
-                  return this.finishing(id, created)
-                },
-                grant: () => this.turnGrant(scope, descriptor),
-                hand: {
-                  active: (change) => {
-                    this.remoteCalls += change
-                  },
-                  allowed: (connection) => this.handAllowed(connection),
-                  cancel: (id) => {
-                    for (const { executor } of this.connections.values()) executor.cancel(id)
-                  },
-                  executor: (connection) => this.connections.get(connection)?.executor,
-                  record: (connection, request) =>
-                    this.recordHandRequests(scope, connection, request),
-                  recover: (request) => this.recoverHandRequest(scope, request),
-                },
-                headed: (dispatch, body, signal) =>
-                  this.headed(scope, dispatch, body, signal, () => this.flush(scope, created)),
-                modelStarted: () => {
-                  this.modelAt = Date.now()
-                },
-                parent: {
-                  post: (action, body) => this.parentPost(action, body),
-                  take: () => {
-                    const record = this.childSubagentRecord
-                    this.childSubagentRecord = undefined
-                    return record
-                  },
-                },
-                sleep:
-                  this.handoff === undefined
-                    ? undefined
-                    : (milliseconds, signal) => this.handoff!.sleep(milliseconds, signal),
-                spares: {
-                  adopt: (request, signal) => this.adopt(scope, request, signal),
-                  keep: (spare) => this.keepSpare(scope, spare),
-                  park: (request, handshake) => this.park(scope, request, handshake),
-                  take: (request) => this.takeSpare(scope, request),
-                },
-              },
-              mcp: {
-                fetch: mcpFetch,
-                servers: mcpServers,
-                session: sessionMcpFetch,
-                store: mcpStore,
-              },
-              outbound: {
-                cancel: (id) => remote?.cancel(id),
-                connecting,
-                failed: () => remoteFailed || remote?.failure !== undefined,
-              },
-              shell,
-              valueLimit,
-            }),
-          )
-          for (const [hand, entry] of this.hands.get(scope) ?? [])
-            await created.attach(hand, entry.connection).catch(() => {})
-          if (created.mcpUnavailable.length)
-            console.warn('Session runtime opened without unavailable MCP servers', {
-              session: descriptor.session_name ?? sessionId,
-              unavailable: created.mcpUnavailable,
-            })
-          return created
-        } catch (error) {
-          const failed = remoteFailed
-          await connecting?.then(
-            (value) => value.dispose(),
-            () => {},
-          )
-          throw failed ? executorFailure(remoteError) : error
-        }
-      })().then((runtime) => {
-        if (this.opened(scope) === opened) opened.resident = runtime
-        return runtime
+      } finally {
+        await runner.evict(authority.account_id, authority.session_name)
+      }
+    }
+
+    async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const leased = this.metadata.transaction(() => {
+        const currentEpoch = Lease.current(this.metadata)
+        const epoch =
+          request.reuse_epoch !== undefined &&
+          request.reuse_epoch === currentEpoch &&
+          currentEpoch > 0
+            ? currentEpoch
+            : Lease.take(this.metadata)
+        const sessionId = this.sessionId(request.scope)
+        return { epoch, session_id: sessionId }
       })
-      const opened: Opened = { opening, runtime: resident }
-      this.lifecycle(scope).opened = opened
-      void resident.catch(() => this.forget(scope, opened))
-      return resident
+      const sessionDate = this.metadata.get(this.dateKey(request.scope))
+      return {
+        attached_hands: this.attachedHands(request.scope),
+        epoch: leased.epoch,
+        has_gates: this.hasRows('mws_gate'),
+        has_legacy_log: this.hasRows('nanocode_log'),
+        kind: 'leased',
+        metadata: {
+          ...Lease.bound(this.metadata, request),
+          ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
+        },
+        migrated: this.tables.has('nanocode_gatelog_migrated'),
+        migrating: this.metadata.get('migrating_to_gatelog') === '1',
+        pending_turns: this.pendingTurns(request.scope),
+        recorded: this.metadata.get('recorded') === '1',
+        session_date: sessionDate,
+        session_id: leased.session_id,
+        sideband: this.sideband(request.scope),
+        value_limit: valueLimit,
+      }
     }
 
-    private lifecycle(scope: string): Lifecycle {
-      let found = this.lifecycles.get(scope)
-      if (!found) this.lifecycles.set(scope, (found = {}))
-      return found
+    async blobGet(request: Lease.get.Request): Promise<Lease.get.ReturnType> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return Lease.get(this.blobs, {
+        ...request,
+        metadata: this.metadata,
+        storage: this.ctx.storage,
+      })
     }
 
-    private opened(scope: string): Opened | undefined {
-      return this.lifecycles.get(scope)?.opened
+    async blobPut(request: Lease.put.Request): Promise<Lease.put.ReturnType> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return Lease.put(this.blobs, {
+        ...request,
+        metadata: this.metadata,
+        storage: this.ctx.storage,
+      })
     }
 
-    private forget(scope: string, opened: Opened): void {
-      const found = this.lifecycles.get(scope)
-      if (found?.opened === opened) found.opened = undefined
+    async cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      this.cancelled.add(request.request_id)
+      return { cancelled: false, running: true }
     }
 
-    private *residents(): Generator<[string, AgentRuntime.AgentRuntime]> {
-      for (const [scope, found] of this.lifecycles)
-        if (found.opened?.resident) yield [scope, found.opened.resident]
+    async clearCancelled(request: {
+      epoch: number
+      request_id: string
+    }): Promise<Lease.Stale | { kind: 'cleared' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      this.cancelled.delete(request.request_id)
+      return { kind: 'cleared' }
+    }
+
+    async clearPartialGates(request: {
+      epoch: number
+    }): Promise<Lease.Stale | { kind: 'cleared' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.ctx.storage.transactionSync(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        for (const table of ['mws_gate', 'mws_root', 'mws_spill', 'mws_template']) {
+          if (this.tables.has(table)) this.ctx.storage.sql.exec(`DELETE FROM ${table}`)
+        }
+        return { kind: 'cleared' }
+      })
+    }
+
+    async deliverEvents(
+      request: Lease.DeliverEventsRequest,
+    ): Promise<Lease.Stale | { kind: 'delivered'; watched: boolean }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      if (request.published?.length)
+        this.published(request.scope, request.published, request.published_bytes ?? [])
+      if (request.live?.length) this.lived(request.scope, request.live)
+      return { kind: 'delivered', watched: this.isWatched() }
+    }
+
+    async enqueueSteer(
+      request: Lease.SteerRequest,
+    ): Promise<{ accepted: boolean; id?: number; running: boolean }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch <= 0) return { accepted: false, running: false }
+      const id = this.ctx.storage.transactionSync(() => {
+        this.ensureTable('pending_steers')
+        this.ctx.storage.sql.exec(
+          'INSERT INTO pending_steers (scope, request_id, prompt, created_at) VALUES (?, ?, ?, ?)',
+          request.scope,
+          request.request_id,
+          request.prompt,
+          Date.now(),
+        )
+        const row = this.ctx.storage.sql
+          .exec<{ id: number }>('SELECT last_insert_rowid() AS id')
+          .one()
+        return Number(row.id)
+      })
+      return { accepted: true, id, running: true }
+    }
+
+    async enqueueTurn(request: {
+      alarm_ms: number
+      bind?: Record<string, string> | undefined
+      epoch: number
+      input: string
+      request_id: string
+      scope: string
+    }): Promise<Lease.Stale | { kind: 'queued' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const stored = this.ctx.storage.transactionSync(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' as const }
+        if (request.bind) {
+          for (const [key, value] of Object.entries(request.bind)) this.metadata.insert(key, value)
+        }
+        this.ensureTable('pending_turns')
+        this.ctx.storage.sql.exec(
+          'INSERT OR IGNORE INTO pending_turns (scope, request_id, input, created_at) VALUES (?, ?, ?, ?)',
+          request.scope,
+          request.request_id,
+          request.input,
+          Date.now(),
+        )
+        return { kind: 'queued' as const }
+      })
+      if (stored.kind === 'queued') await this.ctx.storage.setAlarm(Date.now() + request.alarm_ms)
+      return stored
+    }
+
+    async exportGateLog(request: {
+      epoch: number
+      scope: string
+    }): Promise<Lease.Stale | { data: Lease.ExportedGateLog | null; kind: 'exported' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.ctx.storage.transactionSync(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        if (!this.tables.has('mws_root') || !this.tables.has('mws_gate'))
+          return { data: null, kind: 'exported' }
+        const sessionId = this.metadata.get(this.sessionKey(request.scope))
+        const rootRow = sessionId
+          ? this.ctx.storage.sql
+              .exec(
+                'SELECT CAST(session AS TEXT), CAST(slot AS TEXT), CAST(root AS TEXT), id FROM mws_root WHERE id = ?1 LIMIT 1',
+                sessionId,
+              )
+              .raw()
+              .next()
+          : this.ctx.storage.sql
+              .exec(
+                'SELECT CAST(session AS TEXT), CAST(slot AS TEXT), CAST(root AS TEXT), id FROM mws_root LIMIT 1',
+              )
+              .raw()
+              .next()
+        if (rootRow.done || !rootRow.value) return { data: null, kind: 'exported' }
+        const sessionSigned = BigInt(String(rootRow.value[0]))
+        const slot = BigInt(String(rootRow.value[1]))
+        const root = Number(rootRow.value[2])
+        const id = String(rootRow.value[3])
+        const lower = slot * gateSlotSpan
+        const upper = (slot + 1n) * gateSlotSpan
+
+        const gates: Lease.ExportedGate[] = []
+        for (const row of this.ctx.storage.sql
+          .exec(
+            'SELECT CAST(id - CAST(?1 AS INTEGER) AS TEXT), body, chunks FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER) ORDER BY id',
+            lower.toString(),
+            upper.toString(),
+          )
+          .raw()) {
+          const seq = Number(row[0])
+          const body = toBytes(row[1])
+          const chunks = row[2] === null || row[2] === undefined ? null : toBytes(row[2])
+          gates.push({ body, check_word: gateCheckSigned(body), chunks, seq })
+        }
+
+        const spills: Lease.ExportedSpill[] = []
+        if (this.tables.has('mws_spill')) {
+          for (const row of this.ctx.storage.sql
+            .exec(
+              'SELECT CAST(gate - CAST(?1 AS INTEGER) AS TEXT), piece, body FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER) ORDER BY gate, piece',
+              lower.toString(),
+              upper.toString(),
+            )
+            .raw()) {
+            spills.push({
+              body: toBytes(row[2]),
+              piece: Number(row[1]),
+              seq: Number(row[0]),
+            })
+          }
+        }
+
+        const templates: Lease.ExportedTemplate[] = []
+        if (this.tables.has('mws_template')) {
+          for (const row of this.ctx.storage.sql
+            .exec('SELECT digest, body FROM mws_template')
+            .raw()) {
+            templates.push({
+              body: toBytes(row[1]),
+              digest: toBytes(row[0]),
+            })
+          }
+        }
+
+        return {
+          data: {
+            gates,
+            root,
+            session_id: id,
+            session_key: BigInt.asUintN(64, sessionSigned).toString(),
+            spills,
+            templates,
+          },
+          kind: 'exported',
+        }
+      })
+    }
+
+    override async fetch(request: Request): Promise<Response> {
+      this.counts.requests++
+      const started = performance.now()
+      const response = await this.serve(request)
+      if (response.webSocket || response.status === 101) return response
+      const headers = new Headers(response.headers)
+      headers.append('server-timing', `session;dur=${Math.round(performance.now() - started)}`)
+      headers.set(Pool.returnedHeader, String(Date.now()))
+      return new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      })
+    }
+
+    async handAllowed(request: {
+      connection: string
+      epoch: number
+    }): Promise<Lease.Stale | { allowed: boolean; kind: 'checked' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      const descriptor = this.handAuthority.get(request.connection)
+      if (!descriptor) return { allowed: true, kind: 'checked' }
+      return { allowed: await this.allowed(descriptor), kind: 'checked' }
+    }
+
+    async handCancel(request: {
+      epoch: number
+      id: number
+    }): Promise<Lease.Stale | { kind: 'cancelled' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      for (const entry of this.connections.values()) entry.executor.cancel(request.id)
+      return { kind: 'cancelled' }
+    }
+
+    async handExecute(request: Lease.HandExecuteRequest): Promise<Lease.HandExecuteResult> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      const entry = this.connections.get(request.connection)
+      if (!entry) return { error: 'hand is not connected', kind: 'refused' }
+      try {
+        const value = await entry.executor.execute(request.request, request.id)
+        return { kind: 'result', value }
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : String(error), kind: 'refused' }
+      }
+    }
+
+    async handList(request: {
+      scope: string
+    }): Promise<{ hands: Lease.AttachedHand[]; version: number }> {
+      this.counts.rpcs++
+      return { hands: this.attachedHands(request.scope), version: this.handVersion }
+    }
+
+    async handRecord(request: {
+      connection: string
+      epoch: number
+      request: Contracts.RemoteRequest
+      scope: string
+    }): Promise<Lease.Stale | { kind: 'recorded' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      this.recordHandRequests(request.scope, request.connection, request.request)
+      return { kind: 'recorded' }
+    }
+
+    async handRecover(request: {
+      call_id?: unknown
+      epoch: number
+      session_id?: unknown
+    }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      if (
+        !this.tables.has('hand_requests') ||
+        typeof request.session_id !== 'string' ||
+        typeof request.call_id !== 'string'
+      )
+        return { frame: null, kind: 'recovered' }
+      const row = this.ctx.storage.sql
+        .exec<{ hand: string; id: number; reply: string | null; runtime: string }>(
+          'SELECT hand, runtime, id, reply FROM hand_requests WHERE session_id = ? AND call_id = ? LIMIT 1',
+          request.session_id,
+          request.call_id,
+        )
+        .toArray()[0]
+      if (!row?.reply) return { frame: null, kind: 'recovered' }
+      const updates = this.tables.has('hand_updates')
+        ? this.ctx.storage.sql
+            .exec<{ frame: string }>(
+              'SELECT frame FROM hand_updates WHERE hand = ? AND runtime = ? AND id = ? ORDER BY seq',
+              row.hand,
+              row.runtime,
+              row.id,
+            )
+            .toArray()
+            .map((entry) => entry.frame)
+        : []
+      return { frame: Replies.complete(row.reply, updates), kind: 'recovered' }
+    }
+
+    async handoffBody(_dispatch: string): Promise<Uint8Array | null> {
+      return null
+    }
+
+    async handoffDeliver(_part: Handoff.Part): Promise<Handoff.Receipt> {
+      return 'dropped'
+    }
+
+    async markGateStoreMigrated(request: {
+      epoch: number
+      session_id: string
+    }): Promise<Lease.Stale | { kind: 'marked' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.metadata.transaction(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        this.metadata.set('gatestore_migrated', '1')
+        this.metadata.set('gatestore_session_id', request.session_id)
+        return { kind: 'marked' }
+      })
+    }
+
+    async markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.metadata.transaction(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        this.metadata.set('recorded', '1')
+        return { kind: 'recorded' }
+      })
+    }
+
+    async readMeta(request: { scope: string }): Promise<AppRunner.ReadMeta> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return {
+        attached_hands: this.attachedHands(request.scope),
+        has_gates: this.hasRows('mws_gate'),
+        has_legacy_log: this.hasRows('nanocode_log'),
+        metadata: {
+          ...Lease.bound(this.metadata, request),
+          ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
+        },
+        migrated: this.tables.has('nanocode_gatelog_migrated'),
+        migrating: this.metadata.get('migrating_to_gatelog') === '1',
+        pending_turns: this.pendingTurns(request.scope),
+        recorded: this.metadata.get('recorded') === '1',
+        session_date: this.metadata.get(this.dateKey(request.scope)),
+        session_id: this.metadata.get(this.sessionKey(request.scope)),
+        value_limit: valueLimit,
+        watched: this.isWatched(),
+      }
+    }
+
+    async saveSubagentDirectory(request: {
+      body: string
+      epoch: number
+      scope: string
+    }): Promise<Lease.Stale | { kind: 'saved' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.ctx.storage.transactionSync(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        this.ensureTable('subagent_directories')
+        this.ctx.storage.sql.exec(
+          'INSERT INTO subagent_directories (scope, body) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET body = excluded.body',
+          request.scope,
+          request.body,
+        )
+        return { kind: 'saved' }
+      })
+    }
+
+    async setAlarm(request: {
+      delay_ms: number | null
+      epoch: number
+    }): Promise<Lease.Stale | { kind: 'set' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      if (request.delay_ms === null) await this.ctx.storage.deleteAlarm()
+      else await this.ctx.storage.setAlarm(Date.now() + request.delay_ms)
+      return { kind: 'set' }
+    }
+
+    async setMigrating(request: {
+      active: boolean
+      epoch: number
+    }): Promise<Lease.Stale | { kind: 'updated' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.metadata.transaction(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        if (request.active) this.metadata.set('migrating_to_gatelog', '1')
+        else this.metadata.delete('migrating_to_gatelog')
+        return { kind: 'updated' }
+      })
+    }
+
+    async sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return Lease.read(this.store, request)
+    }
+
+    async sqlTransaction(
+      request: Lease.transaction.Request,
+    ): Promise<Lease.transaction.ReturnType> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const result = Lease.transaction(this.store, { ...request, metadata: this.metadata })
+      if (result.kind === 'rows') {
+        if (request.access !== 'read') {
+          for (const statement of request.statements) {
+            const sql = statement[0]
+            if (typeof sql !== 'string') continue
+            if (sql.includes('mws_gate_bce3756')) this.tables.add('mws_gate_bce3756')
+            if (sql.includes('mws_root_bce3756')) this.tables.add('mws_root_bce3756')
+            if (sql.includes('mws_spill_bce3756')) this.tables.add('mws_spill_bce3756')
+            if (sql.includes('mws_gate')) this.tables.add('mws_gate')
+            if (sql.includes('mws_root')) this.tables.add('mws_root')
+            if (sql.includes('mws_spill')) this.tables.add('mws_spill')
+            if (sql.includes('mws_template')) this.tables.add('mws_template')
+            if (sql.includes('nanocode_gatelog_migrated'))
+              this.tables.add('nanocode_gatelog_migrated')
+            if (sql.includes('nanocode_log')) this.tables.add('nanocode_log')
+          }
+          if (request.clear_pending_turn !== undefined && this.tables.has('pending_turns')) {
+            this.ctx.storage.sql.exec(
+              'DELETE FROM pending_turns WHERE request_id = ?',
+              request.clear_pending_turn,
+            )
+          }
+          if (request.alarm_ms !== undefined) {
+            if (request.alarm_ms === null)
+              void this.ctx.storage.deleteAlarm().catch(() => undefined)
+            else
+              void this.ctx.storage.setAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+          }
+        }
+        return {
+          kind: 'rows',
+          rows: result.rows,
+          sideband: this.sideband(ownerScope),
+        }
+      }
+      return result
+    }
+
+    async subagentDirectory(request: { scope: string }): Promise<string | null> {
+      this.counts.rpcs++
+      if (!this.tables.has('subagent_directories')) return null
+      const row = this.ctx.storage.sql
+        .exec<{ body: string }>(
+          'SELECT body FROM subagent_directories WHERE scope = ?',
+          request.scope,
+        )
+        .toArray()[0]
+      return row?.body ?? null
+    }
+
+    override async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
+      const executor = this.handSockets.get(socket)
+      if (executor) {
+        if (code === Remote.handLeft) executor.disconnected(reason)
+        else executor.park()
+        this.handSockets.delete(socket)
+      }
+      this.forgetWatcher(socket)
+      try {
+        socket.close(code, reason)
+      } catch {}
+    }
+
+    override async webSocketError(socket: WebSocket): Promise<void> {
+      const executor = this.handSockets.get(socket)
+      if (executor) {
+        executor.park()
+        this.handSockets.delete(socket)
+      }
+      this.forgetWatcher(socket)
+    }
+
+    override async webSocketMessage(
+      socket: WebSocket,
+      message: string | ArrayBuffer,
+    ): Promise<void> {
+      if (this.handSockets.has(socket)) {
+        this.handFrame(socket, message)
+        return
+      }
+      if (this.ctx.getTags(socket).includes(watchTag)) {
+        await this.watcherMessage(socket, message)
+        return
+      }
+      try {
+        socket.close(1011, 'unexpected websocket message')
+      } catch {}
+    }
+
+    private async allowed(descriptor: SessionDescriptor): Promise<boolean> {
+      if (descriptor.expires_at !== undefined && descriptor.expires_at <= Date.now()) return false
+      if (!options.active) return true
+      const cacheKey = JSON.stringify([descriptor.account_id, descriptor.grant ?? null])
+      const ttl = options.activeCacheMs ?? 30_000
+      const hit = this.activeCache.get(cacheKey)
+      if (hit && Date.now() - hit.at < ttl) return hit.allowed
+      const allowed = await options.active(descriptor.account_id, descriptor.grant, this.env)
+      this.activeCache.set(cacheKey, { allowed, at: Date.now() })
+      return allowed
     }
 
     private attachHand(
@@ -2824,7 +1155,7 @@ ${input.request_id}`
       const offered = request.headers.get(Remote.catalogHeader) ?? undefined
       const held = offered === undefined ? undefined : this.heldCatalogs.get(offered)
       if (held) accepted[Remote.catalogHeader] = offered!
-      const [client, server] = Object.values(new WebSocketPair())
+      const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket]
       this.ctx.acceptWebSocket(server, [handTag])
       server.send(Remote.handAccepted)
       const executor = Remote.accept(
@@ -2833,42 +1164,337 @@ ${input.request_id}`
         held && { catalog_hash: offered!, definitions: held.definitions },
       )
       this.handSockets.set(server, executor)
-      this.ctx.waitUntil(
-        this.registerHand(
-          scope,
-          requested,
-          executor,
-          descriptor,
-          offered,
-          held && this.holdCatalog(offered!),
-        ),
+      this.ctx.waitUntil(this.registerHand(scope, requested, executor, descriptor))
+      return new Response(null, { headers: accepted, status: 101, webSocket: client })
+    }
+
+    private attachWatcher(
+      scope: string,
+      url: URL,
+      request: Request,
+      descriptor: SessionDescriptor,
+    ): Response {
+      if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket')
+        return json({ error: 'socket requires WebSocket upgrade' }, 426)
+      const after = Number(url.searchParams.get('after') ?? '0')
+      if (!Number.isSafeInteger(after) || after < 0)
+        return json({ error: 'invalid event cursor' }, 400)
+      const live = url.searchParams.get('live') === '1'
+      const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket]
+      const watchId = crypto.randomUUID()
+      const state: Watch = { cursor: after, ...(live ? { live: true } : {}), watch: watchId }
+      this.ctx.acceptWebSocket(server, [watchTag])
+      server.serializeAttachment(state)
+      this.ensureTable('watch_sockets')
+      this.ctx.storage.sql.exec(
+        'INSERT INTO watch_sockets (id, scope, descriptor) VALUES (?, ?, ?)',
+        watchId,
+        scope,
+        JSON.stringify(descriptor),
       )
-      return new Response(null, { status: 101, webSocket: client, headers: accepted })
+      this.watchSockets.set(server, { descriptor, scope, state })
+      return new Response(null, {
+        headers: Remote.bearerAccepted(request),
+        status: 101,
+        webSocket: client,
+      })
+    }
+
+    private attachedHands(scope: string): Lease.AttachedHand[] {
+      const scoped = this.hands.get(scope)
+      if (!scoped) return []
+      const list: Lease.AttachedHand[] = []
+      for (const [hand, entry] of scoped) {
+        if (entry.ready) list.push({ connection: entry.connection, hand })
+      }
+      return list
+    }
+
+    private dateKey(scope: string): string {
+      return scope === ownerScope ? 'session_date' : `session_date:${scope}`
+    }
+
+    private deliver(socket: WebSocket, state: Watch, event: Contracts.LoggedEvent): void {
+      if (event.seq <= state.cursor) return
+      try {
+        socket.send(JSON.stringify({ event, type: 'event' }))
+        state.cursor = event.seq
+      } catch {
+        this.forgetWatcher(socket)
+      }
+    }
+
+    private async destroy(): Promise<Response> {
+      this.deleted = true
+      for (const socket of this.ctx.getWebSockets()) {
+        try {
+          socket.close(1001, 'session deleted')
+        } catch {}
+      }
+      this.handSockets.clear()
+      this.watchSockets.clear()
+      this.hands.clear()
+      this.connections.clear()
+      await this.ctx.storage.deleteAlarm()
+      await this.ctx.storage.deleteAll()
+      this.metadata.reset()
+      this.tables.clear()
+      return json({ deleted: true })
+    }
+
+    private detachHand(scope: string, hand: string, connection: string): void {
+      const scoped = this.hands.get(scope)
+      if (scoped?.get(hand)?.connection === connection) {
+        scoped.delete(hand)
+        this.handVersion++
+      }
+      this.connections.delete(connection)
+      this.handAuthority.delete(connection)
+      this.handChecks.delete(connection)
+      if (this.tables.has('hand_sockets'))
+        this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
+    }
+
+    private ensureTable(name: OptionalTable): void {
+      if (this.tables.has(name)) return
+      for (const statement of optionalTables[name]) this.ctx.storage.sql.exec(statement)
+      this.tables.add(name)
+    }
+
+    private forgetWatcher(socket: WebSocket): void {
+      const watcher = this.watchSockets.get(socket)
+      if (!watcher) return
+      this.watchSockets.delete(socket)
+      if (this.tables.has('watch_sockets'))
+        this.ctx.storage.sql.exec('DELETE FROM watch_sockets WHERE id = ?', watcher.state.watch)
+    }
+
+    private handFrame(socket: WebSocket, message: string | ArrayBuffer): void {
+      const executor = this.handSockets.get(socket)
+      if (!executor) return
+      const text = typeof message === 'string' ? message : decoder.decode(message)
+      executor.receive(text)
+      this.recordHandReply(socket, text)
     }
 
     private handLimits() {
       return {
         max_frame_bytes: policy(this.env.REMOTE_MAX_FRAME_BYTES, 'REMOTE_MAX_FRAME_BYTES'),
-        timeout_ms: policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
         resumes: true,
+        timeout_ms: policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
       }
     }
 
-    private holdCatalog(catalog_hash: string, definitions?: string): (() => void) | undefined {
-      let held = this.heldCatalogs.get(catalog_hash)
-      if (!held) {
-        if (definitions === undefined) return
-        this.heldCatalogs.set(catalog_hash, (held = { definitions, holders: 0 }))
+    private hasRows(table: string): boolean {
+      if (!this.tables.has(table)) return false
+      const found = this.ctx.storage.sql.exec(`SELECT 1 FROM ${table} LIMIT 1`).raw().next()
+      return !found.done
+    }
+
+    private indexHand(
+      scope: string,
+      hand: string,
+      connection: string,
+      executor: HandExecutor,
+      ready: boolean,
+    ): void {
+      let scoped = this.hands.get(scope)
+      if (!scoped) this.hands.set(scope, (scoped = new Map()))
+      scoped.set(hand, { connection, executor, ready })
+      this.connections.set(connection, { executor, hand, runtime: runtimeOf(executor.catalog) })
+      this.handVersion++
+      void executor.closed.then(() => this.detachHand(scope, hand, connection))
+    }
+
+    private isWatched(): boolean {
+      return this.watchSockets.size > 0 || this.sseWatchers > 0
+    }
+
+    private lived(scope: string, events: Contracts.LoggedEvent[]): void {
+      if (!events.length || this.deleted) return
+      this.eventHub.live(events)
+      for (const [socket, watcher] of this.watchSockets) {
+        if (watcher.scope !== scope || !watcher.state.live) continue
+        try {
+          socket.send(JSON.stringify({ events, type: 'live' }))
+        } catch {
+          this.forgetWatcher(socket)
+        }
       }
-      const kept = held
-      kept.holders++
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        if (--kept.holders === 0 && this.heldCatalogs.get(catalog_hash) === kept)
-          this.heldCatalogs.delete(catalog_hash)
+    }
+
+    private pendingSteers(scope: string): Lease.PendingSteer[] {
+      if (!this.tables.has('pending_steers')) return []
+      return this.ctx.storage.sql
+        .exec<{
+          created_at: number
+          id: number
+          prompt: string
+          request_id: string
+          scope: string
+        }>(
+          'SELECT id, scope, request_id, prompt, created_at FROM pending_steers WHERE scope = ? ORDER BY id',
+          scope,
+        )
+        .toArray()
+        .map((row) => ({
+          created_at: Number(row.created_at),
+          id: Number(row.id),
+          prompt: row.prompt,
+          request_id: row.request_id,
+          scope: row.scope,
+        }))
+    }
+
+    private pendingTurns(scope: string): Lease.PendingTurn[] {
+      if (!this.tables.has('pending_turns')) return []
+      return this.ctx.storage.sql
+        .exec<{ input: string; request_id: string; scope: string }>(
+          'SELECT scope, request_id, input FROM pending_turns WHERE scope = ? ORDER BY created_at',
+          scope,
+        )
+        .toArray()
+    }
+
+    private published(scope: string, events: Contracts.LoggedEvent[], bytes: number[]): void {
+      if (!events.length || this.deleted) return
+      this.counts.events_written += events.length
+      this.eventHub.publish(events, bytes)
+      for (const [socket, watcher] of this.watchSockets) {
+        if (watcher.scope !== scope) continue
+        const before = watcher.state.cursor
+        for (const event of events) this.deliver(socket, watcher.state, event)
+        if (watcher.state.cursor !== before) socket.serializeAttachment(watcher.state)
       }
+    }
+
+    private recordHandReply(socket: WebSocket, text: string): void {
+      if (!this.tables.has('hand_requests')) return
+      const attachment = socket.deserializeAttachment() as { connection?: string } | null
+      const identity = attachment?.connection
+        ? this.connections.get(attachment.connection)
+        : undefined
+      if (!identity?.runtime) return
+      let parsed: { id?: unknown; type?: unknown }
+      try {
+        parsed = JSON.parse(text) as { id?: unknown; type?: unknown }
+      } catch {
+        return
+      }
+      if (typeof parsed.id !== 'number') return
+      const key = handRequestKey(identity.hand, identity.runtime, parsed.id)
+      if (parsed.type === 'update') {
+        const entry = this.handUpdates.get(key) ?? { bytes: 0, frames: [] }
+        const max = this.handLimits().max_frame_bytes
+        if (entry.bytes + text.length <= max) {
+          entry.bytes += text.length
+          entry.frames.push(text)
+          this.handUpdates.set(key, entry)
+        }
+        return
+      }
+      if (parsed.type === 'reply') {
+        const updates = this.handUpdates.get(key)?.frames ?? []
+        this.handUpdates.delete(key)
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            'UPDATE hand_requests SET reply = ?, replied = ? WHERE hand = ? AND runtime = ? AND id = ?',
+            text,
+            Date.now(),
+            identity.hand,
+            identity.runtime!,
+            parsed.id as number,
+          )
+          if (updates.length > 0 && text.includes('"delivered":true')) {
+            this.ensureTable('hand_updates')
+            for (let seq = 0; seq < updates.length; seq++) {
+              this.ctx.storage.sql.exec(
+                'INSERT OR REPLACE INTO hand_updates (hand, runtime, id, seq, frame) VALUES (?, ?, ?, ?, ?)',
+                identity.hand,
+                identity.runtime!,
+                parsed.id as number,
+                seq,
+                updates[seq]!,
+              )
+            }
+          }
+        })
+      }
+    }
+
+    private recordHandRequests(
+      scope: string,
+      connection: string,
+      request: Contracts.RemoteRequest,
+    ): void {
+      const identity = this.connections.get(connection)
+      if (!identity?.runtime) return
+      const refused = new Set(request.refused ?? [])
+      const now = Date.now()
+      const timeout = policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS')
+      const rows: { call_id: string; deadline: number; id: number; session_id: string }[] = []
+      for (const [index, frame] of (request.frames ?? []).entries()) {
+        if (refused.has(index) || !frame.includes('"type":"request"')) continue
+        let parsed: { id?: unknown; operation?: Record<string, unknown>; type?: unknown }
+        try {
+          parsed = JSON.parse(frame) as {
+            id?: unknown
+            operation?: Record<string, unknown>
+            type?: unknown
+          }
+        } catch {
+          continue
+        }
+        const operation = parsed.operation && Object.values(parsed.operation)[0]
+        const context = (
+          operation as { context?: { call_id?: unknown; session_id?: unknown } } | undefined
+        )?.context
+        if (
+          parsed.type !== 'request' ||
+          typeof parsed.id !== 'number' ||
+          typeof context?.session_id !== 'string' ||
+          typeof context.call_id !== 'string'
+        )
+          continue
+        rows.push({
+          call_id: context.call_id,
+          deadline: now + timeout + requestedYield(operation),
+          id: parsed.id,
+          session_id: context.session_id,
+        })
+      }
+      const prune = now - this.handRequestsPruned >= timeout
+      if (!rows.length && !prune) return
+      this.ctx.storage.transactionSync(() => {
+        this.ensureTable('hand_requests')
+        this.ensureTable('hand_updates')
+        for (const row of rows)
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO hand_requests (hand, runtime, id, scope, session_id, call_id, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            identity.hand,
+            identity.runtime!,
+            row.id,
+            scope,
+            row.session_id,
+            row.call_id,
+            row.deadline,
+          )
+        if (!prune) return
+        this.ctx.storage.sql.exec(
+          'DELETE FROM hand_requests WHERE replied < ? OR deadline < ?',
+          now - timeout,
+          now - timeout,
+        )
+        this.ctx.storage.sql.exec(
+          'DELETE FROM hand_updates WHERE NOT EXISTS (SELECT 1 FROM hand_requests WHERE hand_requests.hand = hand_updates.hand AND hand_requests.runtime = hand_updates.runtime AND hand_requests.id = hand_updates.id)',
+        )
+      })
+      for (const row of rows) {
+        const key = handRequestKey(identity.hand, identity.runtime, row.id)
+        this.handRequested.set(key, row.deadline)
+        this.handUpdates.set(key, { bytes: 0, frames: [] })
+      }
+      if (prune) this.handRequestsPruned = now
     }
 
     private async registerHand(
@@ -2876,57 +1502,33 @@ ${input.request_id}`
       requested: string | undefined,
       executor: HandExecutor,
       descriptor: SessionDescriptor,
-      offered?: string,
-      release?: () => void,
     ): Promise<void> {
-      void executor.closed.then(() => release?.())
       try {
         await executor.ready()
       } catch {
         this.handSockets.delete(executor.socket)
         return
       }
-      let advertised: Awaited<ReturnType<AgentRuntime.AgentRuntime['identity']>>
-      try {
-        advertised = await (
-          await this.instance(scope)
-        ).identity(
-          executor.catalog!,
-          this.handLimits().max_frame_bytes,
-          offered !== undefined && !release && !this.heldCatalogs.has(offered),
-        )
-      } catch (error) {
+      const hand = requested ?? advertisedNameOf(executor.catalog)
+      if (!hand || !handName(hand)) {
         this.handSockets.delete(executor.socket)
-        return executor.reject(error instanceof Error ? error.message : String(error))
+        executor.refuse(invalidHand)
+        return
       }
-      if (!release && offered !== undefined && advertised.catalog_hash === offered)
-        release = this.holdCatalog(offered, advertised.definitions)
-      const hand = requested ?? advertised.name
-      if (!handName(hand)) {
-        this.handSockets.delete(executor.socket)
-        return executor.refuse(invalidHand)
-      }
+      const runtimeId = runtimeOf(executor.catalog)
       const resumed = this.hands.get(scope)?.get(hand)
       if (
         resumed &&
-        advertised.runtime_id !== null &&
+        runtimeId !== undefined &&
         resumed.executor.failure === undefined &&
-        (
-          await (
-            await this.instance(scope)
-          )
-            .identity(resumed.executor.catalog!, this.handLimits().max_frame_bytes)
-            .catch(() => undefined)
-        )?.runtime_id === advertised.runtime_id
+        runtimeOf(resumed.executor.catalog) === runtimeId
       ) {
         const earlier = resumed.executor.socket
         if (resumed.executor.rebind(executor.socket, executor.catalog!)) {
-          if (release) void resumed.executor.closed.then(release)
           this.handSockets.delete(earlier)
           this.handSockets.set(executor.socket, resumed.executor)
           executor.socket.serializeAttachment({ connection: resumed.connection })
           this.handAuthority.set(resumed.connection, descriptor)
-          this.handChecks.delete(resumed.connection)
           this.ctx.storage.sql.exec(
             'UPDATE hand_sockets SET descriptor = ? WHERE connection = ?',
             JSON.stringify(descriptor),
@@ -2951,2532 +1553,319 @@ ${input.request_id}`
         JSON.stringify(descriptor),
       )
       this.handAuthority.set(connection, descriptor)
-      this.handChecks.delete(connection)
       executor.socket.serializeAttachment({ connection })
-      const current = this.hands.get(scope)?.get(hand)?.executor
-      const incumbent =
-        current && advertised.runtime_id !== null
-          ? (
-              await (
-                await this.instance(scope)
-              )
-                .identity(current.catalog!, this.handLimits().max_frame_bytes)
-                .catch(() => undefined)
-            )?.runtime_id
-          : undefined
       const previous = this.hands.get(scope)?.get(hand)
-      this.indexHand(scope, hand, connection, executor, false)
-      this.resumeHandRequests(scope, hand, executor)
-      const hands = this.hands.get(scope)!
-      if (
-        previous &&
-        previous.executor === current &&
-        incumbent &&
-        incumbent !== advertised.runtime_id
-      )
-        previous.executor.refuse(handReplaced)
-      else if (previous) await previous.executor.dispose()
-      const resident = this.opened(scope)?.runtime
-      const runtime = resident && (await resident.catch(() => undefined))
-      if (runtime && hands.get(hand)?.connection === connection)
-        await runtime.attach(hand, connection).catch(() => {})
-      const entry = hands.get(hand)
-      if (entry?.connection !== connection) return
-      entry.ready = true
-      if (this.pumping) this.handReady = true
-      if (this.pumping || this.queue === 'empty') return
-      const next = (await (await this.instance(scope)).pending(scope))[0]
-      if ((next?.metadata as SessionDescriptor | null | undefined)?.hand === hand && !this.pumping)
-        this.ctx.waitUntil(this.held(this.pump()))
-    }
-
-    private indexHand(
-      scope: string,
-      hand: string,
-      connection: string,
-      executor: HandExecutor,
-      ready: boolean,
-    ): void {
-      let hands = this.hands.get(scope)
-      if (!hands) this.hands.set(scope, (hands = new Map()))
-      hands.set(hand, { connection, executor, ready })
-      this.connections.set(connection, { executor, hand, runtime: runtimeOf(executor.catalog) })
-      void executor.closed.then(() => this.detachHand(scope, hand, connection))
-    }
-
-    private recordHandRequests(
-      scope: string,
-      connection: string,
-      request: Contracts.RemoteRequest,
-    ) {
-      const identity = this.connections.get(connection)
-      if (!identity?.runtime) return
-      const refused = new Set(request.refused ?? [])
-      const now = Date.now()
-      const timeout = policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS')
-      const rows: { id: number; session_id: string; call_id: string; deadline: number }[] = []
-      for (const [index, frame] of (request.frames ?? []).entries()) {
-        if (refused.has(index) || !frame.includes('"type":"request"')) continue
-        let parsed: { type?: unknown; id?: unknown; operation?: Record<string, unknown> }
-        try {
-          parsed = JSON.parse(frame)
-        } catch {
-          continue
-        }
-        const operation = parsed.operation && Object.values(parsed.operation)[0]
-        const context = (
-          operation as { context?: { session_id?: unknown; call_id?: unknown } } | undefined
-        )?.context
-        if (
-          parsed.type !== 'request' ||
-          typeof parsed.id !== 'number' ||
-          typeof context?.session_id !== 'string' ||
-          typeof context.call_id !== 'string'
-        )
-          continue
-        rows.push({
-          id: parsed.id,
-          session_id: context.session_id,
-          call_id: context.call_id,
-          deadline: now + timeout + requestedYield(operation),
-        })
+      this.indexHand(scope, hand, connection, executor, true)
+      if (previous) {
+        const previousRuntime = runtimeOf(previous.executor.catalog)
+        if (previousRuntime && runtimeId && previousRuntime !== runtimeId)
+          previous.executor.refuse(handReplaced)
+        else await previous.executor.dispose()
       }
-      const prune = now - this.handRequestsPruned >= timeout
-      if (!rows.length && !prune) return
-      this.ctx.storage.transactionSync(() => {
-        this.ensureTable('hand_requests')
-        this.ensureTable('hand_updates')
-        for (const row of rows)
-          this.ctx.storage.sql.exec(
-            'INSERT OR REPLACE INTO hand_requests (hand, runtime, id, scope, session_id, call_id, deadline) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            identity.hand,
-            identity.runtime,
-            row.id,
-            scope,
-            row.session_id,
-            row.call_id,
-            row.deadline,
-          )
-        if (!prune) return
-        this.ctx.storage.sql.exec(
-          'DELETE FROM hand_requests WHERE replied < ? OR deadline < ?',
-          now - timeout,
-          now - timeout,
-        )
-        this.ctx.storage.sql.exec(
-          'DELETE FROM hand_updates WHERE NOT EXISTS (SELECT 1 FROM hand_requests WHERE hand_requests.hand = hand_updates.hand AND hand_requests.runtime = hand_updates.runtime AND hand_requests.id = hand_updates.id)',
-        )
-      })
-      for (const row of rows) {
-        const key = handRequestKey(identity.hand, identity.runtime, row.id)
-        this.handRequested.set(key, row.deadline)
-        this.handUpdates.set(key, { bytes: 0, frames: [] })
-      }
-      if (!prune) return
-      this.handRequestsPruned = now
-      for (const [key, deadline] of this.handRequested)
-        if (deadline < now - timeout) this.handRequested.delete(key)
-    }
-
-    private recordHandReply(connection: string | undefined, message: string | ArrayBuffer) {
-      if (connection === undefined || typeof message !== 'string') return
-      const update = message.startsWith('{"type":"update"')
-      if (!update && !message.includes('"type":"reply"')) return
-      const identity = this.connections.get(connection)
-      const id = /"id":(\d+)/.exec(message)?.[1]
-      if (!identity?.runtime || id === undefined) return
-      const key = handRequestKey(identity.hand, identity.runtime, Number(id))
-      if (update) {
-        const kept = this.handUpdates.get(key)
-        if (!kept) return
-        kept.bytes += message.length
-        if (kept.bytes > this.handLimits().max_frame_bytes) this.handUpdates.delete(key)
-        else kept.frames.push(message)
-        return
-      }
-      const updates = this.handUpdates.get(key)?.frames ?? []
-      this.handUpdates.delete(key)
-      if (this.handRequested.delete(key))
-        this.ctx.storage.transactionSync(() => {
-          this.ensureTable('hand_requests')
-          this.ensureTable('hand_updates')
-          this.ctx.storage.sql.exec(
-            'UPDATE hand_requests SET replied = ?, reply = ? WHERE hand = ? AND runtime = ? AND id = ?',
-            Date.now(),
-            message,
-            identity.hand,
-            identity.runtime,
-            Number(id),
-          )
-          if (message.includes('"delivered":true'))
-            for (const [seq, frame] of updates.entries())
-              this.ctx.storage.sql.exec(
-                'INSERT OR REPLACE INTO hand_updates (hand, runtime, id, seq, frame) VALUES (?, ?, ?, ?, ?)',
-                identity.hand,
-                identity.runtime,
-                Number(id),
-                seq,
-                frame,
-              )
-        })
-      for (const waiter of this.handReplies.get(key) ?? []) waiter(message)
-      this.handReplies.delete(key)
-    }
-
-    private resumeHandRequests(scope: string, hand: string, executor: HandExecutor) {
-      if (!this.tables.has('hand_requests')) return
-      const runtime = runtimeOf(executor.catalog)
-      this.ctx.storage.sql.exec(
-        'DELETE FROM hand_requests WHERE scope = ? AND hand = ? AND runtime != ?',
-        scope,
-        hand,
-        runtime ?? '',
-      )
-      if (!runtime) return
-      const pending = this.ctx.storage.sql
-        .exec(
-          'SELECT id FROM hand_requests WHERE scope = ? AND hand = ? AND runtime = ? AND reply IS NULL',
-          scope,
-          hand,
-          runtime,
-        )
-        .toArray()
-        .map((row) => Number(row.id))
-      if (!pending.length) return
-      try {
-        executor.socket.send(JSON.stringify({ type: 'resume', pending }))
-      } catch {}
-    }
-
-    private async recoverHandRequest(
-      scope: string,
-      request: { session_id?: unknown; call_id?: unknown },
-    ): Promise<{ frame: string } | null> {
-      if (!this.tables.has('hand_requests')) return null
-      const row = this.ctx.storage.sql
-        .exec(
-          'SELECT hand, runtime, id, deadline, reply FROM hand_requests WHERE scope = ? AND session_id = ? AND call_id = ? ORDER BY deadline DESC LIMIT 1',
-          scope,
-          String(request.session_id),
-          String(request.call_id),
-        )
-        .toArray()[0]
-      if (!row) return null
-      const hand = String(row.hand)
-      const runtime = String(row.runtime)
-      if (row.reply != null)
-        return {
-          frame: Replies.complete(
-            String(row.reply),
-            this.ctx.storage.sql
-              .exec(
-                'SELECT frame FROM hand_updates WHERE hand = ? AND runtime = ? AND id = ? ORDER BY seq',
-                hand,
-                runtime,
-                Number(row.id),
-              )
-              .toArray()
-              .map((update) => String(update.frame)),
-          ),
-        }
-      const key = handRequestKey(hand, runtime, Number(row.id))
-      const deadline = Math.max(
-        Number(row.deadline),
-        Date.now() + policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
-      )
-      return new Promise((resolve) => {
-        const waiters = this.handReplies.get(key) ?? new Set()
-        this.handReplies.set(key, waiters)
-        const done = (frame: string | null) => {
-          clearInterval(watch)
-          waiters.delete(resolved)
-          resolve(frame === null ? null : { frame })
-        }
-        const resolved = (frame: string) => done(frame)
-        waiters.add(resolved)
-        const watch = setInterval(() => {
-          const connected = this.hands.get(scope)?.get(hand)
-          const restarted =
-            connected !== undefined && runtimeOf(connected.executor.catalog) !== runtime
-          if (restarted || Date.now() > deadline) done(null)
-        }, 1_000)
-      })
-    }
-
-    private async awaitRecoveredHands(scope: string): Promise<void> {
-      if (!this.tables.has('hand_requests')) return
-      const wanted = this.ctx.storage.sql
-        .exec(
-          'SELECT DISTINCT hand, runtime FROM hand_requests WHERE scope = ? AND reply IS NULL',
-          scope,
-        )
-        .toArray()
-        .map((row) => ({ hand: String(row.hand), runtime: String(row.runtime) }))
-      if (!wanted.length) return
-      const deadline = Date.now() + policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS')
-      while (Date.now() < deadline) {
-        const missing = wanted.filter(({ hand, runtime }) => {
-          const entry = this.hands.get(scope)?.get(hand)
-          return !entry?.ready || runtimeOf(entry.executor.catalog) !== runtime
-        })
-        if (!missing.length) return
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
-    }
-
-    private restoreHandRequests(): void {
-      if (!this.tables.has('hand_requests')) return
-      for (const row of this.ctx.storage.sql
-        .exec('SELECT hand, runtime, id, deadline FROM hand_requests WHERE reply IS NULL')
-        .toArray())
-        this.handRequested.set(
-          handRequestKey(String(row.hand), String(row.runtime), Number(row.id)),
-          Number(row.deadline),
-        )
     }
 
     private restoreHands(): void {
-      const sockets = this.ctx.getWebSockets(handTag)
-      if (!this.tables.has('hand_sockets')) {
-        for (const socket of sockets) {
-          try {
-            socket.close(1011, 'hand registration was lost')
-          } catch {}
-        }
-        return
-      }
-      const live: string[] = []
-      for (const socket of sockets) {
-        const connection = (socket.deserializeAttachment() as { connection?: string } | null)
-          ?.connection
-        const row = connection
-          ? this.store.row(
-              'SELECT scope, hand, catalog, descriptor FROM hand_sockets WHERE connection = ?',
-              connection,
-            )
-          : undefined
-        if (!connection || !row) {
+      if (!this.tables.has('hand_sockets')) return
+      const rows = new Map(
+        this.ctx.storage.sql
+          .exec<{
+            catalog: string
+            connection: string
+            descriptor: string
+            hand: string
+            scope: string
+          }>('SELECT connection, scope, hand, catalog, descriptor FROM hand_sockets')
+          .toArray()
+          .map((row) => [row.connection, row]),
+      )
+      const live = new Set<string>()
+      for (const socket of this.ctx.getWebSockets(handTag)) {
+        const attachment = socket.deserializeAttachment() as { connection?: string } | null
+        const row = attachment?.connection ? rows.get(attachment.connection) : undefined
+        if (!row) {
           try {
             socket.close(1011, 'hand registration was lost')
           } catch {}
           continue
         }
-        live.push(connection)
-        if (row.descriptor) this.handAuthority.set(connection, JSON.parse(String(row.descriptor)))
+        live.add(row.connection)
         const executor = Remote.restore(socket, {
-          catalog: String(row.catalog),
+          catalog: row.catalog,
           policy: this.handLimits(),
         })
         this.handSockets.set(socket, executor)
-        this.indexHand(String(row.scope), String(row.hand), connection, executor, true)
+        if (row.descriptor) {
+          try {
+            this.handAuthority.set(row.connection, JSON.parse(row.descriptor) as SessionDescriptor)
+          } catch {}
+        }
+        this.indexHand(row.scope, row.hand, row.connection, executor, true)
       }
-      if (live.length)
-        this.ctx.storage.sql.exec(
-          'DELETE FROM hand_sockets WHERE connection NOT IN (SELECT value FROM json_each(?))',
-          JSON.stringify(live),
-        )
-      else if (this.store.row('SELECT 1 FROM hand_sockets LIMIT 1'))
-        this.ctx.storage.sql.exec('DELETE FROM hand_sockets')
-    }
-
-    async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-      if (this.deleted) return
-      const executor = this.handSockets.get(socket)
-      if (executor) return this.handFrame(socket, executor, message)
-      if (this.ctx.getTags(socket).includes(watchTag)) return this.watcherMessage(socket, message)
-      try {
-        socket.close(1011, 'unknown connection')
-      } catch {}
-    }
-
-    async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
-      if (this.deleted) return
-      const executor = this.handSockets.get(socket)
-      if (code === Remote.handLeft) executor?.disconnected(reason || 'the hand left')
-      else executor?.park()
-      this.handSockets.delete(socket)
-      this.forgetWatcher(socket)
-      try {
-        socket.close(1000, 'closed')
-      } catch {}
-    }
-
-    async webSocketError(socket: WebSocket): Promise<void> {
-      if (this.deleted) return
-      this.handSockets.get(socket)?.park('runner connection failed')
-      this.handSockets.delete(socket)
-      this.forgetWatcher(socket)
-    }
-
-    private watch(
-      scope: string,
-      url: URL,
-      request: Request,
-      descriptor: SessionDescriptor,
-    ): Response {
-      if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket')
-        return json({ error: 'session sockets attach over WebSocket' }, 426)
-      const after = Number(url.searchParams.get('after') ?? '0')
-      if (!Number.isSafeInteger(after) || after < 0)
-        return json({ error: 'after must be a nonnegative integer' }, 400)
-      const [client, server] = Object.values(new WebSocketPair())
-      const id = crypto.randomUUID()
-      this.ensureTable('watch_sockets')
-      this.ctx.storage.sql.exec(
-        'INSERT INTO watch_sockets VALUES (?, ?, ?)',
-        id,
-        scope,
-        JSON.stringify(descriptor),
-      )
-      this.ctx.acceptWebSocket(server, [watchTag])
-      const state: Watch = {
-        watch: id,
-        cursor: after,
-        ...(url.searchParams.get('live') === '1' ? { live: true } : {}),
+      for (const connection of rows.keys()) {
+        if (!live.has(connection))
+          this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
       }
-      server.serializeAttachment(state)
-      this.watchers.set(server, { state, scope, descriptor })
-      this.notifyWatchers()
-      return new Response(null, { status: 101, webSocket: client })
-    }
-
-    private watcher(socket: WebSocket): Watcher | undefined {
-      const known = this.watchers.get(socket)
-      if (known) return known
-      const state = socket.deserializeAttachment() as Watch | null
-      const row =
-        state && this.tables.has('watch_sockets')
-          ? this.store.row('SELECT scope, descriptor FROM watch_sockets WHERE id = ?', state.watch)
-          : undefined
-      if (!state || !row) return undefined
-      const watcher = {
-        state,
-        scope: String(row.scope),
-        descriptor: JSON.parse(String(row.descriptor)),
-      }
-      this.watchers.set(socket, watcher)
-      return watcher
-    }
-
-    private forgetWatcher(socket: WebSocket): void {
-      this.watchers.delete(socket)
-      const state = socket.deserializeAttachment() as Watch | null
-      if (state?.watch && this.tables.has('watch_sockets'))
-        this.ctx.storage.sql.exec('DELETE FROM watch_sockets WHERE id = ?', state.watch)
     }
 
     private restoreWatchers(): void {
       if (!this.tables.has('watch_sockets')) return
-      const live = this.ctx
-        .getWebSockets(watchTag)
-        .map((socket) => (socket.deserializeAttachment() as Watch | null)?.watch)
-        .filter(Boolean)
-      if (live.length)
-        this.ctx.storage.sql.exec(
-          'DELETE FROM watch_sockets WHERE id NOT IN (SELECT value FROM json_each(?))',
-          JSON.stringify(live),
-        )
-      else if (this.store.row('SELECT 1 FROM watch_sockets LIMIT 1'))
-        this.ctx.storage.sql.exec('DELETE FROM watch_sockets')
-    }
-
-    private watching(): { socket: WebSocket; watcher: Watcher }[] {
-      const list = []
+      const rows = new Map(
+        this.ctx.storage.sql
+          .exec<{ descriptor: string; id: string; scope: string }>(
+            'SELECT id, scope, descriptor FROM watch_sockets',
+          )
+          .toArray()
+          .map((row) => [row.id, row]),
+      )
+      const live = new Set<string>()
       for (const socket of this.ctx.getWebSockets(watchTag)) {
-        const watcher = this.watcher(socket)
-        if (!watcher) {
+        const state = socket.deserializeAttachment() as Watch | null
+        const row = state?.watch ? rows.get(state.watch) : undefined
+        if (!state || !row) {
           try {
             socket.close(1011, 'watch registration was lost')
           } catch {}
           continue
         }
-        if (!this.current(watcher.descriptor)) {
-          this.refuse(socket)
-          continue
-        }
-        list.push({ socket, watcher })
-      }
-      return list
-    }
-
-    private deliver(socket: WebSocket, state: Watch, event: Contracts.LoggedEvent): void {
-      if (event.seq <= state.cursor) return
-      try {
-        socket.send(
-          JSON.stringify({
-            type: 'event',
-            seq: event.seq,
-            request_id: event.request_id,
-            created_at: event.created_at,
-            event: event.event,
-          }),
-        )
-        state.cursor = event.seq
-        this.eventHub.sent(this.liveCursor(socket, state), event)
-      } catch {}
-    }
-
-    private liveCursor(socket: WebSocket, state: Watch): EventHub.Cursor {
-      let found = this.liveSockets.get(socket)
-      if (!found) this.liveSockets.set(socket, (found = { sent: new Map(), cursor: state.cursor }))
-      found.cursor = Math.max(found.cursor, state.cursor)
-      return found
-    }
-
-    private deliverLive(socket: WebSocket, state: Watch): void {
-      if (!state.live) return
-      for (const event of this.eventHub.chunks(this.liveCursor(socket, state))) {
+        live.add(row.id)
         try {
-          socket.send(
-            JSON.stringify({
-              type: 'live',
-              request_id: event.request_id,
-              created_at: event.created_at,
-              event: event.event,
-            }),
-          )
-        } catch {}
-      }
-    }
-
-    private lived(scope: string, events: Contracts.LoggedEvent[]): void {
-      if (!events.length || this.deleted) return
-      this.eventHub.live(events)
-      for (const { socket, watcher } of this.watching()) {
-        if (watcher.scope !== scope || watcher.state.cursor < this.eventHub.latest) continue
-        this.deliverLive(socket, watcher.state)
-      }
-    }
-
-    private published(scope: string, events: Contracts.LoggedEvent[], bytes: number[]): void {
-      if (!events.length || this.deleted) return
-      if (options.remoteSubagents) this.childForward(events)
-      this.counts.events_written += events.length
-      this.eventHub.publish(events, bytes)
-      let behind = false
-      const first = events.find((event) => event.seq > 0)
-      for (const { socket, watcher } of this.watching()) {
-        if (watcher.scope !== scope) continue
-        this.recheck(socket, watcher.descriptor)
-        if (first && watcher.state.cursor < first.seq - 1) {
-          behind = true
-          continue
-        }
-        const cursor = watcher.state.cursor
-        for (const event of events) this.deliver(socket, watcher.state, event)
-        this.deliverLive(socket, watcher.state)
-        if (watcher.state.cursor !== cursor) socket.serializeAttachment(watcher.state)
-      }
-      if (behind) this.notifyWatchers()
-    }
-
-    private notifyWatchers(): void {
-      if (this.watcherFlush !== 'idle') {
-        this.watcherFlush = 'again'
-        return
-      }
-      this.ctx.waitUntil(
-        (async () => {
+          const descriptor = JSON.parse(row.descriptor) as SessionDescriptor
+          this.watchSockets.set(socket, { descriptor, scope: row.scope, state })
+        } catch {
           try {
-            do {
-              this.watcherFlush = 'running'
-              await this.flushWatchers()
-            } while (this.flushAgain() && !this.deleted)
-          } catch {
-          } finally {
-            this.watcherFlush = 'idle'
-          }
-        })(),
-      )
-    }
-
-    private flushAgain(): boolean {
-      return this.watcherFlush === 'again'
-    }
-
-    private async flushWatchers(): Promise<void> {
-      const page = policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
-      const byScope = new Map<string, { socket: WebSocket; watcher: Watcher }[]>()
-      for (const entry of this.watching()) {
-        let list = byScope.get(entry.watcher.scope)
-        if (!list) byScope.set(entry.watcher.scope, (list = []))
-        list.push(entry)
-      }
-      for (const [scope, list] of byScope) {
-        let after = Math.min(...list.map((entry) => entry.watcher.state.cursor))
-        const before = list.map((entry) => entry.watcher.state.cursor)
-        for (;;) {
-          const rows = await (await this.instance(scope)).page(scope, after, page)
-          for (const event of rows.events)
-            for (const { socket, watcher } of list) this.deliver(socket, watcher.state, event)
-          if (!rows.has_more) break
-          after = rows.next_cursor
+            socket.close(1011, 'watch registration was corrupted')
+          } catch {}
         }
-        for (const { socket, watcher } of list) this.deliverLive(socket, watcher.state)
-        list.forEach(({ socket, watcher }, index) => {
-          if (watcher.state.cursor !== before[index]) socket.serializeAttachment(watcher.state)
+      }
+      for (const id of rows.keys()) {
+        if (!live.has(id)) this.ctx.storage.sql.exec('DELETE FROM watch_sockets WHERE id = ?', id)
+      }
+    }
+
+    private async serve(request: Request): Promise<Response> {
+      const url = new URL(request.url)
+      const parts = url.pathname.split('/')
+      if (parts[2] === 'prestart' && request.method === 'POST') {
+        this.metadata.set('prestarted', '1')
+        return new Response(null, { status: 204 })
+      }
+      if (parts[2] === 'delete' && request.method === 'POST') return this.destroy()
+      if (this.deleted) return json({ error: 'session deleted' }, 410)
+
+      const header = request.headers.get('x-nanocode-descriptor')
+      if (!header) return json({ error: 'missing session descriptor' }, 400)
+      const descriptor = JSON.parse(header) as SessionDescriptor
+      if (descriptor.hand_token !== undefined) {
+        const expected = this.metadata.get('hand_token')
+        if (!expected) return Relay.refuse(request, { reason: 'unauthorized', status: 401 })
+        const actualBytes = encoder.encode(descriptor.hand_token)
+        const expectedBytes = encoder.encode(expected)
+        if (
+          actualBytes.byteLength !== expectedBytes.byteLength ||
+          !(
+            crypto.subtle as unknown as {
+              timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean
+            }
+          ).timingSafeEqual(actualBytes, expectedBytes)
+        )
+          return Relay.refuse(request, { reason: 'unauthorized', status: 401 })
+      }
+
+      const scope = ownerScope
+      if (parts[2] === 'metrics' && request.method === 'GET') {
+        return json({
+          alarm_at: await this.ctx.storage.getAlarm(),
+          attached_hands: this.attachedHands(scope).length,
+          checkpoints: this.checkpoints.metrics,
+          counts: this.counts,
+          database_bytes: this.ctx.storage.sql.databaseSize,
+          log: this.checkpoints.log,
+          mode: 'worker-runner',
+          object_id: this.ctx.id.toString(),
+          resident_runtimes: 0,
+          runner_epoch: Lease.current(this.metadata),
+          watched: this.isWatched(),
         })
+      }
+
+      if (parts[2] === 'blobs' && parts.length === 4 && request.method === 'GET') {
+        const bytes = this.blobs.get(decodeURIComponent(parts[3]!))
+        if (bytes === null) return json({ error: 'blob not found' }, 404)
+        return new Response(bytes as Uint8Array<ArrayBuffer>, {
+          headers: {
+            'cache-control': 'private, max-age=31536000, immutable',
+            'content-type': 'application/octet-stream',
+          },
+        })
+      }
+
+      if (parts[2] === 'socket') return this.attachWatcher(scope, url, request, descriptor)
+
+      if (parts[2] === 'events' && request.method === 'GET') {
+        const after = Math.max(
+          Number(url.searchParams.get('after') ?? '0'),
+          Number(request.headers.get('last-event-id') ?? '0'),
+        )
+        const keepalive = policy(this.env.EVENT_STREAM_KEEPALIVE_MS, 'EVENT_STREAM_KEEPALIVE_MS')
+        const live = url.searchParams.get('live') === '1'
+        this.sseWatchers++
+        const response = this.eventHub.stream(
+          after,
+          keepalive,
+          async () => ({ events: [], has_more: false, next_cursor: after }),
+          undefined,
+          { live },
+        )
+        if (!response.body) {
+          this.sseWatchers = Math.max(0, this.sseWatchers - 1)
+          return response
+        }
+        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+        void response.body
+          .pipeTo(writable)
+          .catch(() => undefined)
+          .finally(() => {
+            this.sseWatchers = Math.max(0, this.sseWatchers - 1)
+          })
+        return new Response(readable, { headers: response.headers, status: response.status })
+      }
+
+      if (parts[2] === 'hands') {
+        if (request.method === 'POST' && parts.length === 3) {
+          if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
+          const secret = HandToken.secret()
+          this.metadata.set('hand_token', secret)
+          return json({ token: HandToken.encode({ account: descriptor.account_id, secret }) })
+        }
+        if (request.method === 'GET' && parts.length === 3 && !request.headers.get('upgrade')) {
+          return json({
+            hands: this.attachedHands(scope).map((entry) => ({
+              connection: entry.connection,
+              name: entry.hand,
+            })),
+            tools_only: options.hands === 'attached',
+          })
+        }
+        const requested = parts[3] === undefined ? undefined : decodeURIComponent(parts[3])
+        return this.attachHand(scope, requested, request, descriptor)
+      }
+
+      if (parts[2] === 'crash' && options.chaos && request.method === 'POST') {
+        this.ctx.abort('chaos crash')
+        return json({ ok: true })
+      }
+
+      return json({ error: 'route not found' }, 404)
+    }
+
+    private sessionId(scope: string): string {
+      const key = this.sessionKey(scope)
+      const existing = this.metadata.get(key)
+      if (existing) return existing
+      const created = crypto.randomUUID()
+      this.metadata.insert(key, created)
+      this.metadata.insert(this.dateKey(scope), new Date().toISOString().slice(0, 10))
+      return created
+    }
+
+    private sessionKey(scope: string): string {
+      return scope === ownerScope ? 'session_id' : `session_id:${scope}`
+    }
+
+    private sideband(scope: string): Lease.Sideband {
+      return {
+        cancelled: [...this.cancelled],
+        hand_version: this.handVersion,
+        pending_steers: this.pendingSteers(scope),
+        watched: this.isWatched(),
       }
     }
 
     private async watcherMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-      const watcher = this.watcher(socket)
+      const watcher = this.watchSockets.get(socket)
       if (!watcher) {
         try {
           socket.close(1011, 'watch registration was lost')
         } catch {}
         return
       }
-      if (!(await this.allowed(watcher.descriptor))) return this.refuse(socket)
-      let input: any
+      if (!(await this.allowed(watcher.descriptor))) {
+        try {
+          socket.close(1008, 'session access revoked')
+        } catch {}
+        this.forgetWatcher(socket)
+        return
+      }
+      let input: Record<string, unknown>
       try {
         input = JSON.parse(
-          typeof message === 'string' ? message : new TextDecoder().decode(message),
-        )
+          typeof message === 'string' ? message : decoder.decode(message),
+        ) as Record<string, unknown>
       } catch {
-        socket.send(JSON.stringify({ type: 'error', error: 'messages must be JSON' }))
+        socket.send(JSON.stringify({ error: 'messages must be JSON', type: 'error' }))
         return
       }
-      const headers = {
-        'content-type': 'application/json',
-        'x-nanocode-descriptor': headerJson(watcher.descriptor),
+      const params: AppRunner.SessionParams = {
+        account: watcher.descriptor.account_id,
+        descriptor: watcher.descriptor,
+        name: watcher.descriptor.session_name,
+        scope: watcher.scope,
+        stub: this,
       }
-      if (input?.type === 'turn') {
-        const { type: _, ...turn } = input
-        const response = await this.fetch(
+      if (input.type === 'turn') {
+        const turn: Record<string, unknown> = { ...input }
+        delete turn.type
+        const response = await runner.handleTurn(
           new Request('https://session.internal/internal/turns', {
-            method: 'POST',
-            headers,
             body: JSON.stringify(turn),
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
           }),
+          this.env,
+          undefined,
+          params,
         )
         socket.send(
           JSON.stringify({
-            type: 'turn',
+            body: await response.json(),
             request_id: turn.request_id,
             status: response.status,
-            body: await response.json(),
+            type: 'turn',
           }),
         )
-      } else if (input?.type === 'cancel' && typeof input.request_id === 'string') {
-        const response = await this.fetch(
-          new Request(
-            `https://session.internal/internal/cancel/${encodeURIComponent(input.request_id)}`,
-            { method: 'POST', headers },
-          ),
-        )
+      } else if (input.type === 'cancel' && typeof input.request_id === 'string') {
+        const response = await runner.handleCancel(input.request_id, this.env, params)
         socket.send(
           JSON.stringify({
-            type: 'cancel',
+            body: await response.json(),
             request_id: input.request_id,
             status: response.status,
-            body: await response.json(),
+            type: 'cancel',
           }),
         )
-      } else if (input?.type === 'warm') {
-        const warmed =
-          !watcher.descriptor.read_only &&
-          (await this.planned(watcher.scope, watcher.descriptor)
-            .then(() => this.warm(watcher.scope, watcher.descriptor))
-            .catch(() => false))
-        socket.send(JSON.stringify({ type: 'warm', warmed }))
-      } else {
-        socket.send(JSON.stringify({ type: 'error', error: 'unknown message type' }))
-      }
-    }
-
-    private current(descriptor: SessionDescriptor): boolean {
-      return descriptor.expires_at === undefined || descriptor.expires_at > Date.now()
-    }
-
-    private async allowed(descriptor: SessionDescriptor): Promise<boolean> {
-      if (!this.current(descriptor)) return false
-      if (!options.active) return true
-      let allowed: boolean
-      try {
-        allowed = await options.active(descriptor.account_id, descriptor.grant, this.env)
-      } catch {
-        allowed = false
-      }
-      if (!allowed)
-        for (const [connection, check] of this.handChecks)
-          if (check.descriptor.account_id === descriptor.account_id)
-            this.handChecks.delete(connection)
-      return allowed
-    }
-
-    private handTokenMatches(secret: string): boolean {
-      const stored = this.metadata.get('hand_token')
-      if (!stored || stored.length !== secret.length) return false
-      const encoder = new TextEncoder()
-      return crypto.subtle.timingSafeEqual(encoder.encode(stored), encoder.encode(secret))
-    }
-
-    private async handAllowed(connection: string): Promise<boolean> {
-      const descriptor = this.handAuthority.get(connection)
-      if (!descriptor) return true
-      if (options.activeCacheMs === undefined || !this.current(descriptor))
-        return this.allowed(descriptor)
-      const now = Date.now()
-      const cached = this.handChecks.get(connection)
-      if (cached?.descriptor === descriptor && cached.expires > now) return cached.allowed
-      const check: HandCheck = {
-        allowed: this.allowed(descriptor),
-        descriptor,
-        expires: now + options.activeCacheMs,
-      }
-      this.handChecks.set(connection, check)
-      const allowed = await check.allowed
-      if (this.handChecks.get(connection) === check) {
-        if (allowed) check.allowed = true
-        else this.handChecks.delete(connection)
-      }
-      return allowed
-    }
-
-    private handFrame(
-      socket: WebSocket,
-      executor: HandExecutor,
-      message: string | ArrayBuffer,
-    ): Promise<void> {
-      const connection = (socket.deserializeAttachment() as { connection?: string } | null)
-        ?.connection
-      const deliver = async () => {
-        if (connection !== undefined && !(await this.handAllowed(connection)))
-          return executor.dispose()
-        this.recordHandReply(connection, message)
-        executor.receive(message)
-      }
-      const next = (this.handFrames.get(socket) ?? Promise.resolve()).then(deliver, deliver)
-      const settled = () => {
-        if (this.handFrames.get(socket) === next) this.handFrames.delete(socket)
-      }
-      this.handFrames.set(socket, next)
-      void next.then(settled, settled)
-      return next
-    }
-
-    private recheck(socket: WebSocket, descriptor: SessionDescriptor): void {
-      if (!options.active || this.rechecks.has(socket)) return
-      this.rechecks.add(socket)
-      this.ctx.waitUntil(
-        this.allowed(descriptor).then((allowed) => {
-          this.rechecks.delete(socket)
-          if (!allowed) this.refuse(socket)
-        }),
-      )
-    }
-
-    private refuse(socket: WebSocket): void {
-      this.forgetWatcher(socket)
-      try {
-        socket.send(JSON.stringify({ type: 'error', error: 'access token expired or revoked' }))
-      } catch {}
-      try {
-        socket.close(1008, 'access token expired or revoked')
-      } catch {}
-    }
-
-    private turnGrant(scope: string, fallback: SessionDescriptor): unknown {
-      const background = this.metadata.get(`background:${scope}`)
-      return background === undefined
-        ? fallback.grant
-        : (JSON.parse(background) as SessionDescriptor).grant
-    }
-
-    private async subscribe(
-      descriptor: SessionDescriptor,
-      provider: Contracts.ModelProvider,
-      payer: unknown,
-    ): Promise<void> {
-      if (!subscribes || payer === 'deployment' || payer === 'wallet') return
-      const subscribed = await subscribes(descriptor.account_id, this.env, provider)
-      if (provider === 'codex') descriptor.codex_subscription = subscribed
-      else descriptor.subscription = subscribed
-    }
-
-    private async planned(scope: string, descriptor: SessionDescriptor): Promise<void> {
-      const provider = this.metadata.get(`model_provider:${scope}`)
-      if (provider === undefined) return
-      const payer = this.metadata.get(`payer:${scope}`)
-      if (plans && payer === 'plan') {
-        if (provider === 'codex') descriptor.codex_subscription = true
-        else descriptor.subscription = true
-        return
-      }
-      await this.subscribe(descriptor, provider as Contracts.ModelProvider, payer)
-    }
-
-    private bound(scope: string, base: SessionDescriptor): SessionDescriptor {
-      const provider = (this.metadata.get(`model_provider:${scope}`) ??
-        'claude') as Contracts.ModelProvider
-      const executor = this.metadata.get(`executor:${scope}`) ?? this.legacyExecutor()
-      const model = this.metadata.get('model:' + scope)
-      const payer = (this.metadata.get('payer:' + scope) ?? base.payer) as
-        | Contracts.Payer
-        | undefined
-      const claudeOrchestration = this.metadata.get('claude_orchestration:' + scope) as
-        | Contracts.ClaudeOrchestration
-        | undefined
-      const orchestration = this.metadata.get('codex_orchestration:' + scope) as
-        | Contracts.CodexOrchestration
-        | undefined
-      const subagents = this.metadata.get('subagents:' + scope)
-      return {
-        ...base,
-        executor_id: executor || undefined,
-        hand: undefined,
-        provider,
-        ...(model === undefined ? {} : { model }),
-        ...(payer === undefined ? {} : { payer }),
-        ...(claudeOrchestration === undefined ? {} : { claude_orchestration: claudeOrchestration }),
-        ...(orchestration === undefined ? {} : { codex_orchestration: orchestration }),
-        ...(subagents === undefined ? {} : { subagents: subagents === 'true' }),
-        subscription: served(
-          provider,
-          model,
-          provider === 'codex' ? (base.codex_subscription ?? true) : base.subscription,
-          payer,
-        ),
-      }
-    }
-
-    private prime(models: readonly (readonly [unknown, unknown])[], payer: unknown): void {
-      if (this.env.MODEL_PRIME_IDLE_MS === undefined) return
-      if (payer === 'plan' || payer === 'wallet') return
-      const primed = models.filter(
-        (entry) => typeof entry[1] !== 'string' || !workersAiModel(entry[1]),
-      )
-      if (!primed.length) return
-      const idle = policy(this.env.MODEL_PRIME_IDLE_MS, 'MODEL_PRIME_IDLE_MS')
-      if (this.modelAt !== undefined && Date.now() - this.modelAt < idle) return
-      this.modelAt = Date.now()
-      this.ctx.waitUntil(
-        Promise.all(primed.map((entry) => primeModel(this.env, entry[0], entry[1]))),
-      )
-    }
-
-    private async preopen(
-      scope: string,
-      sessionId: string,
-      descriptor: SessionDescriptor,
-    ): Promise<void> {
-      try {
-        await (await this.runtime(scope, sessionId, descriptor)).preconnect()
-      } catch {}
-    }
-
-    private async warm(scope: string, base: SessionDescriptor): Promise<boolean> {
-      const sessionId = this.metadata.get(this.sessionKey(scope))
-      if (!sessionId) return false
-      const descriptor = { ...this.bound(scope, base), hand: base.hand }
-      const resident = this.opened(scope)?.runtime
-      const busy = this.pumping || !this.queueKnownEmpty() || !!this.metadata.first('background:')
-      const current = resident && busy ? await resident.catch(() => undefined) : undefined
-      const runtime = current?.reusable ? current : await this.runtime(scope, sessionId, descriptor)
-      await runtime.preconnect()
-      if (this.queue === 'unknown') {
-        const admissions = this.admissions
-        const pending = await runtime.pending(scope)
-        if (this.queueUnknown() && admissions === this.admissions)
-          this.queue = pending.length > 0 ? 'pending' : 'empty'
-      }
-      if (!this.pumping && this.queue !== 'empty' && this.metadata.get(waitingKey) !== undefined) {
-        this.metadata.delete(waitingKey)
-        await this.ctx.storage.setAlarm(
-          Date.now() + policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
-        )
-        this.ctx.waitUntil(this.held(this.pump(true)))
-      }
-      if (!this.pumping && this.queue !== 'pending' && !this.metadata.first('background:'))
-        this.releaseIdle(true)
-      return true
-    }
-
-    private async prewarm(
-      scope: string,
-      base: SessionDescriptor,
-      provider: Contracts.ModelProvider,
-      model: string,
-    ): Promise<boolean> {
-      if (this.metadata.get(this.sessionKey(scope)) !== undefined)
-        return await this.warm(scope, base)
-      if (this.pumping || this.metadata.first('background:')) return false
-      const executor = this.legacyExecutor()
-      const found = this.lifecycle(scope)
-      let entry = found.prewarmed
-      if (
-        !entry ||
-        entry.provider !== provider ||
-        entry.model !== model ||
-        entry.executor !== executor
-      ) {
-        entry = { session: Contracts.sessionUuid(), provider, model, executor }
-        found.prewarmed = entry
-      }
-      const descriptor: SessionDescriptor = {
-        ...base,
-        executor_id: executor || undefined,
-        hand: base.hand,
-        provider,
-        model,
-        subscription: served(
-          provider,
-          model,
-          provider === 'codex' ? (base.codex_subscription ?? true) : base.subscription,
-          base.payer,
-        ),
-      }
-      const runtime = await this.runtime(scope, entry.session, descriptor)
-      await runtime.preconnect()
-      if (!this.pumping && !this.metadata.first('background:')) this.releaseIdle(true)
-      return true
-    }
-
-    private primePromptCache(): void {
-      if (this.env.PROMPT_CACHE_PRIME_MS === undefined) return
-      const interval = policy(this.env.PROMPT_CACHE_PRIME_MS, 'PROMPT_CACHE_PRIME_MS')
-      if (promptCachePrimedAt !== undefined && Date.now() - promptCachePrimedAt < interval) return
-      promptCachePrimedAt = Date.now()
-      this.counts.prompt_cache_primes++
-      this.ctx.waitUntil(
-        this.compile(true).catch(() => {
-          this.counts.prompt_cache_prime_failures++
-        }),
-      )
-    }
-
-    private async compile(live: boolean): Promise<void> {
-      const servers = typeof options.mcp?.servers === 'function' ? [] : (options.mcp?.servers ?? [])
-      const mcpStore = servers.length ? options.mcp?.store?.(this.env) : undefined
-      const runtime = await AgentRuntime.instantiate(wasm, this.store, { published: () => {} })
-      try {
-        await runtime.open(
-          {
-            scope: ownerScope,
-            session_id: Contracts.sessionUuid(),
-            provider: 'claude',
-            model: this.env.CLAUDE_MODEL,
-            subscription: false,
-            endpoint: 'https://api.anthropic.com/v1/messages',
-            providers: { codex: { endpoint: 'https://api.openai.com/v1' } },
-            ...(options.hedge ? { hedge: options.hedge } : {}),
-            event_coalesce_ms: duration(this.env.EVENT_COALESCE_MS, 'EVENT_COALESCE_MS'),
-            live_deltas: options.liveDeltas ?? true,
-            stream_tool_input: options.streamToolInput ?? true,
-            tools: options.tools?.definitions,
-            ...(servers.length ? { mcp_servers: servers } : {}),
-            ...(options.workspace === false
-              ? {}
-              : {
-                  workspace: options.workspace?.cwd ?? '/workspace',
-                  environment: {
-                    cwd: options.workspace?.cwd ?? '/workspace',
-                    date: new Date().toISOString().slice(0, 10),
-                  },
-                }),
-            ...(options.workspace !== false && options.workspaceTools
-              ? { workspace_tools: options.workspaceTools }
-              : {}),
-          },
-          {
-            ...(mcpStore ? { mcp: { store: mcpStore } } : {}),
-            dispatch: async (request) => {
-              if (!live || request.provider == null)
-                return json(
-                  { type: 'error', error: { type: 'invalid_request_error', message: 'prestart' } },
-                  400,
-                )
-              this.modelAt = Date.now()
-              return await egress(this.env).fetch(
-                new Request('https://egress.internal/model', {
-                  method: 'POST',
-                  headers: {
-                    'content-type': 'application/octet-stream',
-                    'x-nanocode-model': headerJson({
-                      authority: { account_id: '', session_id: '' },
-                      endpoint: request.endpoint,
-                      headers: request.headers,
-                      origin: request.origin,
-                      provider: request.provider,
-                      subagent: null,
-                      subscription: false,
-                    } satisfies ModelDispatch),
-                  },
-                  body: modelBody(request),
-                }),
-              )
-            },
-          },
-        )
-        const answer = runtime.sideQuestion({ question: 'prestart' })
-        await (live ? answer : answer.catch(() => undefined))
-      } finally {
-        await runtime.dispose()
-      }
-    }
-
-    private invalidTurn(input: any): Response | undefined {
-      if (
-        input.provider !== undefined &&
-        input.provider !== 'antigravity' &&
-        input.provider !== 'claude' &&
-        input.provider !== 'codex'
-      )
-        return json({ error: 'provider must be antigravity, claude or codex' }, 400)
-      if (input.model !== undefined && (typeof input.model !== 'string' || !input.model))
-        return json({ error: 'model must be a nonempty model ID' }, 400)
-      if (input.thinking !== undefined && !thinkingLevels.includes(input.thinking))
-        return json({ error: `thinking must be one of ${thinkingLevels.join(', ')}` }, 400)
-      if (
-        input.executor !== undefined &&
-        (typeof input.executor !== 'string' || !Executor.idPattern.test(input.executor))
-      )
-        return json({ error: 'invalid executor' }, 400)
-      if (input.hand !== undefined && !handName(input.hand))
-        return json({ error: 'hand must be the name of an attached hand' }, 400)
-      if (input.steer !== undefined && typeof input.steer !== 'boolean')
-        return json({ error: 'steer must be a boolean' }, 400)
-      if (input.web_search !== undefined && typeof input.web_search !== 'boolean')
-        return json({ error: 'web_search must be a boolean' }, 400)
-      if (input.project_instructions !== undefined && !instructionsText(input.project_instructions))
-        return json({ error: instructionsError }, 400)
-      if (
-        input.claude_orchestration !== undefined &&
-        !claudeOrchestrations.includes(input.claude_orchestration)
-      )
-        return json(
-          { error: `claude_orchestration must be one of ${claudeOrchestrations.join(', ')}` },
-          400,
-        )
-      if (
-        input.codex_orchestration !== undefined &&
-        !codexOrchestrations.includes(input.codex_orchestration)
-      )
-        return json(
-          { error: `codex_orchestration must be one of ${codexOrchestrations.join(', ')}` },
-          400,
-        )
-      if (input.subagents !== undefined && typeof input.subagents !== 'boolean')
-        return json({ error: 'subagents must be a boolean' }, 400)
-      if (input.codesign !== undefined && typeof input.codesign !== 'boolean')
-        return json({ error: 'codesign must be a boolean' }, 400)
-      if (
-        input.deadline !== undefined &&
-        !(
-          Number.isSafeInteger(input.deadline?.at_ms) &&
-          Number.isSafeInteger(input.deadline?.limit_ms) &&
-          input.deadline.at_ms > 0 &&
-          input.deadline.limit_ms > 0 &&
-          Object.keys(input.deadline).length === 2
-        )
-      )
-        return json(
-          { error: 'deadline must be { at_ms, limit_ms } with positive whole milliseconds' },
-          400,
-        )
-      if (
-        input.refusal_fallback !== undefined &&
-        !refusalFallbacks.includes(input.refusal_fallback)
-      )
-        return json(
-          { error: `refusal_fallback must be one of ${refusalFallbacks.join(', ')}` },
-          400,
-        )
-      for (const lever of [...finishLevers, ...codexSwitches])
-        if (input[lever] !== undefined && typeof input[lever] !== 'boolean')
-          return json({ error: `${lever} must be a boolean` }, 400)
-      if (
-        input.tool_result_tokens !== undefined &&
-        !(Number.isSafeInteger(input.tool_result_tokens) && input.tool_result_tokens > 0)
-      )
-        return json({ error: 'tool_result_tokens must be a positive whole number' }, 400)
-      if (
-        input.tool_result_clearing !== undefined &&
-        !(
-          typeof input.tool_result_clearing === 'object' &&
-          input.tool_result_clearing !== null &&
-          Object.keys(input.tool_result_clearing).every(
-            (key) => key === 'at_least_tokens' || key === 'keep',
-          ) &&
-          [input.tool_result_clearing.at_least_tokens, input.tool_result_clearing.keep].every(
-            (value) => Number.isSafeInteger(value) && value >= 0,
-          )
-        )
-      )
-        return json(
-          { error: 'tool_result_clearing must be { at_least_tokens, keep } of whole numbers' },
-          400,
-        )
-      if (input.result_effort !== undefined && !resultEfforts.includes(input.result_effort))
-        return json({ error: `result_effort must be one of ${resultEfforts.join(', ')}` }, 400)
-      for (const limit of [
-        'finish_check_min_requests',
-        'finish_retries',
-        'late_finish_check_ms',
-        'yield_floor_ms',
-        'stall_nudge_ms',
-        ...codexLimits,
-      ] as const)
-        if (input[limit] !== undefined && !(Number.isSafeInteger(input[limit]) && input[limit] > 0))
-          return json({ error: `${limit} must be a positive whole number` }, 400)
-      if (
-        input.yield_share !== undefined &&
-        !(
-          Number.isSafeInteger(input.yield_share) &&
-          input.yield_share > 0 &&
-          input.yield_share <= 100
-        )
-      )
-        return json({ error: 'yield_share must be a whole percent from 1 to 100' }, 400)
-      if (
-        input.escalate !== undefined &&
-        !(
-          typeof input.escalate?.model === 'string' &&
-          input.escalate.model.length > 0 &&
-          (input.escalate.context_tokens !== undefined ||
-            input.escalate.tool_errors !== undefined) &&
-          [input.escalate.context_tokens, input.escalate.tool_errors].every(
-            (value: unknown) =>
-              value === undefined || (Number.isSafeInteger(value) && (value as number) > 0),
-          ) &&
-          Object.keys(input.escalate).every((key) =>
-            ['context_tokens', 'model', 'tool_errors'].includes(key),
-          )
-        )
-      )
-        return json(
-          {
-            error:
-              'escalate must be { model, context_tokens?, tool_errors? } with a model and at least one positive whole trigger',
-          },
-          400,
-        )
-      if (input.subagents === true && options.subagents === false)
-        return json({ error: 'subagents are disabled for this app' }, 400)
-      if (input.payer !== undefined && !offered.includes(input.payer))
-        return json({ error: `payer must be one of ${offered.join(', ')}` }, 400)
-      if (
-        input.images !== undefined &&
-        (!Array.isArray(input.images) ||
-          input.images.length > 8 ||
-          input.images.some((path: unknown) => typeof path !== 'string'))
-      )
-        return json({ error: 'images must be at most 8 workspace paths' }, 400)
-      return undefined
-    }
-
-    private shapeTurn(descriptor: SessionDescriptor, input: any): void {
-      descriptor.codesign = input.codesign
-      descriptor.deadline = input.deadline
-      descriptor.escalate = input.escalate
-      descriptor.tool_result_clearing = input.tool_result_clearing
-      descriptor.tool_result_tokens = input.tool_result_tokens
-      descriptor.finish_check_min_requests = input.finish_check_min_requests
-      descriptor.finish_retries = input.finish_retries
-      descriptor.late_finish_check_ms = input.late_finish_check_ms
-      descriptor.result_effort = input.result_effort
-      descriptor.yield_floor_ms = input.yield_floor_ms
-      descriptor.stall_nudge_ms = input.stall_nudge_ms
-      descriptor.yield_share = input.yield_share
-      descriptor.refusal_fallback = input.refusal_fallback
-      for (const lever of finishLevers) descriptor[lever] = input[lever]
-      for (const name of codexSwitches) descriptor[name] = input[name]
-      for (const name of codexLimits) descriptor[name] = input[name]
-    }
-    private claimPrewarmed(scope: string, descriptor: SessionDescriptor): string | undefined {
-      const found = this.lifecycles.get(scope)
-      const entry = found?.prewarmed
-      if (found) found.prewarmed = undefined
-      if (
-        !entry ||
-        entry.provider !== descriptor.provider ||
-        entry.model !== descriptor.model ||
-        entry.executor !== (descriptor.executor_id ?? '')
-      )
-        return undefined
-      return entry.session
-    }
-
-    private executorEnabled(descriptor: SessionDescriptor): boolean {
-      return !!descriptor.executor_id || this.env.RUNNER_ENABLED === 'true'
-    }
-
-    private releaseIdle(warmed = false, keep?: AgentRuntime.AgentRuntime): void {
-      const budget = policy(this.env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
-      for (const [scope, runtime] of this.residents()) {
-        if (runtime !== keep && (runtime.memoryBytes > budget || runtime.mcpUnavailable.length))
-          this.retire(scope, runtime)
-      }
-      if (!this.modelHeadsLive.size) {
-        this.modelChains.clear()
-        this.modelChainsSlotted.clear()
-      }
-      if (this.linger !== undefined) clearTimeout(this.linger)
-      this.linger = undefined
-      if (!warmed) {
-        this.releaseSockets()
-        return
-      }
-      this.linger = setTimeout(
-        () => {
-          this.linger = undefined
-          if (this.pumping || !this.queueKnownEmpty()) return
-          this.releaseConnections()
-        },
-        duration(this.env.MODEL_SOCKET_LINGER_MS, 'MODEL_SOCKET_LINGER_MS'),
-      )
-    }
-
-    private keepSpare(scope: string, spare: Contracts.SpareSocket): void {
-      this.dropSpare(scope)
-      if (this.deleted || !socketOpen(spare.socket)) {
-        closeQuietly(spare.socket)
-        return
-      }
-      const timer = setTimeout(
-        () => this.dropSpare(scope, spare.socket),
-        duration(this.env.MODEL_SOCKET_LINGER_MS, 'MODEL_SOCKET_LINGER_MS'),
-      )
-      spare.socket.addEventListener('close', () => this.dropSpare(scope, spare.socket))
-      spare.socket.addEventListener('error', () => this.dropSpare(scope, spare.socket))
-      this.spares.set(scope, { key: spareKey(spare.request), spare, timer })
-      this.counts.model_socket_spares++
-    }
-
-    private park(
-      scope: string,
-      request: Contracts.SpareSocket['request'],
-      handshake: Promise<Response>,
-    ): void {
-      const settled = handshake.then(
-        (response): Contracts.SpareSocket | undefined => {
-          const socket = response.status === 101 ? (response.webSocket ?? undefined) : undefined
-          if (!socket) {
-            void response.body?.cancel().catch(() => {})
-            return undefined
-          }
-          socket.accept()
-          return {
-            request,
-            socket,
-            status: response.status,
-            headers: [...response.headers],
-            idle_ms: Number(response.headers.get('x-nanocode-stream-idle-ms')),
-          }
-        },
-        () => undefined,
-      )
-      const parked: ParkedHandshake = { key: spareKey(request), settled, claimed: false }
-      const previous = this.handshakes.get(scope)
-      if (previous) this.discard(previous)
-      this.handshakes.set(scope, parked)
-      void settled.then((spare) => {
-        if (this.handshakes.get(scope) === parked) this.handshakes.delete(scope)
-        if (parked.claimed || !spare) return
-        this.keepSpare(scope, spare)
-      })
-    }
-
-    private discard(parked: ParkedHandshake): void {
-      parked.claimed = true
-      void parked.settled.then((spare) => spare && closeQuietly(spare.socket))
-    }
-
-    private async adopt(
-      scope: string,
-      request: Contracts.SpareSocket['request'],
-      signal: AbortSignal,
-    ): Promise<Contracts.SpareSocket | undefined> {
-      const parked = this.handshakes.get(scope)
-      if (!parked || parked.key !== spareKey(request)) return undefined
-      this.handshakes.delete(scope)
-      parked.claimed = true
-      let spare: Contracts.SpareSocket | undefined
-      try {
-        spare = await raced(parked.settled, signal)
-      } catch (error) {
-        void parked.settled.then((late) => late && this.keepSpare(scope, late))
-        throw error
-      }
-      if (!spare) return undefined
-      if (this.deleted || !socketOpen(spare.socket)) {
-        closeQuietly(spare.socket)
-        return undefined
-      }
-      this.counts.model_socket_reuses++
-      this.counts.model_socket_adoptions++
-      return spare
-    }
-
-    private takeSpare(
-      scope: string,
-      request: Contracts.SpareSocket['request'],
-    ): Contracts.SpareSocket | undefined {
-      const found = this.spares.get(scope)
-      if (!found || found.key !== spareKey(request)) return undefined
-      clearTimeout(found.timer)
-      this.spares.delete(scope)
-      if (!socketOpen(found.spare.socket)) {
-        closeQuietly(found.spare.socket)
-        return undefined
-      }
-      this.counts.model_socket_reuses++
-      return found.spare
-    }
-
-    private dropSpare(scope: string, socket?: Contracts.MessageSocket): void {
-      const found = this.spares.get(scope)
-      if (!found || (socket !== undefined && found.spare.socket !== socket)) return
-      clearTimeout(found.timer)
-      this.spares.delete(scope)
-      closeQuietly(found.spare.socket)
-    }
-
-    private releaseSockets(): void {
-      for (const scope of this.spares.keys()) this.dropSpare(scope)
-      for (const parked of this.handshakes.values()) this.discard(parked)
-      this.handshakes.clear()
-    }
-
-    private releaseConnections(): void {
-      this.releaseSockets()
-      for (const [scope, runtime] of this.residents()) this.retire(scope, runtime)
-      if (!this.modelHeadsLive.size) {
-        this.modelChains.clear()
-        this.modelChainsSlotted.clear()
-      }
-      this.directoryBodies.clear()
-      this.metadata.reset()
-      if (
-        !this.pumping &&
-        this.queueKnownEmpty() &&
-        !this.eventHub.listening() &&
-        this.ctx.getWebSockets(watchTag).length === 0
-      )
-        this.eventHub = EventHub.create(
-          () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
-          () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
-        )
-    }
-
-    private retire(scope: string, runtime: AgentRuntime.AgentRuntime): void {
-      this.counts.runtime_retirements++
-      const found = this.lifecycles.get(scope)
-      if (found) found.opened = undefined
-      this.releaseHands(scope)
-      const instance = found?.instance
-      void instance?.then(
-        (current) => {
-          if (current === runtime) this.dropInstance(scope, instance)
-        },
-        () => {},
-      )
-      const previous = this.retiring
-      const disposing = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() =>
-        runtime.dispose().catch(() => {}),
-      )
-      this.retiring = disposing
-      void disposing.finally(() => {
-        if (this.retiring === disposing) this.retiring = undefined
-      })
-    }
-
-    private handsMode(scope: string, descriptor: SessionDescriptor): boolean {
-      return (
-        options.hands === 'always' || descriptor.hand !== undefined || !!this.hands.get(scope)?.size
-      )
-    }
-
-    private releaseHands(scope: string): void {
-      for (const entry of this.hands.get(scope)?.values() ?? []) entry.executor.release()
-    }
-
-    private async durable(scope: string): Promise<void> {
-      const started = performance.now()
-      if (!this.effectSync) {
-        this.counts.effect_syncs++
-        this.effectSync = nextTask().then(() => {
-          this.effectSync = undefined
-          return this.ctx.storage.sync()
-        })
-      }
-      await this.effectSync
-      this.scopeTimings(scope).record('effect.sync', performance.now() - started)
-    }
-
-    private detachHand(scope: string, hand: string, connection: string): void {
-      if (this.deleted) return
-      const executor = this.connections.get(connection)?.executor
-      if (executor) this.handSockets.delete(executor.socket)
-      if (this.tables.has('hand_sockets'))
-        this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
-      this.connections.delete(connection)
-      this.handAuthority.delete(connection)
-      this.handChecks.delete(connection)
-      const hands = this.hands.get(scope)
-      if (hands?.get(hand)?.connection === connection) hands.delete(hand)
-      void this.opened(scope)
-        ?.resident?.detach(connection)
-        .catch(() => {})
-    }
-
-    private async destroy(): Promise<Response> {
-      this.deleted = true
-      if (this.linger !== undefined) clearTimeout(this.linger)
-      this.linger = undefined
-      for (const socket of this.ctx.getWebSockets()) {
-        try {
-          socket.close(1000, 'session deleted')
-        } catch {}
-      }
-      const runtimes = [...this.lifecycles.values()].flatMap((found) =>
-        [found.opened?.runtime, found.instance].filter((runtime) => runtime !== undefined),
-      )
-      this.lifecycles.clear()
-      this.eventHub.notify()
-      await Promise.all(
-        runtimes.map((resident) => resident.then((runtime) => runtime.dispose()).catch(() => {})),
-      )
-      await this.ctx.storage.deleteAlarm()
-      await this.ctx.storage.deleteAll()
-      this.tables.clear()
-      this.modelChains.clear()
-      this.modelChainsSlotted.clear()
-      this.directoryBodies.clear()
-      this.metadata.reset()
-      setTimeout(() => this.ctx.abort('session deleted'), 0)
-      return json({ deleted: true })
-    }
-
-    private finishing(id: string, current: AgentRuntime.AgentRuntime): Record<string, unknown> {
-      const timing = this.turnTimings.get(id)
-      const runtime = current.metrics.timing
-      const {
-        started,
-        admitted_at,
-        checkpoints,
-        runtime: before,
-        run_started,
-        ...phases
-      } = timing ?? { started: performance.now(), checkpoints: {} }
-      if (run_started !== undefined) phases.run_ms = performance.now() - run_started
-      const since = runtime.elapsed_ms - (performance.now() - started)
-      return {
-        timing: {
-          ...phases,
-          observed_ms: performance.now() - started,
-          runtime_id: runtime.runtime_id,
-          checkpoint_spans: Timing.difference(runtime.checkpoints, checkpoints),
-          runtime_spans: Timing.difference(runtime.spans, before ?? {}),
-          model_requests: runtime.models
-            .filter((model) => model.started_ms >= since)
-            .map((model) => ({ ...model, started_ms: model.started_ms - since })),
-        },
-      }
-    }
-
-    private observed(id: string): { timing: Record<string, unknown> } {
-      const {
-        started,
-        admitted_at,
-        checkpoints,
-        runtime: before,
-        run_started,
-        ...phases
-      } = this.turnTimings.get(id) ?? { started: performance.now(), checkpoints: {} }
-      return {
-        timing: { ...phases, observed_ms: performance.now() - started, checkpoint_spans: {} },
-      }
-    }
-
-    private async cancel(id: string, scope: string): Promise<Response> {
-      const fields = { cancelled: true, error: 'request cancelled', ...this.observed(id) }
-      const { turn, dequeued } = await (await this.instance(scope)).cancel(scope, id, fields)
-      if (!turn) return json({ error: 'request not found' }, 404)
-      const running = turn.report.status === 'running'
-      if (!running && !dequeued) return json(turn.report)
-      if (running) this.blocked.add(id)
-      else this.turnTimings.delete(id)
-      if (!this.pumping) await this.ctx.storage.setAlarm(Date.now())
-      await this.ctx.storage.sync()
-      return json(turn.report, running ? 202 : 200)
-    }
-
-    private diagnostic(
-      scope: string,
-      header: string | null,
-      timing: { runtime_id: string; dispatch_id: number; diagnostic?: unknown },
-    ): void {
-      if (!header) return
-      try {
-        const value = JSON.parse(header)
-        timing.diagnostic = value
-        this.modelDiagnostics.push({
-          scope,
-          value: { ...value, runtime_id: timing.runtime_id, dispatch_id: timing.dispatch_id },
-        })
-        if (this.modelDiagnostics.length > Contracts.recentModelLimit) this.modelDiagnostics.shift()
-      } catch {}
-    }
-
-    private prefetchModelHeads(): void {
-      const hasHeads = this.tables.has('model_heads')
-      const hasChain = this.tables.has('model_head_chain')
-      if (!hasHeads && !hasChain) return
-      const stored: {
-        body: Uint8Array<ArrayBuffer>
-        chained: boolean
-        dispatch: string
-        id: string
-        scope: string
-      }[] = []
-      if (hasHeads) {
-        for (const row of this.ctx.storage.sql.exec<{
-          scope: string
-          id: string
-          dispatch: string
-          body: ArrayBuffer
-        }>('SELECT scope, id, dispatch, body FROM model_heads'))
-          stored.push({
-            body: new Uint8Array(row.body),
-            chained: false,
-            dispatch: row.dispatch,
-            id: row.id,
-            scope: row.scope,
-          })
-      }
-      const chains = new Map<string, Map<string, ModelChainNode>>()
-      const live = hasChain
-        ? this.ctx.storage.sql
-            .exec<{
-              scope: string
-              id: string
-              dispatch: string
-            }>('SELECT scope, id, dispatch FROM model_head_chain WHERE dispatch IS NOT NULL')
-            .toArray()
-        : []
-      for (const head of live) {
-        if (chains.has(head.scope)) continue
-        const nodes = new Map<string, ModelChainNode>()
-        for (const row of this.ctx.storage.sql.exec<{
-          id: string
-          base: string | null
-          prefix: number
-          suffix: number
-          length: number
-          bytes: ArrayBuffer
-        }>(
-          'SELECT id, base, prefix, suffix, length, bytes FROM model_head_chain WHERE scope = ?',
-          head.scope,
-        ))
-          nodes.set(row.id, {
-            base: row.base,
-            bytes: new Uint8Array(row.bytes),
-            length: row.length,
-            prefix: row.prefix,
-            suffix: row.suffix,
-          })
-        chains.set(head.scope, nodes)
-      }
-      for (const head of live) {
-        const pieces: Uint8Array[] = []
-        const length = chains.get(head.scope)?.get(head.id)?.length ?? 0
-        if (!chainPieces(chains.get(head.scope)!, head.id, 0, length, pieces)) {
-          this.ctx.storage.sql.exec(
-            'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
-            head.scope,
-            head.id,
-          )
-          this.counts.model_head_skips++
-          continue
-        }
-        const body = new Uint8Array(length)
-        let at = 0
-        for (const piece of pieces) {
-          body.set(piece, at)
-          at += piece.byteLength
-        }
-        stored.push({
-          body,
-          chained: true,
-          dispatch: head.dispatch,
-          id: head.id,
-          scope: head.scope,
-        })
-        this.modelHeadsLive.set(head.scope, (this.modelHeadsLive.get(head.scope) ?? 0) + 1)
-      }
-      for (const row of stored) {
-        const abort = new AbortController()
-        const body = row.body
-        const digest = bodyDigest(body)
-        const response = egress(this.env).fetch(
-          new Request('https://egress.internal/model', {
+      } else if (input.type === 'warm') {
+        const response = await runner.handleWarm(
+          new Request('https://session.internal/internal/warm', {
+            body: '{}',
+            headers: { 'content-type': 'application/json' },
             method: 'POST',
-            signal: abort.signal,
-            headers: {
-              'content-type': 'application/octet-stream',
-              'x-nanocode-model': row.dispatch,
-            },
-            body,
           }),
+          this.env,
+          params,
         )
-        this.ctx.waitUntil(
-          response.then(
-            () => undefined,
-            () => undefined,
-          ),
-        )
-        let heads = this.modelHeads.get(row.scope)
-        if (!heads) this.modelHeads.set(row.scope, (heads = []))
-        heads.push({
-          abort,
-          chained: row.chained,
-          digest,
-          id: row.id,
-          key: modelHeadKey(JSON.parse(row.dispatch) as ModelDispatch),
-          length: body.byteLength,
-          response,
-        })
-        this.counts.model_head_prefetches++
+        socket.send(JSON.stringify({ type: 'warm', warmed: response.ok }))
+      } else {
+        socket.send(JSON.stringify({ error: 'unknown message type', type: 'error' }))
       }
-    }
-
-    private dropModelHeads(scope: string): void {
-      for (const head of this.modelHeads.get(scope) ?? []) {
-        head.abort.abort()
-        this.releaseModelHead(scope, head.id, head.chained)
-        this.counts.model_head_aborts++
-      }
-      this.modelHeads.delete(scope)
-    }
-
-    private releaseModelHead(scope: string, id: string, chained: boolean): void {
-      if (!chained) {
-        if (this.tables.has('model_heads'))
-          this.ctx.storage.sql.exec('DELETE FROM model_heads WHERE scope = ? AND id = ?', scope, id)
-        return
-      }
-      if (this.tables.has('model_head_chain'))
-        this.ctx.storage.sql.exec(
-          'UPDATE model_head_chain SET dispatch = NULL WHERE scope = ? AND id = ?',
-          scope,
-          id,
-        )
-      const remaining = Math.max(0, (this.modelHeadsLive.get(scope) ?? 1) - 1)
-      if (remaining === 0) this.modelHeadsLive.delete(scope)
-      else this.modelHeadsLive.set(scope, remaining)
-    }
-
-    private writeModelHead(
-      scope: string,
-      header: string,
-      body: Uint8Array<ArrayBuffer>,
-    ): string | undefined {
-      const chain = this.modelChains.get(scope)
-      const [prefix, suffix] = chain ? sharedEnds(chain.body, body) : [0, 0]
-      const literal = body.byteLength - prefix - suffix
-      const delta = chain !== undefined && chain.delta + literal <= body.byteLength
-      const live = this.modelHeadsLive.get(scope) ?? 0
-      const slot = delta ? chain.next : live ? null : 0
-      const id = slot === null ? crypto.randomUUID() : String(slot)
-      const bytes = delta ? body.subarray(prefix, prefix + literal) : body
-      if (
-        Sql.bytes([scope, id, header, chain?.id ?? null, 0, 0, 0]) + bytes.byteLength >
-        valueLimit
-      ) {
-        this.modelChains.delete(scope)
-        return undefined
-      }
-      this.ensureTable('model_head_chain')
-      if (slot === null) this.modelChainsSlotted.delete(scope)
-      else if (!this.modelChainsSlotted.has(scope)) {
-        this.ctx.storage.sql.exec('DELETE FROM model_head_chain WHERE scope = ?', scope)
-        this.modelChainsSlotted.add(scope)
-      }
-      this.ctx.storage.sql.exec(
-        'INSERT INTO model_head_chain VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (scope, id) DO UPDATE SET dispatch = excluded.dispatch, base = excluded.base, prefix = excluded.prefix, suffix = excluded.suffix, length = excluded.length, bytes = excluded.bytes',
-        scope,
-        id,
-        header,
-        delta ? chain.id : null,
-        delta ? prefix : 0,
-        delta ? suffix : 0,
-        body.byteLength,
-        bytes,
-      )
-      this.modelChains.set(scope, {
-        body,
-        delta: delta ? chain.delta + literal : 0,
-        id,
-        next: slot === null ? null : slot + 1,
-      })
-      this.modelHeadsLive.set(scope, live + 1)
-      return id
-    }
-
-    private async headed(
-      scope: string,
-      dispatch: ModelDispatch,
-      body: Uint8Array<ArrayBuffer>,
-      signal: AbortSignal,
-      flush: () => Promise<void>,
-    ): Promise<Response> {
-      const header = headerJson(dispatch)
-      if (this.handoff && dispatch.provider === 'claude') {
-        this.dropModelHeads(scope)
-        return this.handoff.dispatch({
-          body,
-          flush,
-          header,
-          key: modelHeadKey(dispatch),
-          scope,
-          signal,
-        })
-      }
-      const key = modelHeadKey(dispatch)
-      const matching = (head: ModelHead) => head.key === key && head.length === body.byteLength
-      const candidates = (this.modelHeads.get(scope) ?? []).filter(matching)
-      const digest = candidates.length ? await bodyDigest(body) : undefined
-      const digests = new Map<ModelHead, string>()
-      for (const head of candidates) digests.set(head, await head.digest)
-      const heads = this.modelHeads.get(scope) ?? []
-      const index = heads.findIndex((head) => matching(head) && digests.get(head) === digest)
-      const claimed = index < 0 ? undefined : heads.splice(index, 1)[0]
-      if (!claimed) this.dropModelHeads(scope)
-      const id = claimed?.id ?? this.writeModelHead(scope, header, body)
-      const written = id !== undefined
-      if (claimed) this.counts.model_head_claims++
-      else if (written) this.counts.model_head_writes++
-      else this.counts.model_head_skips++
-      let held = written
-      const release = () => {
-        if (!held || id === undefined) return
-        held = false
-        this.releaseModelHead(scope, id, claimed?.chained ?? true)
-      }
-      const abort = claimed?.abort ?? new AbortController()
-      if (signal.aborted) abort.abort()
-      else signal.addEventListener('abort', () => abort.abort(), { once: true })
-      abort.signal.addEventListener('abort', release, { once: true })
-      let response: Response
-      try {
-        response = claimed
-          ? await claimed.response
-          : await egress(this.env).fetch(
-              new Request('https://egress.internal/model', {
-                method: 'POST',
-                signal: abort.signal,
-                headers: {
-                  'content-type': 'application/octet-stream',
-                  'x-nanocode-model': header,
-                },
-                body,
-              }),
-            )
-      } catch (error) {
-        release()
-        throw error
-      }
-      if (!response.body) {
-        release()
-        return response
-      }
-      const reader = response.body.getReader()
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            try {
-              const chunk = await reader.read()
-              if (chunk.done) {
-                release()
-                controller.close()
-              } else controller.enqueue(chunk.value)
-            } catch (error) {
-              release()
-              controller.error(error)
-            }
-          },
-          cancel(reason) {
-            release()
-            return reader.cancel(reason)
-          },
-        }),
-        { status: response.status, statusText: response.statusText, headers: response.headers },
-      )
-    }
-
-    private held(work: Promise<unknown>): Promise<unknown> {
-      if (!this.handoff) return work
-      this.handoff.rouse()
-      return Promise.race([work, this.awake()])
-    }
-
-    private async flush(scope: string, runtime: AgentRuntime.AgentRuntime): Promise<void> {
-      const active = this.driving.get(scope)
-      if (
-        active !== undefined &&
-        !this.turnTimings.get(active)?.recovered &&
-        !this.begun.has(active)
-      ) {
-        this.begun.add(active)
-        return
-      }
-      await runtime.flush()
-    }
-
-    private awake(): Promise<void> {
-      return new Promise<void>((resolve) => this.wakers.add(resolve))
-    }
-
-    private nap(): void {
-      if (this.remoteCalls) return
-      if (!this.modelHeadsLive.size) {
-        this.modelChains.clear()
-        this.modelChainsSlotted.clear()
-      }
-      this.handoff?.doze()
-      this.wake()
-    }
-
-    private wake(): void {
-      for (const wake of this.wakers) wake()
-      this.wakers.clear()
-    }
-
-    async handoffBody(dispatch: string): Promise<Uint8Array | null> {
-      if (this.deleted) return null
-      return this.handoff?.body(dispatch) ?? null
-    }
-
-    async handoffDeliver(part: Handoff.Part): Promise<Handoff.Receipt> {
-      if (!this.handoff || this.deleted) return 'dropped'
-      return this.handoff.deliver(part)
-    }
-
-    beat(request: { epoch: number }): Lease.Beat {
-      if (this.deleted) throw new Error('session deleted')
-      return this.renewed(request.epoch) ?? this.beatOf()
-    }
-
-    async begin(request: Lease.Begin): Promise<Lease.Begun> {
-      if (this.deleted) throw new Error('session deleted')
-      if (this.busy()) return { kind: 'busy' }
-      const turn =
-        request.turn === undefined ? undefined : await this.workerTurn(request.scope, request.turn)
-      if (turn === null) return { kind: 'refused' }
-      if (this.busy()) return { kind: 'busy' }
-      const delay = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-      const leased = this.metadata.transaction(() => ({
-        epoch: Lease.take(this.metadata),
-        session_id: this.sessionId(request.scope),
-      }))
-      this.runner = { beat: Date.now(), epoch: leased.epoch }
-      this.fence()
-      const watchers = this.watched()
-      if (!watchers)
-        this.eventHub = EventHub.create(
-          () => policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
-          () => policy(this.env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
-        )
-      const armed = await this.ctx.storage.getAlarm()
-      if (armed === null || armed > Date.now() + delay)
-        await this.ctx.storage.setAlarm(Date.now() + delay)
-      return {
-        ...leased,
-        kind: 'leased',
-        metadata: Lease.bound(this.metadata, request),
-        recovery_ms: delay,
-        ...(turn === undefined ? {} : { turn }),
-        value_limit: valueLimit,
-        watchers,
-      }
-    }
-
-    cancelled(request: Lease.Cancelled): Lease.Beat {
-      if (this.deleted) throw new Error('session deleted')
-      const stale = this.renewed(request.epoch)
-      if (stale) return stale
-      const waiting = this.runnerCancels.get(request.request_id)
-      this.runnerCancels.delete(request.request_id)
-      for (const answer of waiting ?? [])
-        answer({
-          ...(request.dequeued === undefined ? {} : { dequeued: request.dequeued }),
-          turn: request.turn,
-        })
-      return this.beatOf()
-    }
-
-    blobGet(request: Lease.get.Request): Lease.get.ReturnType {
-      if (this.deleted) throw new Error('session deleted')
-      const found = Lease.get(this.blobs, {
-        ...request,
-        metadata: this.metadata,
-        storage: this.ctx.storage,
-      })
-      if (found.kind === 'blob') this.renewed(request.epoch)
-      return found
-    }
-
-    blobPut(request: Lease.put.Request): Lease.put.ReturnType {
-      if (this.deleted) throw new Error('session deleted')
-      const put = Lease.put(this.blobs, {
-        ...request,
-        metadata: this.metadata,
-        storage: this.ctx.storage,
-      })
-      if (put.kind === 'stored') {
-        this.renewed(request.epoch)
-        this.fence()
-      }
-      return put
-    }
-
-    async end(request: Lease.End): Promise<Lease.Ended> {
-      if (this.deleted) throw new Error('session deleted')
-      const stale = Lease.check(this.metadata, request)
-      if (stale) return stale
-      this.runner = undefined
-      if (request.outcome === 'pending') {
-        this.queue = 'unknown'
-        if (!this.pumping) {
-          this.counts.direct_starts++
-          this.ctx.waitUntil(this.held(this.pump(true)))
-        }
-      } else if (
-        !this.pumping &&
-        !this.metadata.first('background:') &&
-        this.metadata.get('child_notices') === undefined
-      )
-        await this.ctx.storage.deleteAlarm()
-      this.release()
-      return { kind: 'ended' }
-    }
-
-    live(request: Lease.Lived): Lease.Beat {
-      if (this.deleted) throw new Error('session deleted')
-      const stale = this.renewed(request.epoch)
-      if (stale) return stale
-      this.lived(ownerScope, request.events)
-      return this.beatOf()
-    }
-
-    publish(request: Lease.Published): Lease.Beat {
-      if (this.deleted) throw new Error('session deleted')
-      const stale = this.renewed(request.epoch)
-      if (stale) return stale
-      this.published(ownerScope, request.events, request.bytes)
-      return this.beatOf()
-    }
-
-    sqlTransaction(request: Lease.transaction.Request): Lease.transaction.ReturnType {
-      if (this.deleted) throw new Error('session deleted')
-      const result = Lease.transaction(this.store, { ...request, metadata: this.metadata })
-      if (result.kind === 'rows') this.renewed(request.epoch)
-      if (result.kind === 'rows' && request.access !== 'read') this.fence()
-      return result
-    }
-
-    private async awaitRunner(): Promise<void> {
-      for (let due = this.runnerDue(); due !== undefined; due = this.runnerDue()) {
-        let release!: () => void
-        const released = new Promise<void>((resolve) => {
-          release = resolve
-        })
-        this.runnerWaiters.add(release)
-        const timer = setTimeout(release, due - Date.now())
-        await released
-        clearTimeout(timer)
-        this.runnerWaiters.delete(release)
-      }
-    }
-
-    private beatOf(): Lease.Beat {
-      return { cancels: [...this.runnerCancels.keys()], kind: 'held', watchers: this.watched() }
-    }
-
-    private busy(): boolean {
-      return (
-        this.pumping ||
-        this.queue === 'pending' ||
-        this.writing > 0 ||
-        this.runnerWaiters.size > 0 ||
-        this.runnerDue() !== undefined
-      )
-    }
-
-    private cancelReply(cancel: Lease.Cancel): Response {
-      if (!cancel.turn) return json({ error: 'request not found' }, 404)
-      const running = cancel.turn.report.status === 'running'
-      if (!running && !cancel.dequeued) return json(cancel.turn.report)
-      return json(cancel.turn.report, running ? 202 : 200)
-    }
-
-    private claim(): void {
-      if (this.leased !== undefined && Lease.current(this.metadata) === this.leased) return
-      this.runner = undefined
-      this.leased = Lease.take(this.metadata)
-      this.fence()
-      this.release()
-    }
-
-    private async forwardCancel(id: string): Promise<Lease.Cancel | undefined> {
-      if (this.runnerDue() === undefined) return undefined
-      let answer!: (cancel: Lease.Cancel) => void
-      const answered = new Promise<Lease.Cancel>((resolve) => {
-        answer = resolve
-      })
-      const waiting = this.runnerCancels.get(id) ?? new Set()
-      waiting.add(answer)
-      this.runnerCancels.set(id, waiting)
-      const cancel = await Promise.race([answered, this.awaitRunner().then(() => undefined)])
-      waiting.delete(answer)
-      if (!waiting.size && this.runnerCancels.get(id) === waiting) this.runnerCancels.delete(id)
-      return cancel
-    }
-
-    private renewed(epoch: number): Lease.Stale | undefined {
-      const stale = Lease.check(this.metadata, { epoch })
-      if (!stale) this.runner = { beat: Date.now(), epoch }
-      return stale
-    }
-
-    private release(): void {
-      for (const release of this.runnerWaiters) release()
-      this.runnerWaiters.clear()
-    }
-
-    private runnerDue(): number | undefined {
-      if (!this.runner) return undefined
-      const due = Lease.due(this.runner, {
-        delay: policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
-        metadata: this.metadata,
-        now: Date.now(),
-      })
-      if (due === undefined) {
-        this.runner = undefined
-        this.release()
-      }
-      return due
-    }
-
-    private watched(): boolean {
-      return this.ctx.getWebSockets(watchTag).length > 0 || this.eventHub.listening()
-    }
-
-    private async workerTurn(
-      scope: string,
-      turn: NonNullable<Lease.Begin['turn']>,
-    ): Promise<Lease.Turn | null> {
-      const base = turn.descriptor
-      const input = turn.input as any
-      if (
-        options.driver !== 'worker' ||
-        scope !== ownerScope ||
-        options.remoteSubagents ||
-        options.workspace !== false ||
-        base.hand_token !== undefined ||
-        base.read_only ||
-        !this.current(base)
-      )
-        return null
-      if (
-        this.metadata.get('authority') !==
-          JSON.stringify({ account_id: base.account_id, session_name: base.session_name }) ||
-        (options.recordSession && this.metadata.get('recorded') === undefined) ||
-        this.metadata.get(this.sessionKey(scope)) === undefined ||
-        this.metadata.get(`model_provider:${scope}`) === undefined ||
-        this.hands.get(scope)?.size ||
-        this.metadata.first('background:') ||
-        this.metadata.get('child_notices') !== undefined
-      )
-        return null
-      if (
-        typeof input?.request_id !== 'string' ||
-        !input.request_id.trim() ||
-        typeof input.prompt !== 'string' ||
-        !input.prompt.trim() ||
-        this.invalidTurn(input) ||
-        input.steer ||
-        input.hand !== undefined ||
-        input.images !== undefined
-      )
-        return null
-      const subagents = this.metadata.get(`subagents:${scope}`)
-      if ((subagents === undefined ? options.subagents : subagents === 'true') !== false)
-        return null
-      await this.planned(scope, base)
-      const descriptor = this.bound(scope, base)
-      const fixed = [
-        ['claude_orchestration', descriptor.claude_orchestration],
-        ['codex_orchestration', descriptor.codex_orchestration],
-        ['executor', descriptor.executor_id ?? ''],
-        ['model', descriptor.model],
-        ['payer', descriptor.payer],
-        ['provider', descriptor.provider],
-        ['subagents', descriptor.subagents],
-      ] as const
-      if (
-        this.executorEnabled(descriptor) ||
-        fixed.some(([name, value]) => input[name] !== undefined && input[name] !== value) ||
-        (descriptor.payer === 'plan' && !descriptor.subscription)
-      )
-        return null
-      this.shapeTurn(descriptor, input)
-      descriptor.thinking = input.thinking
-      descriptor.web_search = input.web_search
-      descriptor.project_instructions = input.project_instructions || undefined
-      return {
-        ...(descriptor.provider === 'codex' || options.harnesses === 'both'
-          ? { date: this.sessionDate(scope) }
-          : {}),
-        descriptor,
-        opening: this.opening(this.metadata.get(this.sessionKey(scope))!, descriptor),
-      }
-    }
-
-    private fence(): void {
-      for (const [scope, found] of this.lifecycles) {
-        const resident = found.opened?.resident
-        if (resident) this.retire(scope, resident)
-        found.opened = undefined
-        const instance = found.instance
-        found.instance = undefined
-        void instance
-          ?.then((runtime) => (runtime === resident ? undefined : runtime.dispose()))
-          .catch(() => {})
-      }
-    }
-
-    private dispatchBlocked(scope: string): boolean {
-      const id = this.driving.get(scope)
-      return id !== undefined && this.blocked.has(id)
-    }
-
-    private instance(scope: string, unopened = false): Promise<AgentRuntime.AgentRuntime> {
-      if (this.deleted) return Promise.reject(new Error('session deleted'))
-      const found = this.lifecycle(scope)
-      let current = found.instance
-      if (!current) {
-        const ready = this.retiring ?? Promise.resolve()
-        current = ready.then(() =>
-          AgentRuntime.instantiate(wasm, this.store, {
-            gate_log: options.gateLog ?? true,
-            ...(options.gateSnapshots ? { gate_snapshots: true } : {}),
-            log_retained_turns: options.retainedTurns,
-            memory_budget:
-              this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
-                ? valueLimit
-                : policy(this.env.OBJECT_MEMORY_BUDGET_BYTES, 'OBJECT_MEMORY_BUDGET_BYTES'),
-            blobs: this.blobs,
-            published: (events, bytes) => this.published(scope, events, bytes),
-            live: (events) => this.lived(scope, events),
-            resume: options.gateLog ?? true,
-            wake: () => this.eventHub.notify(),
-            ...(this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
-              ? {}
-              : {
-                  websocket_message_bytes_max: policy(
-                    this.env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX,
-                    'MODEL_WEBSOCKET_MESSAGE_BYTES_MAX',
-                  ),
-                }),
-          }),
-        )
-        const created = current
-        found.instance = created
-        void created.catch(() => this.dropInstance(scope, created))
-      }
-      const instance = current
-      return instance.then((runtime) => {
-        if (!runtime.closed && !(unopened && runtime.opened)) return runtime
-        this.dropInstance(scope, instance)
-        if (!runtime.closed) void runtime.dispose().catch(() => {})
-        return this.instance(scope, unopened)
-      })
-    }
-
-    private dropInstance(scope: string, instance: Promise<AgentRuntime.AgentRuntime>): void {
-      const found = this.lifecycles.get(scope)
-      if (found?.instance === instance) found.instance = undefined
-    }
-
-    private cursor(
-      url: URL,
-      request: Request,
-    ): { after: number; limit: number; live: boolean } | undefined {
-      const after = Math.max(
-        Number(url.searchParams.get('after') ?? '0'),
-        Number(request.headers.get('last-event-id') ?? '0'),
-      )
-      const limit = Number(url.searchParams.get('limit') ?? this.env.EVENT_PAGE_SIZE)
-      return Number.isSafeInteger(after) &&
-        after >= 0 &&
-        Number.isSafeInteger(limit) &&
-        limit >= 1 &&
-        limit <= policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
-        ? { after, limit, live: url.searchParams.get('live') === '1' }
-        : undefined
-    }
-
-    private async events(
-      scope: string,
-      { after, limit, live }: { after: number; limit: number; live?: boolean },
-      streaming = false,
-      requestId?: string,
-      descriptor?: SessionDescriptor,
-      consumed?: () => void,
-    ): Promise<Response> {
-      const read = async (cursor: number): Promise<Contracts.LogPage> => {
-        if (descriptor && !(await this.allowed(descriptor)))
-          throw new Error('access token expired or revoked')
-        return (
-          this.eventHub.recent(cursor, requestId) ??
-          (await (await this.instance(scope)).page(scope, cursor, limit, requestId))
-        )
-      }
-      if (streaming)
-        return this.eventHub.stream(
-          after,
-          policy(this.env.EVENT_STREAM_KEEPALIVE_MS, 'EVENT_STREAM_KEEPALIVE_MS'),
-          read,
-          requestId === undefined
-            ? undefined
-            : (event) => {
-                const body = event.event as { source?: unknown; type?: unknown } | undefined
-                return body?.source === undefined && body?.type === 'result'
-              },
-          {
-            ...(consumed === undefined ? {} : { consumed }),
-            ...(requestId === undefined ? {} : { requestId }),
-            live: live === true,
-          },
-        )
-      return json(await (await this.instance(scope)).page(scope, after, limit))
-    }
-
-    private async files(scope: string, url: URL, request: Request): Promise<Response> {
-      if (options.workspace === false)
-        return json({ error: 'this deployment has no workspace' }, 404)
-      const root = options.workspace?.cwd ?? '/workspace'
-      const fs = SqlFileSystem.create(this.store, { scope })
-      const rest = url.pathname.slice('/internal/files'.length)
-      if (request.method === 'GET')
-        return url.searchParams.has('list')
-          ? await Files.listing(fs, rest, { root })
-          : await Files.response(fs, rest, { root })
-      if (request.method !== 'POST' || rest) return json({ error: 'method not allowed' }, 405)
-      if (Number(request.headers.get('content-length') ?? 0) > Files.maxUploadBytes) {
-        await request.body?.cancel().catch(() => undefined)
-        return json({ error: 'attachments are at most ' + Files.maxUploadBytes + ' bytes' }, 413)
-      }
-      const bytes = new Uint8Array(await request.arrayBuffer())
-      const uploaded = await Files.upload(fs, url.searchParams.get('name') ?? '', bytes, {
-        dir: root + '/uploads',
-        replace: url.searchParams.get('replace') === '1',
-      })
-      return uploaded instanceof Response ? uploaded : json(uploaded)
-    }
-
-    private async subagents(
-      scope: string,
-      parts: string[],
-      url: URL,
-      request: Request,
-      descriptor: SessionDescriptor,
-    ): Promise<Response> {
-      const id = parts[3] === undefined ? undefined : Number(parts[3])
-      const action = parts[4]
-      if (id !== undefined && (!Number.isSafeInteger(id) || id <= 0))
-        return json({ error: 'subagent ids are positive integers' }, 400)
-      if (request.method === 'GET' && action === undefined && id === undefined) {
-        const page = this.directoryPage(url)
-        if (typeof page === 'string') return json({ error: page }, 400)
-        if (page) {
-          const runtime = await this.subagentRuntime(scope, descriptor)
-          if (!runtime) return json({ agents: [], next_after_agent_id: null })
-          return json(await runtime.subagents.agentsPage(page))
-        }
-      }
-      if (request.method === 'GET' && action === undefined) {
-        const entries = await this.directory(scope, descriptor)
-        if (id === undefined) return json({ agents: entries })
-        const entry = entries.find((candidate) => candidate.agent_id === id)
-        return entry ? json(entry) : json({ error: 'subagent not found' }, 404)
-      }
-      if (request.method === 'GET' && action === 'events' && id !== undefined)
-        return await this.subagentEvents(scope, id, url, request, descriptor)
-      if (request.method !== 'POST' || id === undefined || action === undefined)
-        return json({ error: 'method not allowed' }, 405)
-      if (action === 'events') return json({ error: 'method not allowed' }, 405)
-      const input = await (async () => {
-        if (action !== 'messages' && action !== 'side_question' && action !== 'budget') return {}
-        const body = await bodyText(request, valueLimit)
-        if (body === undefined) return undefined
-        try {
-          return JSON.parse(body) as Record<string, unknown>
-        } catch {
-          return null
-        }
-      })()
-      if (input === undefined) return json({ error: tooLarge }, 413)
-      if (input === null || typeof input !== 'object' || Array.isArray(input))
-        return json({ error: 'the body must be a JSON object' }, 400)
-      const allowed =
-        action === 'messages'
-          ? ['message', 'priority']
-          : action === 'budget'
-            ? ['budget_usd']
-            : ['question']
-      const unknown = Object.keys(input).filter((field) => !allowed.includes(field))
-      if (unknown.length) return json({ error: `unknown field ${unknown[0]}` }, 400)
-      if (
-        action === 'messages' &&
-        (typeof input['message'] !== 'string' || !input['message'].trim())
-      )
-        return json({ error: 'message must be a nonempty string' }, 400)
-      if (
-        action === 'messages' &&
-        input['priority'] !== undefined &&
-        input['priority'] !== 'urgent' &&
-        input['priority'] !== 'deferred'
-      )
-        return json({ error: 'priority must be urgent or deferred' }, 400)
-      if (
-        action === 'side_question' &&
-        (typeof input['question'] !== 'string' || !input['question'].trim())
-      )
-        return json({ error: 'question must be a nonempty string' }, 400)
-      const budget = input['budget_usd']
-      if (
-        action === 'budget' &&
-        budget !== null &&
-        (typeof budget !== 'number' || !Number.isFinite(budget) || budget <= 0)
-      )
-        return json({ error: 'budget_usd must be a positive number of USD or null' }, 400)
-      const runtime = await this.subagentRuntime(scope, descriptor)
-      if (!runtime) return json({ error: 'subagent not found' }, 404)
-      this.changed(scope)
-      try {
-        if (action === 'messages') {
-          const receipt = await runtime.subagents.sendUserMessage(id, {
-            message: input['message'] as string,
-            priority: input['priority'] as Contracts.MessagePriority | undefined,
-          })
-          this.attend(scope, descriptor)
-          return json(receipt, 202)
-        }
-        if (action === 'side_question')
-          return json(
-            await runtime.subagents.sideQuestion(id, { question: input['question'] as string }),
-          )
-        if (action === 'budget')
-          return json({ agent: await runtime.subagents.setBudget(id, budget as number | null) })
-        const agents =
-          action === 'interrupt'
-            ? await runtime.subagents.interrupt(id)
-            : await runtime.subagents.close(id)
-        return json({ agents })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        return json(
-          { error: message },
-          /unknown agent_id|no subagents|not a root session/.test(message) ? 404 : 409,
-        )
-      }
-    }
-
-    private async sideQuestion(
-      scope: string,
-      request: Request,
-      descriptor: SessionDescriptor,
-    ): Promise<Response> {
-      if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
-      const body = await bodyText(request, valueLimit)
-      if (body === undefined) return json({ error: tooLarge }, 413)
-      const input = (() => {
-        try {
-          return JSON.parse(body) as unknown
-        } catch {
-          return null
-        }
-      })()
-      if (input === null || typeof input !== 'object' || Array.isArray(input))
-        return json({ error: 'the body must be a JSON object' }, 400)
-      const unknown = Object.keys(input).filter((field) => field !== 'question')
-      if (unknown.length) return json({ error: `unknown field ${unknown[0]}` }, 400)
-      const question = (input as { question?: unknown }).question
-      if (typeof question !== 'string' || !question.trim())
-        return json({ error: 'question must be a nonempty string' }, 400)
-      const runtime = await this.subagentRuntime(scope, descriptor)
-      if (!runtime) return json({ error: 'the session has no conversation to ask about yet' }, 409)
-      this.changed(scope)
-      try {
-        return json(await runtime.sideQuestion({ question }))
-      } catch (error) {
-        return json({ error: error instanceof Error ? error.message : String(error) }, 409)
-      }
-    }
-
-    private async subagentRuntime(
-      scope: string,
-      base: SessionDescriptor,
-    ): Promise<AgentRuntime.AgentRuntime | undefined> {
-      const resident = this.opened(scope)?.runtime
-      const current = resident ? await resident.catch(() => undefined) : undefined
-      if (current?.reusable) return current
-      const sessionId = this.metadata.get(this.sessionKey(scope))
-      if (!sessionId) return undefined
-      const background = this.metadata.get(`background:${scope}`)
-      const runtime = await this.runtime(
-        scope,
-        sessionId,
-        background === undefined
-          ? this.bound(scope, base)
-          : (JSON.parse(background) as SessionDescriptor),
-      )
-      if (!this.pumping && this.queueKnownEmpty() && !this.metadata.first('background:'))
-        this.releaseIdle(true, runtime)
-      return runtime
-    }
-
-    private directoryPage(
-      url: URL,
-    ): { after?: number | undefined; limit: number } | string | undefined {
-      const limit = url.searchParams.get('limit')
-      const after = url.searchParams.get('after')
-      const size = limit === null ? options.subagentPageLimit : Number(limit)
-      if (size === undefined) return after === null ? undefined : 'after needs a limit'
-      if (!Number.isSafeInteger(size) || size <= 0) return 'limit is a positive integer'
-      if (after === null) return { limit: size }
-      const from = Number(after)
-      if (!Number.isSafeInteger(from) || from <= 0) return 'after is a positive subagent id'
-      return { after: from, limit: size }
-    }
-
-    private async directory(
-      scope: string,
-      descriptor: SessionDescriptor,
-    ): Promise<Contracts.AgentDirectoryEntry[]> {
-      const resident = this.opened(scope)?.runtime
-      const current = resident ? await resident.catch(() => undefined) : undefined
-      if (current?.reusable) return await current.subagents.agents()
-      const stored = this.tables.has('subagent_directories')
-        ? this.store.row('SELECT body FROM subagent_directories WHERE scope = ?', scope)?.body
-        : undefined
-      if (typeof stored === 'string' && !this.metadata.first('background:'))
-        return JSON.parse(stored) as Contracts.AgentDirectoryEntry[]
-      const epoch = this.directoryEpoch
-      const runtime = await this.subagentRuntime(scope, descriptor)
-      if (!runtime) return []
-      const entries = await runtime.subagents.agents()
-      const quiet =
-        this.queueKnownEmpty() ||
-        (this.queueUnknown() &&
-          (await (await this.instance(scope)).pending(scope).catch(() => [undefined])).length === 0)
-      if (quiet && !this.pumping) this.remember(scope, epoch, entries)
-      return entries
-    }
-
-    private changed(scope: string): number {
-      if (this.tables.has('subagent_directories'))
-        this.ctx.storage.sql.exec('DELETE FROM subagent_directories WHERE scope = ?', scope)
-      this.directoryBodies.delete(scope)
-      return ++this.directoryEpoch
-    }
-
-    private remember(
-      scope: string,
-      epoch: number,
-      entries: Contracts.AgentDirectoryEntry[] | undefined,
-    ): void {
-      if (!entries || epoch !== this.directoryEpoch || this.metadata.first('background:')) return
-      const body = JSON.stringify(entries)
-      if (this.directoryBodies.get(scope) === body) return
-      this.ensureTable('subagent_directories')
-      this.ctx.storage.sql.exec(
-        'INSERT INTO subagent_directories (scope, body) VALUES (?, ?) ON CONFLICT (scope) DO UPDATE SET body = excluded.body WHERE body IS NOT excluded.body',
-        scope,
-        body,
-      )
-      this.directoryBodies.set(scope, body)
-    }
-
-    private attend(scope: string, descriptor: SessionDescriptor): void {
-      if (!this.metadata.first('background:'))
-        this.metadata.set(`background:${scope}`, JSON.stringify(this.bound(scope, descriptor)))
-      if (!this.pumping) this.ctx.waitUntil(this.held(this.pump()))
-    }
-
-    private async subagentEvents(
-      scope: string,
-      id: number,
-      url: URL,
-      request: Request,
-      descriptor: SessionDescriptor,
-    ): Promise<Response> {
-      const cursor = this.cursor(url, request)
-      if (!cursor)
-        return json(
-          {
-            error: `after must be a nonnegative integer and limit must be between 1 and ${policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')}`,
-          },
-          400,
-        )
-      const entries = await this.directory(scope, descriptor)
-      if (!entries.some((entry) => entry.agent_id === id))
-        return json({ error: 'subagent not found' }, 404)
-      const subtree = url.searchParams.get('subtree') === '1'
-      const members = Subagents.members(entries, { id, subtree })
-      const size = policy(this.env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
-      const read = async (after: number): Promise<Contracts.LogPage> => {
-        const events: Contracts.LoggedEvent[] = []
-        if (!(await this.allowed(descriptor))) throw new Error('access token expired or revoked')
-        for (let next = after, pages = 0; ; pages++) {
-          const page =
-            this.eventHub.recent(next) ??
-            (await (await this.instance(scope)).page(scope, next, size))
-          for (const event of page.events) {
-            const update = Subagents.update(event)
-            if (!update || !Subagents.belongs(update, { members, subtree })) continue
-            events.push(event)
-            if (events.length === cursor.limit)
-              return { events, next_cursor: event.seq, has_more: true }
-          }
-          if (
-            events.length ||
-            !page.has_more ||
-            page.next_cursor <= next ||
-            pages + 1 >= subagentScanPages
-          )
-            return { events, next_cursor: page.next_cursor, has_more: page.has_more }
-          next = page.next_cursor
-        }
-      }
-      if (request.headers.get('accept')?.includes('text/event-stream'))
-        return this.eventHub.stream(
-          cursor.after,
-          policy(this.env.EVENT_STREAM_KEEPALIVE_MS, 'EVENT_STREAM_KEEPALIVE_MS'),
-          read,
-        )
-      return json(await read(cursor.after))
-    }
-
-    private scopeTimings(scope: string): Timing.Timings {
-      let value = this.timings.get(scope)
-      if (!value) {
-        value = Timing.create()
-        this.timings.set(scope, value)
-      }
-      return value
     }
   }
 
-  async function fetch(request: Request, env: E): Promise<Response> {
+  async function fetch(request: Request, env: E, ctx?: ExecutionContext): Promise<Response> {
     const started = performance.now()
     const url = new URL(request.url)
     const planned = await plans?.routes(request, env as E & Plans.Env)
     if (planned) return planned
+
     const minted = HandToken.pattern.exec(Remote.bearerToken(request) ?? '')
     const handing =
       minted && /^\/sessions\/[^/]+\/hands(?:\/[^/]+)?$/.test(url.pathname) ? minted : null
@@ -5484,15 +1873,18 @@ ${input.request_id}`
       ? HandToken.account(handing[1]!)
       : await options.authenticate(request, env)
     if (!principal) return Relay.refuse(request, { reason: 'unauthorized', status: 401 })
+
     const account = typeof principal === 'string' ? principal : principal.account
     const claude = env.CLAUDE_MODEL ?? 'claude-opus-5-5'
     if (url.pathname === '/health')
       return json({
-        ok: true,
+        auth: env.MODEL_AUTH ?? 'api_key',
+        mode: 'worker-runner',
         model: claude,
         models: { claude, codex: 'gpt-6.1-sol' },
-        auth: env.MODEL_AUTH ?? 'api_key',
+        ok: true,
       })
+
     const head = request.method === 'HEAD'
     if (url.pathname === '/metrics' && (request.method === 'GET' || head))
       return egress(env).fetch(
@@ -5502,6 +1894,7 @@ ${input.request_id}`
             : 'https://egress.internal/metrics',
         ),
       )
+
     const files = /^\/sessions\/([^/]+)\/files(\/.*)?$/.exec(url.pathname)
     const match = files
       ? undefined
@@ -5511,102 +1904,117 @@ ${input.request_id}`
     const routed = (() => {
       if (files) return true
       if (!match) return false
-      const [, , route, item, action] = match
+      const route = match[2]
+      const item = match[3]
+      const action = match[4]
       if (route === 'subagents') return action !== 'cancel'
       if (action !== undefined) return route === 'turns' && action === 'cancel'
       return item === undefined || route === 'turns' || route === 'hands' || route === 'blobs'
     })()
     if (!routed) return json({ error: 'route not found' }, 404)
+
     let name: string
     try {
-      name = decodeURIComponent((files ?? match)![1])
+      name = decodeURIComponent((files ?? match)![1]!)
     } catch {
       return json({ error: 'invalid session encoding' }, 400)
     }
     if (!name || name.includes('\0')) return json({ error: 'invalid session name' }, 400)
     if (Number(request.headers.get('content-length') ?? 0) > valueLimit)
       return json({ error: tooLarge }, 413)
+
+    const subscribes = plans?.subscription ?? options.subscription
     const subscription = !subscribes && env.MODEL_AUTH === 'subscription'
     const caller = typeof principal === 'object' ? principal : undefined
     const descriptor: SessionDescriptor = {
       account_id: account,
-      session_id: '',
-      session_name: name,
-      subscription,
       codex_subscription: subscription,
+      ...(typeof caller?.expires_at === 'number' ? { expires_at: caller.expires_at } : {}),
+      ...(caller?.grant !== undefined ? { grant: caller.grant } : {}),
       ...(handing ? { hand_token: handing[2]! } : {}),
       ...(caller?.read_only ? { read_only: true } : {}),
       ...(caller?.recorded ? { recorded: true } : {}),
-      ...(caller?.grant !== undefined ? { grant: caller.grant } : {}),
-      ...(typeof caller?.expires_at === 'number' ? { expires_at: caller.expires_at } : {}),
+      session_id: '',
+      session_name: name,
+      subscription,
     }
-    let path = files ? `/internal/files${files[2] ?? ''}` : `/internal/${match![2] ?? 'metrics'}`
-    if (match?.[4] && match[2] === 'turns') path = `/internal/cancel/${match[3]}`
-    else if (match?.[4]) path += `/${match[3]}/${match[4]}`
+
+    const route = match?.[2]
+    const item = match?.[3] === undefined ? undefined : decodeURIComponent(match[3])
+    const action = match?.[4]
+
+    if (
+      files ||
+      route === 'turns' ||
+      route === 'warm' ||
+      route === 'events' ||
+      route === 'side_question' ||
+      route === 'subagents'
+    ) {
+      const stub = (await sessionObject(env, {
+        account,
+        bound,
+        host: url.hostname,
+        name,
+      })) as unknown as AppRunner.AgentSessionStub
+      const params: AppRunner.SessionParams = {
+        account,
+        descriptor,
+        name,
+        scope: ownerScope,
+        stub,
+      }
+      if (files) return runner.handleFiles(request, env, params, files[2] ?? '')
+      if (route === 'turns') {
+        if (action === 'cancel' && item !== undefined) return runner.handleCancel(item, env, params)
+        if (item !== undefined && request.method === 'GET')
+          return runner.handleReadTurn(item, env, ctx, params)
+        return runner.handleTurn(request, env, ctx, params)
+      }
+      if (route === 'warm') return runner.handleWarm(request, env, params)
+      if (route === 'events') {
+        if (
+          url.searchParams.get('live') === '1' &&
+          request.headers.get('accept')?.includes('text/event-stream')
+        ) {
+          const headers = new Headers(request.headers)
+          headers.delete('authorization')
+          headers.set('x-nanocode-descriptor', headerJson(descriptor))
+          const target = new URL(request.url)
+          target.pathname = '/internal/events'
+          return stub.fetch(new Request(target, { headers, method: 'GET' }))
+        }
+        return runner.handleEvents(request, env, params)
+      }
+      if (route === 'side_question') return runner.handleSideQuestion(request, env, params)
+      if (route === 'subagents')
+        return runner.handleSubagents(request, env, ctx, params, item, action)
+    }
+
+    let path = `/internal/${route ?? 'metrics'}`
+    if (action) path += `/${match![3]}/${action}`
     else if (match?.[3]) path += `/${match[3]}`
+
     const headers = new Headers(request.headers)
     headers.delete('authorization')
     if (head) headers.delete('upgrade')
     headers.set('x-nanocode-descriptor', headerJson(descriptor))
     const target = new URL(request.url)
     target.pathname = path
-    if (match?.[2] === 'turns' && match[3] === undefined && request.method === 'POST')
-      void primeTurn(request.clone(), env)
-    const streamingTurn =
-      match?.[2] === 'turns' &&
-      match[3] === undefined &&
-      request.method === 'POST' &&
-      !!request.headers.get('accept')?.includes('text/event-stream')
-    const send = (body: BodyInit | null) =>
-      sessionFetch(env, {
-        account,
-        bound,
-        host: target.hostname,
-        name,
-        request: new Request(target, {
-          method: head ? 'GET' : request.method,
-          headers,
-          body,
-          redirect: 'manual',
-        }),
-      })
-    if (driver && streamingTurn) {
-      const copy = request.clone()
-      const body = await bodyText(copy, valueLimit)
-      if (body !== undefined) {
-        await request.body?.cancel()
-        const driven = await driver.turn(
-          (await sessionObject(env, { account, bound, name })) as unknown as WorkerDriver.Stub,
-          {
-            app: options,
-            body,
-            descriptor: { ...descriptor },
-            egress: egress(env),
-            env,
-            fallback: (after) => {
-              headers.set('last-event-id', String(after))
-              return Promise.resolve(
-                relayTurn(send(body), { resolving: performance.now(), started }),
-              )
-            },
-            key: JSON.stringify([account, name]),
-            request,
-          },
-        )
-        if (driven) return driven
-        return relayTurn(send(body), { resolving: performance.now(), started })
-      }
-    }
+
     const resolving = performance.now()
-    const sending = send(head ? null : request.body)
-    if (streamingTurn) return relayTurn(sending, { resolving, started })
-    let sent: Awaited<ReturnType<typeof sessionFetch>>
-    try {
-      sent = await sending
-    } catch (error) {
-      if (path === '/internal/delete' && resetAfterDelete(error)) return json({ deleted: true })
-      throw error
-    }
+    const sent = await sessionFetch(env, {
+      account,
+      bound,
+      host: target.hostname,
+      name,
+      request: new Request(target, {
+        body: head ? null : request.body,
+        headers,
+        method: head ? 'GET' : request.method,
+        redirect: 'manual',
+      }),
+    })
     const response = sent.response
     if (response.webSocket) return response
     const responseHeaders = new Headers(response.headers)
@@ -5617,110 +2025,27 @@ ${input.request_id}`
     )
     if (head) await response.body?.cancel()
     return new Response(head ? null : response.body, {
+      headers: responseHeaders,
       status: response.status,
       statusText: response.statusText,
-      headers: responseHeaders,
     })
   }
 
-  function relayTurn(
-    sending: ReturnType<typeof sessionFetch>,
-    options: { resolving: number; started: number },
-  ): Response {
-    const relay = new TransformStream<Uint8Array, Uint8Array>()
-    const writer = relay.writable.getWriter()
-    const encoder = new TextEncoder()
-    const refuse = async (refusal: { body: string; retry_after?: number; status: number }) => {
-      await writer.write(encoder.encode(`event: error\ndata: ${JSON.stringify(refusal)}\n\n`))
-      await writer.close()
-    }
-    void (async () => {
-      const sent = await sending.catch((error: unknown) =>
-        error instanceof Error ? error : new Error(String(error)),
-      )
-      if (sent instanceof Error)
-        return await refuse({
-          body: JSON.stringify({ error: 'session operation failed', detail: sent.message }),
-          status: 503,
-        })
-      const response = sent.response
-      const timing = `session_resolve;dur=${sent.resolved}, session_response;dur=${performance.now() - options.resolving - sent.resolved}, session_route;desc=${sent.route}`
-      if (!response.ok) {
-        const retry = Number(response.headers.get('retry-after'))
-        return await refuse({
-          body: await response.text(),
-          ...(retry > 0 ? { retry_after: retry } : {}),
-          status: response.status,
-        })
-      }
-      if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-        await writer.write(
-          encoder.encode(
-            `event: response\ndata: ${JSON.stringify({ body: await response.text(), status: response.status })}\n\n`,
-          ),
-        )
-        return await writer.close()
-      }
-      await writer.write(
-        encoder.encode(
-          `: server-timing ${response.headers.get('server-timing') ?? ''}, ${timing}\n\n`,
-        ),
-      )
-      if (!response.body) return await writer.close()
-      writer.releaseLock()
-      await response.body.pipeTo(relay.writable)
-    })().catch(() => relay.writable.abort().catch(() => undefined))
-    return new Response(relay.readable, {
-      headers: {
-        'cache-control': 'no-store',
-        'content-type': 'text/event-stream',
-        'server-timing': `public_pre_session;dur=${options.resolving - options.started}, session_route;desc=relayed`,
-      },
+  async function deleteSession(
+    env: E,
+    target: { account: string; name: string },
+  ): Promise<boolean> {
+    await runner.evict(target.account, target.name)
+    const stub = await sessionObject(env, {
+      account: target.account,
+      bound,
+      host: 'session.internal',
+      name: target.name,
     })
-  }
-
-  async function primeTurn(request: Request, env: E): Promise<void> {
-    if (env.MODEL_PRIME_IDLE_MS === undefined) return
-    const input = (await request.json().catch(() => null)) as {
-      model?: unknown
-      payer?: unknown
-      provider?: unknown
-    } | null
-    const provider = input?.provider ?? 'claude'
-    if (provider !== 'claude' && provider !== 'codex') return
-    if (input?.payer === 'plan' || input?.payer === 'wallet') return
-    if (typeof input?.model === 'string' && workersAiModel(input.model)) return
-    const at = primed.get(provider)
-    if (
-      at !== undefined &&
-      Date.now() - at < policy(env.MODEL_PRIME_IDLE_MS, 'MODEL_PRIME_IDLE_MS')
-    )
-      return
-    primed.set(provider, Date.now())
-    await primeModel(env, provider, input?.model)
-  }
-
-  function resetAfterDelete(error: unknown): boolean {
-    return error instanceof Error && error.message === 'session deleted'
-  }
-
-  async function deleteSession(env: E, input: { account: string; name: string }): Promise<boolean> {
-    const { account, name } = input
-    const descriptor: SessionDescriptor = {
-      account_id: account,
-      session_id: '',
-      session_name: name,
-      subscription: false,
-    }
     let response: Response
     try {
-      response = await (
-        await sessionObject(env, { account, bound, name })
-      ).fetch(
-        new Request('https://session.internal/internal/delete', {
-          method: 'POST',
-          headers: { 'x-nanocode-descriptor': headerJson(descriptor) },
-        }),
+      response = await stub.fetch(
+        new Request('https://session.internal/internal/delete', { method: 'POST' }),
       )
     } catch (error) {
       if (resetAfterDelete(error)) return true
@@ -5730,10 +2055,15 @@ ${input.request_id}`
     return response.ok || response.status === 410
   }
 
-  return { AgentSession, fetch, deleteSession }
+  return { AgentSession, deleteSession, fetch }
 }
 
 export declare namespace create {
+  type Limits = Pick<
+    Contracts.AgentConfiguration,
+    'auto_compact_window_tokens' | 'max_tokens' | 'subagent_models'
+  >
+
   type Options<E extends Env> = {
     active?(account: string, grant: unknown, env: E): Promise<boolean> | boolean
     activeCacheMs?: number
@@ -5741,11 +2071,18 @@ export declare namespace create {
       request: Request,
       env: E,
     ): Promise<string | Principal | null> | string | Principal | null
+    cellInterruptChecks?: number
+    cellMemoryBytes?: number
+    cellYieldMs?: number
     chaos?: boolean
     codeMode?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
     }
+    driver?: 'object' | 'worker'
+    durableSubagents?: boolean
     egress(env: E): PrivateBinding
+    gateLog?: boolean
+    gateSnapshots?: boolean
     github?: {
       token?(
         env: E,
@@ -5755,8 +2092,8 @@ export declare namespace create {
     handInstructions?: string
     hands?: 'always' | 'attached'
     harnesses?: 'both' | 'session'
-    hedge?: Contracts.AgentConfiguration['hedge']
     headless?: boolean
+    hedge?: Contracts.AgentConfiguration['hedge']
     instructions?: string
     limits?(session: Session, env: E): Limits | undefined | Promise<Limits | undefined>
     liveDeltas?: boolean
@@ -5764,44 +2101,31 @@ export declare namespace create {
     maxConcurrentSubagents?: number
     maxResidentSubagents?: number
     mcp?: {
+      fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
       servers:
         | Contracts.McpServer[]
         | ((authority: SessionAuthority, env: E) => Contracts.McpServer[])
-      fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
       store?(env: E): Contracts.McpStore | undefined
     }
     payers?: readonly Contracts.Payer[]
     plans?: Plans.Options<E>
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
+    remoteCoordinators?: boolean
+    remoteSubagents?: boolean
     retainedTurns?: number
-    /**
-     * Whether each session opens on the gate log (default true). A gate log session keeps no
-     * event pages, so GET /sessions/<name>/events answers 503 once a cursor is older than the
-     * events this object holds in memory. Set false to keep sessions on the turn log until the
-     * gate log serves event pages. Temporary: it goes away once it does.
-     */
-    gateLog?: boolean
     rootRegion?: boolean
     streamToolInput?: boolean
     subagentBudgets?: boolean
-    cellInterruptChecks?: number
-    cellMemoryBytes?: number
-    cellYieldMs?: number
-    driver?: 'object' | 'worker'
     subagentPageLimit?: number
     subagents?: boolean
-    remoteSubagents?: boolean
-    durableSubagents?: boolean
-    gateSnapshots?: boolean
-    remoteCoordinators?: boolean
     subscription?(
       account: string,
       env: E,
       provider: Contracts.ModelProvider,
     ): Promise<boolean> | boolean
     tools?: {
-      definitions: Contracts.HostTool[]
       call(call: HostToolCall, env: E, signal: AbortSignal): Promise<unknown>
+      definitions: Contracts.HostTool[]
     }
     valueLimit?: number
     version?(env: E): string | undefined
@@ -5816,49 +2140,37 @@ export declare namespace create {
           mounts?(authority: SessionAuthority, env: E): Record<string, FileSystem.FileSystem>
           psh?: WebAssembly.Module | Promise<WebAssembly.Module>
           pythonCpuMs?: number
-          pythonUnavailable?: string
-          // python.wasm for the workspace's python3, none by default: pass nanocode-ts/python.wasm's module to opt in.
+          pythonData?(
+            env: E,
+          ): Uint8Array | ArrayBuffer | Promise<Uint8Array | ArrayBuffer | undefined>
           pythonModule?:
             | WebAssembly.Module
             | Promise<WebAssembly.Module>
             | (() => Promise<WebAssembly.Module>)
             | false
-          // Loads python.data, the image python.wasm starts from, once per isolate. Workers can't hold it in
-          // the bundle, so by default it is fetched from the static assets binding (env.ASSETS) at
-          // /nanocode-ts/python.data: copy node_modules/nanocode-ts/dist/python.data there.
-          pythonData?(
-            env: E,
-          ): Uint8Array | ArrayBuffer | Promise<Uint8Array | ArrayBuffer | undefined>
-          // Where python3 runs scripts that import polars, which python.wasm leaves out: the service
-          // binding of a python-sci Worker (PythonSci.serve, examples/python-sci), or any Python sci
-          // runner. Without it such a script fails with an error naming polars.
           pythonSci?(
             env: E,
           ):
             | Python.Sci
             | { fetch(input: string, init?: RequestInit): Promise<Response> }
             | undefined
+          pythonUnavailable?: string
         }
     workspaceTools?: Contracts.AgentConfiguration['workspace_tools']
-  }
-
-  type Limits = Pick<
-    Contracts.AgentConfiguration,
-    'auto_compact_window_tokens' | 'max_tokens' | 'subagent_models'
-  >
-
-  type Session = {
-    authority: SessionAuthority
-    provider: Contracts.ModelProvider
-    model: string | undefined
   }
 
   type ReturnType<E extends Env> = {
     AgentSession: new (
       ctx: DurableObjectState,
       env: E,
-    ) => DurableObject<E> & { fetch(request: Request): Promise<Response>; alarm(): Promise<void> }
+    ) => DurableObject<E> & AppRunner.AgentSessionStub & { alarm(): Promise<void> }
     deleteSession(env: E, options: { account: string; name: string }): Promise<boolean>
-    fetch(request: Request, env: E): Promise<Response>
+    fetch(request: Request, env: E, ctx?: ExecutionContext): Promise<Response>
+  }
+
+  type Session = {
+    authority: SessionAuthority
+    model: string | undefined
+    provider: Contracts.ModelProvider
   }
 }

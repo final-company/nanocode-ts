@@ -29,6 +29,8 @@ const out = Path.resolve(
 )
 const resume = flags.get('resume') !== '0'
 const kills = Number(flags.get('kills') ?? '0')
+const delay = Number(flags.get('delay') ?? '0')
+const cold = flags.get('cold') === '1'
 
 let storageDir = ''
 
@@ -93,6 +95,7 @@ function config(dir: string, modules: readonly string[]) {
     RECOVERY_BACKOFF_MS: '3600000',
     RECOVERY_DELAY_MS: process.env.BENCH_RECOVERY_DELAY_MS ?? '5000',
     ...(process.env.BENCH_KILL_LOG_URL ? { KILL_LOG_URL: process.env.BENCH_KILL_LOG_URL } : {}),
+    ...(delay > 0 ? { MODEL_DELAY_FIXED_MS: String(delay) } : {}),
     ...(process.env.BENCH_MODEL_DELAY_MS
       ? { MODEL_DELAY_MS: process.env.BENCH_MODEL_DELAY_MS }
       : {}),
@@ -263,6 +266,7 @@ const median = (values: number[]) => {
 const mean = (values: number[]) =>
   values.length ? values.reduce((a, b) => a + b, 0) / values.length : null
 const r3 = (value: number | null) => (value === null ? null : Math.round(value * 1000) / 1000)
+const r4 = (value: number | null) => (value === null ? null : Math.round(value * 10000) / 10000)
 const du = (dir: string) =>
   Number(execFileSync('du', ['-sb', dir], { encoding: 'utf8' }).split('\t')[0])
 
@@ -276,7 +280,7 @@ if (kills > 0) {
   await killTest(worker)
   process.exit(0)
 }
-await stats(worker)
+if (!cold) await stats(worker)
 const turns: number[] = []
 const per: Record<string, any>[] = []
 const tracer = flags.get('strace')
@@ -297,17 +301,45 @@ const tracer = flags.get('strace')
     )
   : undefined
 if (tracer) await sleep(1000)
-const io0 = io(worker.proc.pid!)
-const cpu0 = cpu(worker.proc.pid!)
-let killed = 0
-for (let k = 1; k <= N; k++) {
-  const t = await turn(worker, k)
-  turns.push(t.ms)
-  const s = await stats(worker)
-  per.push({ ...s.stats, database_bytes: s.database_bytes })
+let cpuTotal = 0
+let writeBytesTotal = 0
+let wcharTotal = 0
+let peak = 0
+if (cold) {
+  for (let k = 1; k <= N; k++) {
+    if (k > 1) {
+      await stop(worker)
+      worker = await launch(out, file, wrap)
+    }
+    const turnIo0 = io(worker.proc.pid!)
+    const turnCpu0 = cpu(worker.proc.pid!)
+    const t = await turn(worker, k)
+    turns.push(t.ms)
+    const s = await stats(worker)
+    const turnIo1 = io(worker.proc.pid!)
+    const turnCpu1 = cpu(worker.proc.pid!)
+    cpuTotal += turnCpu1 - turnCpu0
+    writeBytesTotal += turnIo1.write_bytes! - turnIo0.write_bytes!
+    wcharTotal += turnIo1.wchar! - turnIo0.wchar!
+    peak = Math.max(peak, status(worker.proc.pid!, 'VmHWM'))
+    per.push({ ...s.stats, database_bytes: s.database_bytes })
+  }
+} else {
+  const io0 = io(worker.proc.pid!)
+  const cpu0 = cpu(worker.proc.pid!)
+  for (let k = 1; k <= N; k++) {
+    const t = await turn(worker, k)
+    turns.push(t.ms)
+    const s = await stats(worker)
+    per.push({ ...s.stats, database_bytes: s.database_bytes })
+  }
+  const io1 = io(worker.proc.pid!)
+  const cpu1 = cpu(worker.proc.pid!)
+  cpuTotal = cpu1 - cpu0
+  writeBytesTotal = io1.write_bytes! - io0.write_bytes!
+  wcharTotal = io1.wchar! - io0.wchar!
+  peak = status(worker.proc.pid!, 'VmHWM')
 }
-const io1 = io(worker.proc.pid!)
-const cpu1 = cpu(worker.proc.pid!)
 let traced: Record<string, number> | undefined
 if (tracer) {
   const exited = new Promise((resolve) => tracer.once('exit', resolve))
@@ -334,11 +366,34 @@ for (const k of [1, Math.ceil(N / 2), N]) {
   const found = await report(worker, k)
   statuses.set(String(found.status), (statuses.get(String(found.status)) ?? 0) + 1)
 }
-const peak = status(worker.proc.pid!, 'VmHWM')
 const diskOpen = du(storageDir)
 const sum = (key: string) => per.reduce((total, entry) => total + (entry[key] ?? 0), 0)
 const firstTen = per.slice(0, 10)
 const lastTen = per.slice(-10)
+const cpuMsPerTurn = cpuTotal / N
+const doActiveMsPerTurn = sum('do_active_ms') / N
+const doFetchCallsPerTurn = sum('do_fetch_calls') / N
+const doRpcsPerTurn = sum('do_rpc_calls') / N
+const doAlarmRunsPerTurn = sum('do_alarm_runs') / N
+const doRequestsPerTurn = doFetchCallsPerTurn + doRpcsPerTurn + doAlarmRunsPerTurn
+const billedRowsReadPerTurn = sum('billed_rows_read') / N
+const billedRowsWrittenPerTurn = sum('billed_rows_written') / N
+const rpcTotals = new Map<string, number>()
+for (const entry of per) {
+  const breakdown = entry.do_rpc_breakdown as Record<string, number> | undefined
+  if (!breakdown) continue
+  for (const pair of Object.entries(breakdown))
+    rpcTotals.set(pair[0], (rpcTotals.get(pair[0]) ?? 0) + pair[1])
+}
+const doRpcBreakdown = Object.fromEntries([...rpcTotals].sort((a, b) => a[0].localeCompare(b[0])))
+const doDurationUsd = (doActiveMsPerTurn / 1000) * 0.128 * 12.5
+const doRequestsUsd = doRequestsPerTurn * 0.15
+const doSqlWriteUsd = billedRowsWrittenPerTurn * 1.0
+const doSqlReadUsd = billedRowsReadPerTurn * 0.001
+const workerRequestsUsd = 1 * 0.3
+const workerCpuUsd = cpuMsPerTurn * 0.02
+const totalUsd =
+  doDurationUsd + doRequestsUsd + doSqlWriteUsd + doSqlReadUsd + workerRequestsUsd + workerCpuUsd
 const result: Record<string, unknown> = {
   harness: 'nanocode-ts-do',
   backend: storageKind === 'disk' ? 'workerd-do-sqlite' : 'workerd-do-sqlite-tmpfs',
@@ -349,9 +404,11 @@ const result: Record<string, unknown> = {
       ? '+dirty'
       : ''),
   N,
+  delay_ms: delay,
+  cold,
   total_ms: r3(turns.reduce((a, b) => a + b, 0)),
   turn_ms_p50: r3(median(turns)),
-  cpu_ms_per_turn: r3((cpu1 - cpu0) / N),
+  cpu_ms_per_turn: r3(cpuMsPerTurn),
   turn_ms_first10_mean: r3(mean(turns.slice(0, 10))),
   turn_ms_last10_mean: r3(mean(turns.slice(-10))),
   sql_statements_per_turn: r3(sum('statements') / N),
@@ -362,16 +419,33 @@ const result: Record<string, unknown> = {
   syncs_per_turn: r3(sum('syncs') / N),
   rows_written_per_turn: r3(sum('rows_written') / N),
   rows_read_per_turn: r3(sum('rows_read') / N),
+  billed_rows_read_per_turn: r3(billedRowsReadPerTurn),
+  billed_rows_written_per_turn: r3(billedRowsWrittenPerTurn),
   rows_read_per_turn_first10: r3(mean(firstTen.map((e) => e.rows_read))),
   rows_read_per_turn_last10: r3(mean(lastTen.map((e) => e.rows_read))),
   bound_bytes_per_turn: r3(sum('bound_bytes') / N),
   bound_bytes_per_turn_first10: r3(mean(firstTen.map((e) => e.bound_bytes))),
   bound_bytes_per_turn_last10: r3(mean(lastTen.map((e) => e.bound_bytes))),
+  do_active_ms_per_turn: r3(doActiveMsPerTurn),
+  do_fetch_calls_per_turn: r3(doFetchCallsPerTurn),
+  do_rpcs_per_turn: r3(doRpcsPerTurn),
+  do_rpc_breakdown: doRpcBreakdown,
+  do_alarm_runs_per_turn: r3(doAlarmRunsPerTurn),
+  do_requests_per_turn: r3(doRequestsPerTurn),
+  cost_usd_per_1m_turns: {
+    do_duration_usd: r4(doDurationUsd),
+    do_requests_usd: r4(doRequestsUsd),
+    do_sql_read_usd: r4(doSqlReadUsd),
+    do_sql_write_usd: r4(doSqlWriteUsd),
+    total_usd: r4(totalUsd),
+    worker_cpu_usd: r4(workerCpuUsd),
+    worker_requests_usd: r4(workerRequestsUsd),
+  },
   db_bytes: last.database_bytes,
   disk_bytes: diskOpen,
-  write_bytes_total: io1.write_bytes! - io0.write_bytes!,
-  wchar_total: io1.wchar! - io0.wchar!,
-  write_bytes_per_turn: r3((io1.write_bytes! - io0.write_bytes!) / N),
+  write_bytes_total: writeBytesTotal,
+  wchar_total: wcharTotal,
+  write_bytes_per_turn: r3(writeBytesTotal / N),
   peak_rss_mb: r3(peak),
   model_last_messages: per.at(-1)?.model?.last_messages,
   model_requests: per.at(-1)?.model?.requests,

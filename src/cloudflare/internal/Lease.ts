@@ -1,44 +1,123 @@
 import type * as Contracts from '../../Contracts.ts'
-import type * as App from '../App.ts'
 import type * as Sql from '../Sql.ts'
 import type * as Blobs from './Blobs.ts'
 import type * as Metadata from './Metadata.ts'
 
-export type Beat = Stale | { cancels: string[]; kind: 'held'; watchers: boolean }
+export type AttachedHand = {
+  connection: string
+  hand: string
+}
 
-export type Begin = { scope: string; turn?: { descriptor: App.SessionDescriptor; input: unknown } }
+export type BeginRequest = {
+  reuse_epoch?: number | undefined
+  scope: string
+}
 
 export type Begun =
   | {
+      attached_hands?: AttachedHand[] | undefined
       epoch: number
+      has_gates?: boolean | undefined
+      has_legacy_log?: boolean | undefined
       kind: 'leased'
       metadata: Record<string, string>
-      recovery_ms: number
+      migrated?: boolean | undefined
+      migrating?: boolean | undefined
+      pending_turns?: PendingTurn[] | undefined
+      recorded?: boolean | undefined
+      session_date?: string | undefined
       session_id: string
-      turn?: Turn
+      sideband?: Sideband | undefined
       value_limit: number
-      watchers: boolean
     }
   | { kind: 'busy' }
-  | { kind: 'refused' }
 
-export type Cancelled = Cancel & { epoch: number; request_id: string }
+export type CancelRequest = {
+  request_id: string
+  scope: string
+}
 
-export type Cancel = { dequeued?: boolean; turn: Contracts.TurnView | null }
+export type CancelResult = {
+  cancelled: boolean
+  running: boolean
+}
 
-export type End = { epoch: number; outcome: 'pending' | 'settled' }
+export type DeliverEventsRequest = {
+  epoch: number
+  live?: Contracts.LoggedEvent[] | undefined
+  published?: Contracts.LoggedEvent[] | undefined
+  published_bytes?: number[] | undefined
+  scope: string
+}
 
-export type Ended = Stale | { kind: 'ended' }
+export type ExportedGate = {
+  body: Uint8Array
+  check_word: string
+  chunks: Uint8Array | null
+  seq: number
+}
 
-export type Held = { beat: number; epoch: number }
+export type ExportedGateLog = {
+  gates: ExportedGate[]
+  root: number
+  session_id: string
+  session_key: string
+  spills: ExportedSpill[]
+  templates: ExportedTemplate[]
+}
 
-export type Lived = { epoch: number; events: Contracts.LoggedEvent[] }
+export type ExportedSpill = {
+  body: Uint8Array
+  piece: number
+  seq: number
+}
 
-export type Published = Lived & { bytes: number[] }
+export type ExportedTemplate = {
+  body: Uint8Array
+  digest: Uint8Array
+}
+
+export type HandExecuteRequest = {
+  connection: string
+  epoch: number
+  id: number
+  request: Contracts.RemoteRequest
+  scope: string
+}
+
+export type HandExecuteResult =
+  | Stale
+  | { error: string; kind: 'refused' }
+  | { kind: 'result'; value: unknown }
+
+export type PendingTurn = {
+  input: string
+  request_id: string
+  scope: string
+}
+
+export type PendingSteer = {
+  created_at: number
+  id: number
+  prompt: string
+  request_id: string
+  scope: string
+}
+
+export type Sideband = {
+  cancelled: string[]
+  hand_version: number
+  pending_steers: PendingSteer[]
+  watched: boolean
+}
 
 export type Stale = { epoch: number; kind: 'stale' }
 
-export type Turn = { date?: string; descriptor: App.SessionDescriptor; opening: string }
+export type SteerRequest = {
+  prompt: string
+  request_id: string
+  scope: string
+}
 
 export const epochKey = 'runner_epoch'
 
@@ -67,26 +146,8 @@ export declare namespace bound {
   type Options = { scope: string }
 }
 
-export function check(metadata: Metadata.Metadata, options: check.Options): Stale | undefined {
-  const epoch = current(metadata)
-  return epoch === options.epoch ? undefined : { epoch, kind: 'stale' }
-}
-
-export declare namespace check {
-  type Options = { epoch: number }
-}
-
 export function current(metadata: Metadata.Metadata): number {
   return Number(metadata.get(epochKey) ?? '0')
-}
-
-export function due(held: Held, options: due.Options): number | undefined {
-  const at = held.beat + options.delay
-  return current(options.metadata) === held.epoch && options.now < at ? at : undefined
-}
-
-export declare namespace due {
-  type Options = { delay: number; metadata: Metadata.Metadata; now: number }
 }
 
 export function get(blobs: Blobs.Blobs, options: get.Options): get.ReturnType {
@@ -118,6 +179,22 @@ export declare namespace put {
   type ReturnType = Stale | { kind: 'stored' }
 }
 
+export function read(store: transaction.Store, options: read.Request): read.ReturnType {
+  return {
+    kind: 'rows',
+    rows: store.transaction(options.kind, options.operation, options.statements, 'read'),
+  }
+}
+
+export declare namespace read {
+  type Request = {
+    kind: Contracts.SqlKind
+    operation: string
+    statements: Contracts.Statement[]
+  }
+  type ReturnType = { kind: 'rows'; rows: Contracts.SqlValue[][][] }
+}
+
 export function take(metadata: Metadata.Metadata): number {
   const epoch = current(metadata) + 1
   metadata.set(epochKey, String(epoch))
@@ -131,6 +208,9 @@ export function transaction(
   return store.storage.transactionSync(() => {
     const epoch = current(options.metadata)
     if (epoch !== options.epoch) return { epoch, kind: 'stale' }
+    if (options.bind) {
+      for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
+    }
     return {
       kind: 'rows',
       rows: store.transaction(options.kind, options.operation, options.statements, options.access),
@@ -142,12 +222,18 @@ export declare namespace transaction {
   type Options = Request & { metadata: Metadata.Metadata }
   type Request = {
     access?: Contracts.SqlAccess | undefined
+    alarm_ms?: number | null | undefined
+    bind?: Record<string, string> | undefined
+    clear_pending_turn?: string | undefined
     epoch: number
     kind: Contracts.SqlKind
     operation: string
+    session_id?: string | undefined
     statements: Contracts.Statement[]
   }
-  type ReturnType = Stale | { kind: 'rows'; rows: Contracts.SqlValue[][][] }
+  type ReturnType =
+    | Stale
+    | { kind: 'rows'; rows: Contracts.SqlValue[][][]; sideband?: Sideband | undefined }
   type Store = Pick<Sql.Host, 'storage'> & {
     transaction(
       kind: Contracts.SqlKind,

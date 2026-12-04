@@ -1,7 +1,15 @@
 import type * as Contracts from '../../Contracts.ts'
 import type * as Lease from './Lease.ts'
 
+export type CommitOptions = {
+  alarm_ms?: number | null | undefined
+  bind?: Record<string, string> | undefined
+  clear_pending_turn?: string | undefined
+  session_id?: string | undefined
+}
+
 export type Host = Contracts.SqlHost & {
+  commitNext(commit: CommitOptions): void
   readonly epoch: number
   readonly sole_writer: true
   readonly value_limit: number
@@ -16,22 +24,24 @@ export type Host = Contracts.SqlHost & {
 export type Stub = {
   blobGet(request: Lease.get.Request): Promise<Lease.get.ReturnType>
   blobPut(request: Lease.put.Request): Promise<Lease.put.ReturnType>
+  sqlRead?(request: Lease.read.Request): Promise<Lease.read.ReturnType>
   sqlTransaction(request: Lease.transaction.Request): Promise<Lease.transaction.ReturnType>
 }
 
 export function blobs(
-  stub: Pick<Stub, 'blobGet' | 'blobPut'>,
+  stub: Pick<Stub, 'blobGet' | 'blobPut'> | (() => Pick<Stub, 'blobGet' | 'blobPut'>),
   options: blobs.Options,
 ): Contracts.BlobHost {
+  const current = typeof stub === 'function' ? stub : () => stub
   return {
     async get(key: string): Promise<Uint8Array | null> {
-      const found = await stub.blobGet({ epoch: options.epoch, key })
+      const found = await current().blobGet({ epoch: options.epoch, key })
       if (found.kind === 'stale')
         throw new StaleLeaseError({ current: found.epoch, epoch: options.epoch })
       return found.bytes
     },
     async put(key: string, bytes: Uint8Array): Promise<void> {
-      const stored = await stub.blobPut({ bytes, epoch: options.epoch, key })
+      const stored = await current().blobPut({ bytes, epoch: options.epoch, key })
       if (stored.kind === 'stale')
         throw new StaleLeaseError({ current: stored.epoch, epoch: options.epoch })
     },
@@ -42,23 +52,76 @@ export declare namespace blobs {
   type Options = { epoch: number }
 }
 
-export function create(stub: Pick<Stub, 'sqlTransaction'>, options: create.Options): Host {
+export function create(
+  stub: Pick<Stub, 'sqlTransaction'> | (() => Pick<Stub, 'sqlTransaction'>),
+  options: create.Options,
+): Host {
   if (!Number.isSafeInteger(options.valueLimit) || options.valueLimit <= 0)
     throw new Error('the SQL value limit must be a positive integer')
 
+  const current = typeof stub === 'function' ? stub : () => stub
+  let pendingCommit: CommitOptions | undefined
+
   return {
+    commitNext(commit: CommitOptions) {
+      pendingCommit = {
+        ...(pendingCommit?.alarm_ms === undefined ? {} : { alarm_ms: pendingCommit.alarm_ms }),
+        ...(pendingCommit?.bind === undefined && commit.bind === undefined
+          ? {}
+          : { bind: { ...pendingCommit?.bind, ...commit.bind } }),
+        ...(pendingCommit?.clear_pending_turn === undefined
+          ? {}
+          : { clear_pending_turn: pendingCommit.clear_pending_turn }),
+        ...(pendingCommit?.session_id === undefined
+          ? {}
+          : { session_id: pendingCommit.session_id }),
+        ...(commit.alarm_ms === undefined ? {} : { alarm_ms: commit.alarm_ms }),
+        ...(commit.clear_pending_turn === undefined
+          ? {}
+          : { clear_pending_turn: commit.clear_pending_turn }),
+        ...(commit.session_id === undefined ? {} : { session_id: commit.session_id }),
+      }
+    },
     epoch: options.epoch,
     sole_writer: true,
     async transaction(kind, operation, statements, access) {
-      const result = await stub.sqlTransaction({
+      const writesGate =
+        access !== 'read' &&
+        statements.some(
+          (statement) =>
+            typeof statement[0] === 'string' &&
+            (statement[0].includes('INTO mws_gate') || statement[0].includes('INTO nanocode_log')),
+        )
+      const attached = access !== 'read' ? pendingCommit : undefined
+      const clearPending = writesGate ? attached?.clear_pending_turn : undefined
+      const alarmMs =
+        attached?.alarm_ms === null ? (writesGate ? null : undefined) : attached?.alarm_ms
+      const result = await current().sqlTransaction({
         ...(access === undefined ? {} : { access }),
+        ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
+        ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
+        ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
         epoch: options.epoch,
         kind,
         operation,
+        ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
         statements,
       })
       if (result.kind === 'stale')
         throw new StaleLeaseError({ current: result.epoch, epoch: options.epoch })
+      if (attached !== undefined) {
+        if (writesGate || (attached.clear_pending_turn === undefined && attached.alarm_ms !== null))
+          pendingCommit = undefined
+        else {
+          pendingCommit = {
+            ...(attached.alarm_ms === null ? { alarm_ms: null } : {}),
+            ...(attached.clear_pending_turn === undefined
+              ? {}
+              : { clear_pending_turn: attached.clear_pending_turn }),
+          }
+        }
+      }
+      if (result.sideband !== undefined) options.onSideband?.(result.sideband)
       return result.rows
     },
     value_limit: options.valueLimit,
@@ -66,7 +129,34 @@ export function create(stub: Pick<Stub, 'sqlTransaction'>, options: create.Optio
 }
 
 export declare namespace create {
-  type Options = { epoch: number; valueLimit: number }
+  type Options = {
+    epoch: number
+    onSideband?: ((sideband: Lease.Sideband) => void) | undefined
+    valueLimit: number
+  }
+}
+
+export function readOnly(
+  stub: { sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType> },
+  options: readOnly.Options,
+): Contracts.SqlHost {
+  if (!Number.isSafeInteger(options.valueLimit) || options.valueLimit <= 0)
+    throw new Error('the SQL value limit must be a positive integer')
+
+  return {
+    sole_writer: true,
+    async transaction(kind, operation, statements, access) {
+      if (access === 'write')
+        throw new Error('a read-only RemoteSql host executes no write transactions')
+      const result = await stub.sqlRead({ kind, operation, statements })
+      return result.rows
+    },
+    value_limit: options.valueLimit,
+  }
+}
+
+export declare namespace readOnly {
+  type Options = { valueLimit: number }
 }
 
 export class StaleLeaseError extends Error {

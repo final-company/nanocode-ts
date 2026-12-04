@@ -1,0 +1,775 @@
+import * as Assert from 'node:assert/strict'
+import { spawn, type ChildProcess } from 'node:child_process'
+import * as Fs from 'node:fs'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
+import type { Readable } from 'node:stream'
+import { after, before, describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { rolldown } from 'rolldown'
+import workerdModule from 'workerd'
+
+const here = Path.dirname(fileURLToPath(import.meta.url))
+const root = Path.resolve(here, '..')
+const workerd =
+  typeof workerdModule === 'string'
+    ? workerdModule
+    : (workerdModule as unknown as { default: string }).default
+const token = 'test-token'
+const authHeaders = {
+  authorization: 'Bearer ' + token,
+  'content-type': 'application/json',
+}
+
+type RunningWorkerd = {
+  base: string
+  dir: string
+  log: () => string
+  proc: ChildProcess
+}
+
+async function bundleWorker(dir: string): Promise<string[]> {
+  const build = await rolldown({
+    external: [/^cloudflare:/, /^node:/, /.wasm$/],
+    input: Path.join(here, 'cloudflare-worker-runner.worker.ts'),
+    logLevel: 'silent',
+    platform: 'neutral',
+    resolve: {
+      conditionNames: ['workerd', 'worker', 'import', 'default'],
+    },
+  })
+  const { output } = await build.generate({ format: 'esm' })
+  await build.close()
+
+  const modules: string[] = []
+  const wasmFiles = new Set<string>()
+  for (const chunk of output) {
+    if (chunk.type !== 'chunk') continue
+    Fs.writeFileSync(Path.join(dir, chunk.fileName), chunk.code)
+    const name = JSON.stringify(chunk.fileName)
+    const entry = '(name = ' + name + ', esModule = embed ' + name + ')'
+    if (chunk.isEntry) modules.unshift(entry)
+    else modules.push(entry)
+    for (const imported of [...chunk.imports, ...chunk.dynamicImports]) {
+      if (imported.endsWith('.wasm')) wasmFiles.add(imported)
+    }
+  }
+  for (const specifier of wasmFiles) {
+    if (specifier.endsWith('/python.wasm') || specifier.endsWith('/psh.wasm')) continue
+    Fs.copyFileSync(
+      Path.join(root, 'dist', Path.basename(specifier)),
+      Path.join(dir, Path.basename(specifier)),
+    )
+    modules.push(
+      '(name = ' +
+        JSON.stringify(specifier) +
+        ', wasm = embed ' +
+        JSON.stringify(Path.basename(specifier)) +
+        ')',
+    )
+  }
+  return modules
+}
+
+function writeCapnp(
+  dir: string,
+  modules: readonly string[],
+  extraVars: Record<string, string>,
+): string {
+  const storage = Path.join(dir, 'storage')
+  Fs.mkdirSync(storage, { recursive: true })
+  const vars: Record<string, string> = {
+    ACCESS_TOKEN: token,
+    EVENT_COALESCE_MS: '50',
+    EVENT_PAGE_SIZE: '128',
+    EVENT_STREAM_KEEPALIVE_MS: '5000',
+    EVENT_TAIL_BYTES: '4194304',
+    MODEL_AUTH: 'api_key',
+    MODEL_SOCKET_LINGER_MS: '30000',
+    RECOVERY_BACKOFF_MS: '3600000',
+    RECOVERY_DELAY_MS: '5000',
+    REMOTE_MAX_FRAME_BYTES: '1048576',
+    REMOTE_TIMEOUT_MS: '30000',
+    RUNTIME_MEMORY_BUDGET_BYTES: '67108864',
+    ...extraVars,
+  }
+  const file = Path.join(dir, 'config.capnp')
+  Fs.writeFileSync(
+    file,
+    [
+      'using Workerd = import "/workerd/workerd.capnp";',
+      'const config :Workerd.Config = (',
+      '  services = [',
+      '    (name = "main", worker = .worker),',
+      '    (name = "storage", disk = (path = ' + JSON.stringify(storage) + ', writable = true)),',
+      '    (name = "internet", network = (allow = ["local", "private", "public"])),',
+      '  ],',
+      '  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],',
+      ');',
+      'const worker :Workerd.Worker = (',
+      '  modules = [' + modules.join(', ') + '],',
+      '  compatibilityDate = "2026-10-16",',
+      '  bindings = [',
+      '    (name = "SESSIONS", durableObjectNamespace = "AgentSession"),',
+      '    (name = "GATE_STORE", durableObjectNamespace = "GateStoreObject"),',
+      ...Object.entries(vars).map(
+        (pair) =>
+          '    (name = ' + JSON.stringify(pair[0]) + ', text = ' + JSON.stringify(pair[1]) + '),',
+      ),
+      '  ],',
+      '  durableObjectNamespaces = [',
+      '    (className = "AgentSession", uniqueKey = "nc-wr-test-session", enableSql = true),',
+      '    (className = "GateStoreObject", uniqueKey = "nc-wr-test-gatestore", enableSql = true),',
+      '  ],',
+      '  durableObjectStorage = (localDisk = "storage"),',
+      '  globalOutbound = "internet",',
+      ');',
+      '',
+    ].join('\n'),
+  )
+  return file
+}
+
+async function startWorkerd(
+  dir: string,
+  extraVars: Record<string, string> = {},
+): Promise<RunningWorkerd> {
+  const modules = await bundleWorker(dir)
+  const file = writeCapnp(dir, modules, extraVars)
+  return launchWorkerd(dir, file)
+}
+
+async function launchWorkerd(dir: string, file: string): Promise<RunningWorkerd> {
+  const proc = spawn(workerd, ['serve', file, '--experimental', '--control-fd=3'], {
+    cwd: dir,
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+  })
+  let log = ''
+  proc.stdout!.on('data', (chunk) => (log = (log + chunk).slice(-20_000)))
+  proc.stderr!.on('data', (chunk) => (log = (log + chunk).slice(-20_000)))
+  const base = await new Promise<string>((resolve, reject) => {
+    let buf = ''
+    ;(proc.stdio[3] as Readable).on('data', (chunk) => {
+      buf += chunk
+      for (const line of buf.split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const parsed = JSON.parse(line) as { event?: string; port?: number; socket?: string }
+          if (parsed.event === 'listen' && parsed.socket === 'http' && parsed.port)
+            resolve('http://127.0.0.1:' + parsed.port)
+        } catch {}
+      }
+    })
+    proc.once('error', reject)
+    proc.once('exit', (code) => reject(new Error('workerd exited ' + code + '\n' + log)))
+  })
+  return { base, dir, log: () => log, proc }
+}
+
+async function stopWorkerd(running: RunningWorkerd): Promise<void> {
+  if (running.proc.exitCode !== null || running.proc.signalCode !== null) return
+  const exited = new Promise((resolve) => running.proc.once('exit', resolve))
+  running.proc.kill('SIGKILL')
+  await exited
+}
+
+async function postTurn(
+  base: string,
+  session: string,
+  body: Record<string, unknown>,
+  sse = true,
+): Promise<{ body: string; status: number }> {
+  const response = await fetch(base + '/sessions/' + encodeURIComponent(session) + '/turns', {
+    body: JSON.stringify({
+      claude_orchestration: 'direct',
+      model: 'claude-haiku-5-5',
+      provider: 'claude',
+      ...body,
+    }),
+    headers: sse ? { ...authHeaders, accept: 'text/event-stream' } : authHeaders,
+    method: 'POST',
+  })
+  return { body: await response.text(), status: response.status }
+}
+
+describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () => {
+  let dir: string
+  let running: RunningWorkerd
+
+  before(async () => {
+    dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-wr-'))
+    running = await startWorkerd(dir, { MODEL_DELAY_FIXED_MS: '0', SUBSCRIBED: '0' })
+  })
+
+  after(async () => {
+    await stopWorkerd(running)
+    Fs.rmSync(dir, { force: true, recursive: true })
+  })
+
+  test('DO stays asleep during delayed model calls and warm turns take 1 RPC', async () => {
+    const delayDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-delay-'))
+    const delayed = await startWorkerd(delayDir, { MODEL_DELAY_FIXED_MS: '150' })
+    try {
+      const session = 'sleep-check'
+      for (let k = 1; k <= 5; k++) {
+        const res = await postTurn(delayed.base, session, {
+          prompt: 'USE_TOOL sleep turn ' + k,
+          request_id: 's' + k,
+        })
+        Assert.equal(res.status, 200)
+        Assert.ok(!res.body.includes('event: error'), res.body)
+      }
+      const inspect = (await (
+        await fetch(delayed.base + '/test/inspect?session=' + session, { headers: authHeaders })
+      ).json()) as {
+        active_ms: number
+        rpc_breakdown: Record<string, number>
+        tables: Record<string, number>
+      }
+      const metrics = (await (
+        await fetch(delayed.base + '/sessions/' + session + '/metrics', { headers: authHeaders })
+      ).json()) as { mode: string; resident_runtimes: number }
+      const reqs = (await (
+        await fetch(delayed.base + '/test/requests?session=' + session, { headers: authHeaders })
+      ).json()) as { requests: { messages: unknown[] }[] }
+
+      Assert.equal(metrics.mode, 'worker-runner')
+      Assert.equal(metrics.resident_runtimes, 0)
+      Assert.equal(inspect.rpc_breakdown.begin, 1)
+      Assert.equal(inspect.tables.mws_gate, 5)
+      Assert.equal(inspect.tables.nanocode_log, undefined)
+      Assert.ok(
+        inspect.active_ms < 100,
+        'expected total DO active_ms across 5x300ms turns to stay < 100ms, got ' +
+          inspect.active_ms,
+      )
+      Assert.equal(reqs.requests.length, 10)
+      Assert.ok(JSON.stringify(reqs.requests.at(-1)!.messages).includes('sleep turn 1'))
+      Assert.ok(JSON.stringify(reqs.requests.at(-1)!.messages).includes('sleep turn 5'))
+    } finally {
+      await stopWorkerd(delayed)
+      Fs.rmSync(delayDir, { force: true, recursive: true })
+    }
+  })
+
+  test('Plans payer enforcement rejects unsubscribed plan payer and allows subscribed', async () => {
+    const denied = await postTurn(
+      running.base,
+      'plan-denied',
+      { payer: 'plan', prompt: 'hello plan', request_id: 'p1' },
+      false,
+    )
+    Assert.equal(denied.status, 403)
+
+    const allowed = await postTurn(
+      running.base,
+      'plan-deployment',
+      { payer: 'deployment', prompt: 'hello deployment', request_id: 'p2' },
+      true,
+    )
+    Assert.equal(allowed.status, 200)
+    Assert.ok(!allowed.body.includes('event: error'))
+
+    const subDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-sub-'))
+    const subRunning = await startWorkerd(subDir, { SUBSCRIBED: '1' })
+    try {
+      const ok = await postTurn(
+        subRunning.base,
+        'plan-ok',
+        { payer: 'plan', prompt: 'hello subscribed plan', request_id: 'p3' },
+        true,
+      )
+      Assert.equal(ok.status, 200)
+      Assert.ok(!ok.body.includes('event: error'))
+      const reqs = (await (
+        await fetch(subRunning.base + '/test/requests?session=plan-ok', { headers: authHeaders })
+      ).json()) as { requests: { subscription: boolean }[] }
+      Assert.equal(reqs.requests[0]?.subscription, true)
+    } finally {
+      await stopWorkerd(subRunning)
+      Fs.rmSync(subDir, { force: true, recursive: true })
+    }
+  })
+
+  test('Watchers, events pages, hands token + listing, and workspace /files work end-to-end', async () => {
+    const session = 'parity-session'
+    const t1 = await postTurn(running.base, session, { prompt: 'parity one', request_id: 'par1' })
+    Assert.equal(t1.status, 200)
+
+    const inspectUnwatched = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { rpc_breakdown: Record<string, number> }
+    Assert.equal(inspectUnwatched.rpc_breakdown.deliverEvents, undefined)
+
+    const pageRes = await fetch(
+      running.base + '/sessions/' + session + '/events?after=0&limit=50',
+      {
+        headers: authHeaders,
+      },
+    )
+    Assert.equal(pageRes.status, 200)
+    const page = (await pageRes.json()) as { events: unknown[] }
+    Assert.ok(page.events.length > 0)
+
+    const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(mintRes.status, 200)
+    const minted = (await mintRes.json()) as { token: string }
+    Assert.ok(minted.token.startsWith('nch_'))
+
+    const handsRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+    })
+    Assert.equal(handsRes.status, 200)
+    const hands = (await handsRes.json()) as { hands: unknown[]; tools_only: boolean }
+    Assert.deepEqual(hands.hands, [])
+    Assert.equal(hands.tools_only, true)
+
+    const uploadRes = await fetch(
+      running.base + '/sessions/' + session + '/files?name=note.txt&replace=1',
+      {
+        body: 'hello remote workspace',
+        headers: { authorization: 'Bearer ' + token },
+        method: 'POST',
+      },
+    )
+    Assert.equal(uploadRes.status, 200)
+
+    const downloadRes = await fetch(
+      running.base + '/sessions/' + session + '/files/workspace/uploads/note.txt',
+      { headers: { authorization: 'Bearer ' + token } },
+    )
+    Assert.equal(downloadRes.status, 200)
+    Assert.equal(await downloadRes.text(), 'hello remote workspace')
+  })
+
+  test('Pending steer persists across Worker turns and cancel marks cancellation cleanly', async () => {
+    const session = 'steer-cancel'
+    const t1 = await postTurn(running.base, session, { prompt: 'initial turn', request_id: 'sc1' })
+    Assert.equal(t1.status, 200)
+
+    const steered = (await (
+      await fetch(running.base + '/test/enqueue-steer', {
+        body: JSON.stringify({ prompt: 'follow up steer', request_id: 'steer1', session }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+    ).json()) as { accepted: boolean }
+    Assert.equal(steered.accepted, true)
+
+    const t2 = await postTurn(running.base, session, { prompt: 'second turn', request_id: 'sc2' })
+    Assert.equal(t2.status, 200)
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const serialized = JSON.stringify(reqs.requests.map((entry) => entry.messages))
+    Assert.ok(serialized.includes('follow up steer'), 'expected pending steer to be drained')
+
+    const cancelRes = await fetch(
+      running.base + '/sessions/' + session + '/turns/sc-nonexistent/cancel',
+      { headers: authHeaders, method: 'POST' },
+    )
+    Assert.ok(cancelRes.status === 200 || cancelRes.status === 202)
+  })
+
+  test('Legacy nanocode_log migrates one-shot to mws_gate and crash-retry is idempotent', async () => {
+    const session = 'legacy-migrate'
+    const seeded = await fetch(running.base + '/test/seed-legacy', {
+      body: JSON.stringify({
+        prompts: ['legacy prompt 1', 'legacy prompt 2'],
+        session,
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(seeded.status, 200)
+    const seededJson = (await seeded.json()) as { ok: boolean }
+    Assert.equal(seededJson.ok, true)
+
+    const beforeMig = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { tables: Record<string, number> }
+    Assert.ok((beforeMig.tables.nanocode_log ?? 0) > 0)
+    Assert.equal(beforeMig.tables.nanocode_gatelog_migrated, undefined)
+
+    const t3 = await postTurn(running.base, session, {
+      prompt: 'post-migration prompt 3',
+      request_id: 'leg3',
+    })
+    Assert.equal(t3.status, 200)
+    Assert.ok(!t3.body.includes('event: error'), t3.body)
+
+    const afterMig = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
+    Assert.ok((afterMig.tables.nanocode_gatelog_migrated ?? 0) >= 1)
+    Assert.ok((afterMig.tables.mws_gate ?? 0) >= 1)
+    Assert.equal(afterMig.metadata.migrating_to_gatelog, undefined)
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
+    Assert.ok(lastMessages.includes('legacy prompt 1'))
+    Assert.ok(lastMessages.includes('legacy prompt 2'))
+    Assert.ok(lastMessages.includes('post-migration prompt 3'))
+  })
+
+  test('Crash-interrupted migration cleans partial mws_gate rows and retries cleanly', async () => {
+    const session = 'crash-retry-mig'
+    const seeded = await fetch(running.base + '/test/seed-legacy', {
+      body: JSON.stringify({
+        prompts: ['before crash prompt 1'],
+        session,
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(seeded.status, 200)
+
+    await fetch(running.base + '/test/exec', {
+      body: JSON.stringify({
+        session,
+        statements: [
+          [
+            'CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)',
+          ],
+          ["INSERT INTO mws_gate (id, body, chunks) VALUES (999999, X'0102030405060708', NULL)"],
+          [
+            "INSERT INTO metadata (key, value) VALUES ('migrating_to_gatelog', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+          ],
+        ],
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+
+    const restartDir = Path.join(dir, 'config.capnp')
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, restartDir)
+
+    const t2 = await postTurn(running.base, session, {
+      prompt: 'after crash retry prompt 2',
+      request_id: 'cr2',
+    })
+    Assert.equal(t2.status, 200)
+    Assert.ok(!t2.body.includes('event: error'), t2.body)
+
+    const afterRetry = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
+    Assert.ok((afterRetry.tables.nanocode_gatelog_migrated ?? 0) >= 1)
+    Assert.equal(afterRetry.metadata.migrating_to_gatelog, undefined)
+  })
+
+  test('Mid-turn unfinished legacy turn and pending steer resume cleanly before migration', async () => {
+    const session = 'mid-turn-mig'
+    const seeded = await fetch(running.base + '/test/seed-legacy', {
+      body: JSON.stringify({
+        prompts: ['completed legacy 1'],
+        session,
+        unfinished_prompt: 'unfinished legacy mid-turn',
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(seeded.status, 200)
+
+    const steered = (await (
+      await fetch(running.base + '/test/enqueue-steer', {
+        body: JSON.stringify({
+          prompt: 'pending steer during legacy crash',
+          request_id: 'steer-mig-1',
+          session,
+        }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+    ).json()) as { accepted: boolean }
+    Assert.equal(steered.accepted, true)
+
+    const restartFile = Path.join(dir, 'config.capnp')
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, restartFile)
+
+    const nextTurn = await postTurn(running.base, session, {
+      prompt: 'post-resume migrated turn',
+      request_id: 'mig-final',
+    })
+    Assert.equal(nextTurn.status, 200)
+    Assert.ok(!nextTurn.body.includes('event: error'), nextTurn.body)
+
+    const inspected = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
+    Assert.ok((inspected.tables.nanocode_gatelog_migrated ?? 0) >= 1)
+    Assert.ok((inspected.tables.mws_gate ?? 0) >= 1)
+    Assert.equal(inspected.metadata.migrating_to_gatelog, undefined)
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
+    Assert.ok(lastMessages.includes('completed legacy 1'))
+    Assert.ok(lastMessages.includes('unfinished legacy mid-turn'))
+    Assert.ok(lastMessages.includes('pending steer during legacy crash'))
+    Assert.ok(lastMessages.includes('post-resume migrated turn'))
+  })
+
+  test('Unmigratable referred-ModelOut legacy session falls back cleanly without data loss', async () => {
+    const session = 'referred-fallback'
+    const r1 = await fetch(running.base + '/test/legacy-turn?session=' + session, {
+      body: JSON.stringify({
+        claude_orchestration: 'direct',
+        model: 'claude-haiku-5-5',
+        prompt: 'referred legacy prompt 1',
+        provider: 'claude',
+        request_id: 'ref1',
+      }),
+      headers: { ...authHeaders, accept: 'text/event-stream' },
+      method: 'POST',
+    })
+    Assert.equal(r1.status, 200)
+    await r1.text()
+
+    const restartFile = Path.join(dir, 'config.capnp')
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, restartFile)
+
+    const r2 = await postTurn(running.base, session, {
+      prompt: 'fallback continuation prompt 2',
+      request_id: 'ref2',
+    })
+    Assert.equal(r2.status, 200)
+    Assert.ok(!r2.body.includes('event: error'), r2.body)
+
+    const inspected = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
+    Assert.equal(inspected.metadata.migrating_to_gatelog, undefined)
+    Assert.equal(inspected.tables.nanocode_gatelog_migrated, undefined)
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
+    Assert.ok(lastMessages.includes('referred legacy prompt 1'))
+    Assert.ok(lastMessages.includes('fallback continuation prompt 2'))
+  })
+
+  test('WebSocket watcher receives published events and WebSocket hand attaches to session', async () => {
+    const session = 'ws-parity'
+    const wsBase = running.base.replace(/^http:/, 'ws:')
+    const watcher = new WebSocket(wsBase + '/sessions/' + session + '/socket', ['bearer', token])
+    const received: string[] = []
+    await new Promise<void>((resolve, reject) => {
+      watcher.addEventListener('open', () => resolve(), { once: true })
+      watcher.addEventListener('error', (event) => reject(event), { once: true })
+    })
+    watcher.addEventListener('message', (event) => {
+      if (typeof event.data === 'string') received.push(event.data)
+    })
+
+    const t1 = await postTurn(running.base, session, {
+      prompt: 'watched turn 1',
+      request_id: 'ws1',
+    })
+    Assert.equal(t1.status, 200)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    watcher.close()
+
+    const inspectWatched = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { rpc_breakdown: Record<string, number> }
+    Assert.ok((inspectWatched.rpc_breakdown.deliverEvents ?? 0) >= 1)
+    Assert.ok(received.length > 0, 'expected WebSocket watcher to receive events')
+
+    const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(mintRes.status, 200)
+    const minted = (await mintRes.json()) as { token: string }
+
+    const handWs = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
+      'bearer',
+      minted.token,
+    ])
+    await new Promise<void>((resolve, reject) => {
+      handWs.addEventListener('open', () => resolve(), { once: true })
+      handWs.addEventListener('error', (event) => reject(event), { once: true })
+    })
+    handWs.send(
+      JSON.stringify({
+        capabilities: [],
+        definitions: [],
+        name: 'devbox',
+        protocol_version: 1,
+        tools_only: true,
+        type: 'ready',
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    const handsRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+    })
+    Assert.equal(handsRes.status, 200)
+    const hands = (await handsRes.json()) as { hands: { name: string }[] }
+    Assert.ok(
+      hands.hands.some((entry) => entry.name === 'devbox'),
+      'expected attached hand devbox in ' + JSON.stringify(hands),
+    )
+    handWs.close()
+  })
+
+  test('bce3756 split-brain session is preserved intact by WorkerRunner and SessionMigration', async () => {
+    const session = 'bce3756-split'
+    const seeded = await fetch(running.base + '/test/seed-legacy', {
+      body: JSON.stringify({
+        prompts: ['pre-switch turn 1'],
+        session,
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(seeded.status, 200)
+
+    const tWindow = await postTurn(running.base, session, {
+      prompt: 'bce3756-window turn 2',
+      request_id: 'sb2',
+    })
+    Assert.equal(tWindow.status, 200)
+    Assert.ok(!tWindow.body.includes('event: error'), tWindow.body)
+
+    await fetch(running.base + '/test/exec', {
+      body: JSON.stringify({
+        session,
+        statements: [['DROP TABLE IF EXISTS nanocode_gatelog_migrated']],
+      }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+
+    const restartFile = Path.join(dir, 'config.capnp')
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, restartFile)
+
+    const gsCheck = (await (
+      await fetch(running.base + '/test/migrate-gatestore', {
+        body: JSON.stringify({ session }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+    ).json()) as { first: { status: string } }
+    Assert.equal(gsCheck.first.status, 'split_brain_preserved')
+
+    const t2 = await postTurn(running.base, session, {
+      prompt: 'post-repair turn 3',
+      request_id: 'sb3',
+    })
+    Assert.equal(t2.status, 200)
+    Assert.ok(!t2.body.includes('event: error'), t2.body)
+
+    const inspected = (await (
+      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
+    ).json()) as { tables: Record<string, number> }
+    Assert.ok((inspected.tables.mws_gate_bce3756 ?? 0) >= 1)
+    Assert.ok((inspected.tables.mws_gate ?? 0) >= 2)
+    Assert.ok((inspected.tables.nanocode_gatelog_migrated ?? 0) >= 1)
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
+    Assert.ok(lastMessages.includes('pre-switch turn 1'))
+    Assert.ok(lastMessages.includes('bce3756-window turn 2'))
+    Assert.ok(lastMessages.includes('post-repair turn 3'))
+
+    const eventsRes = await fetch(
+      running.base + '/sessions/' + session + '/events?after=0&limit=100',
+      { headers: authHeaders },
+    )
+    Assert.equal(eventsRes.status, 200)
+    const events = (await eventsRes.json()) as { events: unknown[] }
+    Assert.ok(events.events.length > 0)
+  })
+
+  test('AgentSession -> GateStore migration is one-shot, idempotent, and preserves full context', async () => {
+    const session = 'gatestore-mig'
+    for (let k = 1; k <= 3; k++) {
+      const res = await postTurn(running.base, session, {
+        prompt: 'session turn ' + k,
+        request_id: 'gs' + k,
+      })
+      Assert.equal(res.status, 200)
+      Assert.ok(!res.body.includes('event: error'), res.body)
+    }
+
+    const migrated = (await (
+      await fetch(running.base + '/test/migrate-gatestore', {
+        body: JSON.stringify({
+          continue_prompt: 'gatestore turn 4',
+          continue_request_id: 'gs4',
+          session,
+        }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+    ).json()) as {
+      continued: { status?: string } | null
+      first: { gates?: number; status: string }
+      second: { status: string }
+    }
+
+    Assert.equal(migrated.first.status, 'migrated')
+    Assert.equal(migrated.first.gates, 3)
+    Assert.equal(migrated.second.status, 'already_migrated')
+    Assert.equal(migrated.continued?.status, 'completed')
+
+    const reqs = (await (
+      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+    ).json()) as { requests: { messages: unknown[] }[] }
+    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
+    Assert.ok(lastMessages.includes('session turn 1'))
+    Assert.ok(lastMessages.includes('session turn 2'))
+    Assert.ok(lastMessages.includes('session turn 3'))
+    Assert.ok(lastMessages.includes('gatestore turn 4'))
+  })
+
+  test('Lease fencing rejects every stale RPC when two runners race', async () => {
+    const fenced = (await (
+      await fetch(running.base + '/test/fence', {
+        body: JSON.stringify({ session: 'fence-race' }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+    ).json()) as {
+      epoch_a: number
+      epoch_b: number
+      remote_sql_threw_stale: boolean
+      stale_blob_get: string
+      stale_blob_put: string
+      stale_deliver: string
+      stale_export: string
+      stale_mark: string
+      stale_sql: string
+      valid_blob_bytes: number[] | null
+      valid_blob_put: string
+    }
+
+    Assert.ok(fenced.epoch_b > fenced.epoch_a)
+    Assert.equal(fenced.stale_sql, 'stale')
+    Assert.equal(fenced.stale_blob_put, 'stale')
+    Assert.equal(fenced.stale_blob_get, 'stale')
+    Assert.equal(fenced.stale_deliver, 'stale')
+    Assert.equal(fenced.stale_export, 'stale')
+    Assert.equal(fenced.stale_mark, 'stale')
+    Assert.equal(fenced.remote_sql_threw_stale, true)
+    Assert.equal(fenced.valid_blob_put, 'stored')
+    Assert.deepEqual(fenced.valid_blob_bytes, [4, 5, 6])
+  })
+})

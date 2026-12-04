@@ -33,6 +33,12 @@ const sqlText = {
     'SELECT CAST(seq AS TEXT), chunks FROM mws_gate WHERE session = CAST(?1 AS INTEGER) AND seq IN (SELECT value FROM json_each(?2)) AND chunks IS NOT NULL ORDER BY seq',
   counts:
     'SELECT (SELECT count(*) FROM mws_head), (SELECT count(*) FROM mws_gate), (SELECT count(*) FROM mws_template WHERE substr(digest, 1, length(?1)) = ?1), (SELECT count(*) FROM mws_template)',
+  importGate:
+    'INSERT OR IGNORE INTO mws_gate (session, seq, check_word, body, chunks) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, ?5)',
+  importHead:
+    'INSERT OR IGNORE INTO mws_head (session, epoch, root, id) VALUES (CAST(?1 AS INTEGER), 1, CAST(?2 AS INTEGER), ?3)',
+  importSpill:
+    'INSERT OR IGNORE INTO mws_spill (session, seq, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)',
   insertGate:
     'INSERT INTO mws_gate (session, seq, check_word, body, chunks) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, ?5)',
   insertHead:
@@ -54,6 +60,32 @@ const sqlText = {
   upsertTemplate:
     'INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body',
 } as const
+
+export type ImportedSession = {
+  check: bigint | null
+  head: Contracts.GateHead
+  imported: boolean
+}
+
+export type ImportSession = {
+  gates: readonly {
+    body: Uint8Array
+    check_word: string
+    chunks: Uint8Array | null
+    seq: number
+  }[]
+  root: number
+  session: Contracts.GateSession
+  spills: readonly {
+    body: Uint8Array
+    piece: number
+    seq: number
+  }[]
+  templates: readonly {
+    body: Uint8Array
+    digest: Uint8Array
+  }[]
+}
 
 export type LiveAfter = {
   after: number
@@ -85,6 +117,7 @@ export type Stats = {
 
 export type Client = Contracts.GateShard & {
   destroy(): void | Promise<void>
+  importSession(request: ImportSession): ImportedSession | Promise<ImportedSession>
   liveAfter(request: LiveAfter): Contracts.GateLive | Promise<Contracts.GateLive>
   open(session: Contracts.GateSession): Opened | Promise<Opened>
   putSnapshot(request: PutSnapshot): boolean | Promise<boolean>
@@ -364,6 +397,65 @@ export function create(options: create.Options = {}): create.ReturnType {
       this.#rpcCalls = 0
       this.#awakeMs = 0
       await this.ctx.storage.deleteAll()
+    }
+
+    importSession(request: ImportSession): ImportedSession {
+      return this.#metered(() =>
+        this.ctx.storage.transactionSync((): ImportedSession => {
+          const key = checked(request.session)
+          this.#ensureCore()
+          const existing = this.#head(key)
+          if (existing && existing.id !== request.session.id) throw collides(request.session)
+
+          const targetLast =
+            request.gates.length === 0 ? 0 : request.gates[request.gates.length - 1]!.seq
+          if (existing && existing.last >= targetLast && targetLast > 0)
+            return { check: existing.check, head: gateHead(existing), imported: false }
+
+          this.ctx.storage.sql.exec(
+            sqlText.importHead,
+            signed(key),
+            String(request.root),
+            request.session.id,
+          )
+          if (existing && request.root > existing.root)
+            this.ctx.storage.sql.exec(sqlText.updateRoot, signed(key), String(request.root))
+          for (const gate of request.gates) {
+            this.ctx.storage.sql.exec(
+              sqlText.importGate,
+              signed(key),
+              String(gate.seq),
+              gate.check_word,
+              blob(gate.body),
+              gate.chunks === null ? null : blob(gate.chunks),
+            )
+          }
+          if (request.spills.length > 0) {
+            if (!this.#hasSpill) {
+              this.ctx.storage.sql.exec(spillSchema)
+              this.#hasSpill = true
+            }
+            for (const spill of request.spills) {
+              this.ctx.storage.sql.exec(
+                sqlText.importSpill,
+                signed(key),
+                String(spill.seq),
+                String(spill.piece),
+                blob(spill.body),
+              )
+            }
+          }
+          for (const template of request.templates) {
+            const statement =
+              hasPrefix(template.digest, snapshotPrefix) || hasPrefix(template.digest, cellsPrefix)
+                ? sqlText.upsertTemplate
+                : sqlText.putTemplate
+            this.ctx.storage.sql.exec(statement, blob(template.digest), blob(template.body))
+          }
+          const after = this.#head(key)!
+          return { check: after.check, head: gateHead(after), imported: true }
+        }),
+      )
     }
 
     live(session: Contracts.GateSession): Contracts.GateLive {
