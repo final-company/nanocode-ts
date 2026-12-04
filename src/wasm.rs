@@ -2517,35 +2517,22 @@ async fn migrate_onelog(
         log::{AtRisk, Codec, ThinkingRetention},
         migrate,
     };
-    use nanocode_durability_core::{Fact, Marker, StoredFact};
+    use nanocode_durability_core::{Fact, Marker};
+    use nanocode_turnlog::legacy_read;
 
     let migrated = store::log_migrated().await.map_err(text)?;
-    let host: Arc<dyn nanocode_turnlog::LogHost> =
-        Arc::new(nanocode_turnlog::SqlLog::new(Arc::new(store::WorkerStore::log()), &migrated));
-    let adoption = nanocode_turnlog::adopt::read_all(
-        &host,
-        scope.as_deref().unwrap_or(&session_id),
-        nanocode_turnlog::adopt::Reading::Below(u64::MAX),
-    )
-    .await
-    .map_err(text)?;
-    let (facts, source_inputs, source_statuses): (Vec<_>, u64, u64) =
-        adoption
-            .facts_from(
-                0,
-                (Vec::<(u64, StoredFact)>::new(), 0u64, 0u64),
-                |(facts, inputs, statuses), seq, _state, fact| {
-                    if matches!(fact, Fact::Input(_)) {
-                        *inputs += 1;
-                    }
-                    if matches!(fact, Fact::Marker(Marker::Status { .. })) {
-                        *statuses += 1;
-                    }
-                    facts.push((seq, fact.clone()));
-                },
-            )
+    let host: Arc<dyn legacy_read::LogHost> = Arc::new(legacy_read::SqlLog::new(
+        Arc::new(store::WorkerStore::log()),
+        &migrated,
+    ));
+    let (facts, blobs) =
+        legacy_read::migration_facts(host, scope.as_deref().unwrap_or(&session_id))
             .await
             .map_err(text)?;
+    let source_statuses = facts
+        .iter()
+        .filter(|(_, fact)| matches!(fact, Fact::Marker(Marker::Status { .. })))
+        .count() as u64;
     if facts.is_empty() {
         return Ok(json!({"migrated": false, "reason": "no facts"}));
     }
@@ -2574,25 +2561,12 @@ async fn migrate_onelog(
         turns
     };
     let tools_list = migrate::tool_names(&facts);
-    let digests: Vec<_> = {
-        let mut digests = Vec::new();
-        for (_, fact) in &facts {
-            if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
-                digests.push(*digest);
-            }
-            for d in nanocode_durability_core::referenced(std::iter::once(fact)) {
-                if !digests.contains(&d) {
-                    digests.push(d);
-                }
-            }
-        }
-        digests
-    };
-    let blobs = if digests.is_empty() {
-        std::collections::BTreeMap::new()
-    } else {
-        adoption.blobs(&digests).await.map_err(text)?
-    };
+    if let Some(digest) = nanocode_durability_core::referenced(facts.iter().map(|(_, fact)| fact))
+        .into_iter()
+        .find(|digest| !blobs.contains_key(digest))
+    {
+        return Err(nanocode_durability_core::FoldError::MissingBlob { digest }.to_string());
+    }
     let gate_store = gates::store().await.map_err(text)?;
     let effects = gates::CODE_MODE_TOOLS
         .iter()
