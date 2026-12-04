@@ -198,7 +198,6 @@ type WarmSession<E extends App.Env> = {
   handVersion: number
   lastUsedAt: number
   metadata: Record<string, string>
-  pendingTurns: Lease.PendingTurn[]
   recorded: boolean
   ref: RunnerRef<E>
   remoteSql: RemoteSql.Host
@@ -1155,7 +1154,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         prompt: parsed.prompt,
         request_id: queued.request_id,
       })
-      remoteSql.commitNext({ alarm_ms: null, clear_pending_turn: queued.request_id })
+      remoteSql.commitNext({ clear_pending_turn: queued.request_id })
       await driveToCompletion({
         activeKey: queuedOptions.activeKey,
         descriptor: ref.descriptor,
@@ -1432,6 +1431,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing.ref.env = env
       existing.ref.stub = stub
       if (begun.sideband) applySideband(existing.ref, begun.sideband)
+      if (begun.pending_turns?.length)
+        await runQueued({
+          activeKey: key,
+          queued: begun.pending_turns,
+          ref: existing.ref,
+          remoteSql: existing.remoteSql,
+          runtime: existing.runtime,
+          scope,
+          sessionId: existing.sessionId,
+        })
       existing.lastUsedAt = Date.now()
       return { session: existing }
     }
@@ -1525,21 +1534,25 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           throw error
         })
       }
-      if (legacy.mode === 'remerge') {
-        const queued = (await stub.readMeta({ scope })).pending_turns
-        await runQueued({
-          activeKey: key,
-          queued,
-          ref,
-          remoteSql,
-          runtime,
-          scope,
-          sessionId: begun.session_id,
-        }).catch(async (error: unknown) => {
-          await runtime.dispose().catch(() => undefined)
-          throw error
-        })
-      }
+    }
+
+    const queued =
+      legacy.mode === 'remerge'
+        ? (await stub.readMeta({ scope })).pending_turns
+        : (begun.pending_turns ?? [])
+    if (queued.length > 0) {
+      await runQueued({
+        activeKey: key,
+        queued,
+        ref,
+        remoteSql,
+        runtime,
+        scope,
+        sessionId: begun.session_id,
+      }).catch(async (error: unknown) => {
+        await runtime.dispose().catch(() => undefined)
+        throw error
+      })
     }
 
     const nextMeta: Record<string, string> = {
@@ -1566,7 +1579,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       handVersion: ref.handVersion,
       lastUsedAt: Date.now(),
       metadata: nextMeta,
-      pendingTurns: [...(begun.pending_turns ?? [])],
       recorded: begun.recorded ?? false,
       ref,
       remoteSql,
@@ -2004,28 +2016,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
       if (acquired.error || !acquired.session) return 'done'
       const session = acquired.session
-      const queuedInputs = session.pendingTurns.splice(0)
-      for (const queued of queuedInputs) {
-        const existing = await session.runtime.turn(scope, queued.request_id).catch(() => null)
-        if (existing && !unfinishedStatuses.has(existing.report.status)) {
-          session.remoteSql.commitNext({ clear_pending_turn: queued.request_id })
-          continue
-        }
-        let parsed: Record<string, unknown> = {}
-        try {
-          parsed = JSON.parse(queued.input) as Record<string, unknown>
-        } catch {}
-        const prompt = typeof parsed.prompt === 'string' ? parsed.prompt : ''
-        if (prompt) {
-          await session.runtime.submit(scope, {
-            ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
-            metadata: session.ref.descriptor,
-            prompt,
-            request_id: queued.request_id,
-          })
-          session.remoteSql.commitNext({ clear_pending_turn: queued.request_id })
-        }
-      }
       const pending = await session.runtime.pending(scope).catch(() => [])
       if (pending.length === 0 && session.ref.pendingSteers.length === 0) {
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)

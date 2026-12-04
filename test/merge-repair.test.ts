@@ -869,6 +869,28 @@ describe('merge repair', () => {
     host.close()
   })
 
+  test('a turn log turn queued while another turn ran migrates after that turn', async () => {
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    Legacy.load(host, 'queued-turn')
+    const cap = capturingDispatch()
+    const runtime = await AgentRuntime.instantiate(module, host, {
+      log_migrate_unfinished: true,
+      log_retained_turns: 16,
+      published() {},
+    })
+    await runtime.open(openConfig(), { dispatch: cap.dispatch })
+    for (const id of ['t2', 't3'])
+      assert.equal((await runtime.turn(scope, id))?.report.status, 'completed')
+    await doTurns(runtime, 1, 4)
+    assertValidConversation(
+      cap.requests.at(-1)!.messages,
+      ['hello 0', 'hello 1', 'hello 2', 'hello 3', 'hello 4'],
+      'queued',
+    )
+    await runtime.dispose()
+    host.close()
+  })
+
   test('a re-merge moves an unfinished turn log turn after the gate log turns that ran after it', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
     Legacy.load(host, 'stranded')

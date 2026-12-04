@@ -3004,6 +3004,70 @@ fn stranded(
 }
 
 #[cfg(feature = "full")]
+fn causal_results(
+    facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
+) -> Vec<(u64, nanocode_durability_core::StoredFact)> {
+    use nanocode_durability_core::{BlockRef, Fact, IntentTarget};
+
+    let outputs: Vec<u64> = facts
+        .iter()
+        .filter(|(_, fact)| matches!(fact, Fact::ModelOut(_)))
+        .map(|(seq, _)| *seq)
+        .collect();
+    let answers = |fact: &nanocode_durability_core::StoredFact| match fact {
+        Fact::Intent(intent) => match &intent.target {
+            IntentTarget::ToolUse(BlockRef { model_out, .. }) if outputs.contains(model_out) => {
+                Some(*model_out)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (rounds, rest): (Vec<_>, Vec<_>) = facts
+        .into_iter()
+        .partition(|(_, fact)| answers(fact).is_some());
+    let called: Vec<String> = rounds
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Intent(intent) => Some(intent.call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let (mut results, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(
+        |(_, fact)| matches!(fact, Fact::EffectResult(result) if called.contains(&result.call_id)),
+    );
+    let mut ordered = Vec::with_capacity(rest.len() + rounds.len() + results.len());
+    for (seq, fact) in rest {
+        let output = matches!(fact, Fact::ModelOut(_)).then_some(seq);
+        ordered.push((seq, fact));
+        let Some(output) = output else {
+            continue;
+        };
+        for intent in rounds
+            .iter()
+            .filter(|(_, fact)| answers(fact) == Some(output))
+        {
+            ordered.push(intent.clone());
+        }
+        for (_, fact) in rounds
+            .iter()
+            .filter(|(_, fact)| answers(fact) == Some(output))
+        {
+            let Fact::Intent(intent) = fact else {
+                continue;
+            };
+            let (own, other): (Vec<_>, Vec<_>) = std::mem::take(&mut results).into_iter().partition(
+                |(_, fact)| matches!(fact, Fact::EffectResult(result) if result.call_id == intent.call_id),
+            );
+            results = other;
+            ordered.extend(own);
+        }
+    }
+    ordered.extend(results);
+    ordered
+}
+
+#[cfg(feature = "full")]
 fn unknown_outcomes(
     facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
     effects: &nanocode_turnlog::Effects,
@@ -3450,7 +3514,7 @@ async fn migrate_onelog(
                 }
             }
         }
-        let log_facts = harness_facts(inline_blobs(raw_facts, &raw_blobs)?)?;
+        let log_facts = harness_facts(causal_results(inline_blobs(raw_facts, &raw_blobs)?))?;
 
         let sql = store::WorkerStore::log();
         let has_root = sql
@@ -3619,7 +3683,15 @@ async fn migrate_onelog(
         }
         (merged, BTreeMap::new())
     } else {
-        (harness_facts(raw_facts)?, raw_blobs)
+        let ordered = harness_facts(causal_results(inline_blobs(raw_facts, &raw_blobs)?))?;
+        let (preamble, turns) = group_turns(ordered, &BTreeMap::new());
+        let facts = preamble
+            .into_iter()
+            .chain(turns.into_iter().flat_map(|chunk| chunk.facts))
+            .enumerate()
+            .map(|(index, fact)| (index as u64 + 1, fact))
+            .collect();
+        (facts, BTreeMap::new())
     };
     let facts = unknown_outcomes(facts, &effects)?;
     let source_statuses = facts

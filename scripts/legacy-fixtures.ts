@@ -546,7 +546,48 @@ async function strandedChains() {
   await phase(host, { config, dispatch: text(4), gateLog: true, scope: 's', ...hello(4, 1) })
   const stranded = dump(host, { sessionId: nodeSession })
 
-  return { stranded, 'turn-log-in-flight': turnLogInFlight }
+  const queued = copy(turnLog)
+  let release!: () => void
+  let reached!: () => void
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const called = new Promise<void>((resolve) => {
+    reached = resolve
+  })
+  let step = 0
+  const runtime = await AgentRuntime.instantiate(module, queued, {
+    gate_log: false,
+    published() {},
+  })
+  await runtime.open(config, {
+    dispatch: async () =>
+      step++ === 0
+        ? claudeTool(0, 'toolu_queued', { file_path: '/queued' }, 'Read')
+        : claudeText(step, 'reply ' + (step + 1)),
+    tools: {
+      call: async () => {
+        reached()
+        await released
+        return 'read'
+      },
+    },
+  })
+  await runtime.submit('s', { metadata: {}, prompt: 'hello 2', request_id: 't2' })
+  const driving = runtime.drive('t2')
+  await called
+  await runtime.submit('s', { metadata: {}, prompt: 'hello 3', request_id: 't3' })
+  release()
+  await driving
+  for (;;) {
+    const next = (await runtime.pending('s'))[0]
+    if (!next) break
+    await runtime.drive(next.report.request_id)
+  }
+  await runtime.dispose()
+  const queuedTurn = dump(queued, { sessionId: nodeSession })
+
+  return { 'queued-turn': queuedTurn, stranded, 'turn-log-in-flight': turnLogInFlight }
 }
 
 async function workerChain() {
