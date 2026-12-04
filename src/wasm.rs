@@ -177,6 +177,13 @@ enum ClaudeOrchestration {
     Direct,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SubagentFacts {
+    Resume,
+    List,
+}
+
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CodexOrchestration {
@@ -377,6 +384,8 @@ struct Configuration {
     subagents: Option<bool>,
     #[serde(default)]
     remote_children: bool,
+    #[serde(default)]
+    subagent_facts: Option<SubagentFacts>,
     #[serde(default)]
     child_lineage: Option<nanocode::Lineage>,
     #[serde(default)]
@@ -688,6 +697,8 @@ enum Command {
         gate_log: bool,
         #[serde(default)]
         gate_shard: bool,
+        #[serde(default)]
+        gate_snapshots: bool,
         #[serde(default)]
         live: Option<bool>,
         #[serde(default)]
@@ -2270,6 +2281,20 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .await
             .map_err(|error| Opening::Failed(error.to_string()))?;
     }
+    #[cfg(not(nanocode_gates_only))]
+    let reopen = match (config.subagent_facts, &subagents, log.as_ref()) {
+        (Some(mode), Some(subagents), Log::Gates(gates)) => {
+            subagents.keep_facts(
+                &config.session_id,
+                nanocode::gates::gate_children(gates.facts()),
+            );
+            Some((subagents.clone(), matches!(mode, SubagentFacts::Resume)))
+        }
+        (Some(_), Some(_), _) => {
+            return Err(configuration("subagent_facts takes a gate log session"));
+        }
+        (Some(_) | None, _, _) => None,
+    };
     match TurnInbox::open(
         (*runtime).clone(),
         &store,
@@ -2282,6 +2307,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     {
         Ok((inbox, pump)) => {
             bridge::spawn(pump);
+            #[cfg(not(nanocode_gates_only))]
+            if let Some((subagents, resume)) = reopen {
+                subagents
+                    .reopen_facts(&config.session_id, resume)
+                    .await
+                    .map_err(|error| Opening::Failed(error.to_string()))?;
+            }
             Ok(Session {
                 activity: Cell::new(Activity::Idle),
                 executors,
@@ -3333,6 +3365,7 @@ fn execute(command: Command) -> Executed {
             blob_threshold,
             gate_log,
             gate_shard,
+            gate_snapshots,
             live,
             memory_budget,
             model_boundaries,
@@ -3352,6 +3385,7 @@ fn execute(command: Command) -> Executed {
             gates::configure_pins(model_boundaries);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
+            gates::configure_snapshots(gate_snapshots);
             store::configure_pg(gate_log && !gate_shard && !sole_writer);
             events::configure(live.unwrap_or(true), published.unwrap_or(true));
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));

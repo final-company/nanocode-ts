@@ -182,6 +182,9 @@ export function config<E extends App.Env>(
         ? {}
         : { subagents: descriptor.subagents ?? app.subagents }),
     ...(app.remoteSubagents && !child ? { remote_children: true } : {}),
+    ...(app.durableSubagents && !app.remoteSubagents && !child
+      ? { subagent_facts: 'resume' as const }
+      : {}),
     ...(app.rootRegion ? { root_region: true } : {}),
     ...(app.hedge ? { hedge: app.hedge } : {}),
     ...(app.maxResidentSubagents === undefined

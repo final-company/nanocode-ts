@@ -2540,6 +2540,7 @@ async function configure(
     options.log_at_risk !== undefined ||
     options.log_model_boundaries !== undefined ||
     options.gate_shard !== undefined ||
+    options.gate_snapshots !== undefined ||
     options.live === undefined ||
     options.log_restarts !== undefined ||
     options.log_retained_turns !== undefined ||
@@ -2556,6 +2557,7 @@ async function configure(
         : undefined,
       gate_log: options.gate_log ?? true,
       gate_shard: options.gate_shard !== undefined,
+      gate_snapshots: options.gate_snapshots === true,
       live: options.live !== undefined,
       memory_budget: options.memory_budget,
       model_boundaries: options.log_model_boundaries,

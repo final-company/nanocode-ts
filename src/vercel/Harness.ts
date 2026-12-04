@@ -395,6 +395,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           log_retained_turns: gates.retained_turns,
           resume: true,
           ...(layout.migrating ? { log_migrate_unfinished: true } : {}),
+          ...(options.gateLog?.snapshots ? { gate_snapshots: true } : {}),
           published: (events) => {
             for (const logged of events) {
               const call = modelCall(logged)
@@ -462,6 +463,9 @@ export function create(options: create.Options = {}): create.ReturnType {
               max_tokens: session.max_tokens,
               service_tier: session.service_tier,
               subagents: options.subagents,
+              ...(session.gates && options.gateLog?.durableSubagents
+                ? { subagent_facts: 'resume' }
+                : {}),
               ...(options.codeMode === false ? { code_mode: false } : {}),
               ...(options.cellMemoryBytes === undefined
                 ? {}
@@ -744,6 +748,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             max_tokens: session.max_tokens,
             service_tier: session.service_tier,
             subagents: options.subagents,
+            ...(options.gateLog?.durableSubagents ? { subagent_facts: 'list' } : {}),
             ...(options.codeMode === false ? { code_mode: false } : {}),
             subscription: false,
             endpoint: options.endpoint ?? Gateway.endpoint(session.provider),
@@ -1016,7 +1021,12 @@ export declare namespace create {
     endpoint?: string
     eventCoalesceMs?: number
     fetch?: typeof fetch
-    gateLog?: { retainedTurns: number; rotate?: Rotate | undefined }
+    gateLog?: {
+      durableSubagents?: boolean
+      retainedTurns: number
+      rotate?: Rotate | undefined
+      snapshots?: boolean
+    }
     gateway?: 'vercel'
     github?: {
       token?(sessionId: string): string | null | undefined | Promise<string | null | undefined>

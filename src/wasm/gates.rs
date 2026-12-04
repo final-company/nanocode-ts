@@ -59,6 +59,10 @@ impl Extract for HostExtract {
         self.inner()?.unlisted(id, tool, input)
     }
 
+    fn arguments(&self, input: &[u8]) -> Result<Vec<u8>, String> {
+        self.inner()?.arguments(input)
+    }
+
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         self.inner()?.result(output)
     }
@@ -123,6 +127,7 @@ thread_local! {
     static PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SNAPSHOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -167,6 +172,10 @@ pub fn configure_sole_writer(sole: bool) {
     SOLE.set(sole);
 }
 
+pub fn configure_snapshots(snapshots: bool) {
+    SNAPSHOTS.set(snapshots);
+}
+
 pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     if let Some(store) = STORE.with_borrow(Clone::clone) {
         return Ok(store);
@@ -174,7 +183,12 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     let opened: SharedGates = if SHARDED.get() {
         Arc::new(HostShards)
     } else if SOLE.get() {
-        Arc::new(SqlGates::sole(Arc::new(GateWorker::log())).await?)
+        let sole = SqlGates::sole(Arc::new(GateWorker::log())).await?;
+        Arc::new(if SNAPSHOTS.get() {
+            sole.with_snapshots()
+        } else {
+            sole
+        })
     } else {
         log_store().await?
     };
@@ -208,6 +222,10 @@ fn unkept(what: &str) -> StoreError {
 }
 
 impl Gates {
+    pub const fn facts(&self) -> &Arc<GateFacts> {
+        &self.facts
+    }
+
     pub async fn new(session_id: &str, resend_turns: u64) -> Result<Self, StoreError> {
         let level = Level::new(LEVEL_MIN).ok_or_else(|| {
             StoreError::Backend("the lowest zstd level is not a level".to_owned())

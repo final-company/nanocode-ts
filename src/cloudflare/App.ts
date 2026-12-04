@@ -4805,6 +4805,7 @@ ${input.request_id}`
         current = ready.then(() =>
           AgentRuntime.instantiate(wasm, this.store, {
             gate_log: options.gateLog ?? true,
+            ...(options.gateSnapshots ? { gate_snapshots: true } : {}),
             log_retained_turns: options.retainedTurns,
             memory_budget:
               this.env.OBJECT_MEMORY_BUDGET_BYTES === undefined
@@ -5503,6 +5504,8 @@ export declare namespace create {
     subagentPageLimit?: number
     subagents?: boolean
     remoteSubagents?: boolean
+    durableSubagents?: boolean
+    gateSnapshots?: boolean
     remoteCoordinators?: boolean
     subscription?(
       account: string,

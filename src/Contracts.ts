@@ -155,6 +155,7 @@ export type AgentConfiguration = {
   stall_nudge_ms?: number
   yield_share?: number
   remote_children?: boolean
+  subagent_facts?: 'resume' | 'list'
   child_lineage?: unknown
   hedge?: { cap_percent?: number; floor_ms?: number; window?: number }
   providers?: Partial<Record<ToolProvider, ProviderEndpoint>>
@@ -553,6 +554,7 @@ export type HostOptions = {
   engine?: EngineFactory
   gate_log?: boolean
   gate_shard?: GateShardHost
+  gate_snapshots?: boolean
   log_at_risk?: number
   log_migrate_unfinished?: boolean
   log_model_boundaries?: boolean
