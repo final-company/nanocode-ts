@@ -242,6 +242,21 @@ function tableExists(host: Sql.Host, name: string): boolean {
   return (rows[0]?.length ?? 0) > 0
 }
 
+async function drain(runtime: AgentRuntime.AgentRuntime) {
+  for (;;) {
+    const next = (await runtime.pending(scope))[0]
+    if (!next) break
+    await runtime.drive(next.report.request_id)
+  }
+}
+
+function inFlightResults(messages: ClaudeMessage[]): boolean[] {
+  return messages
+    .flatMap(blocksOf)
+    .filter((block) => block.type === 'tool_result' && block.tool_use_id === 'toolu_in_flight')
+    .map((block) => JSON.stringify(block).includes('outcome unknown'))
+}
+
 describe('merge repair', () => {
   test('a raw bce3756 split-brain session merges t0-t5 in exact order in outgoing model requests across >=5 reopens', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
@@ -817,6 +832,140 @@ describe('merge repair', () => {
       assertModelBodyHasTurns(bodies[bodies.length - 1]!, [0, 1, 2, 3], 'reopen ' + reopen)
       await runtime.dispose()
     }
+    host.close()
+  })
+
+  test('a turn log turn killed in its Read call reports the outcome unknown instead of running it again', async () => {
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    Legacy.load(host, 'turn-log-in-flight')
+    const cap = capturingDispatch()
+    let calls = 0
+    const runtime = await AgentRuntime.instantiate(module, host, {
+      log_migrate_unfinished: true,
+      log_retained_turns: 16,
+      published() {},
+    })
+    await runtime.open(openConfig(), {
+      dispatch: cap.dispatch,
+      tools: {
+        async call() {
+          calls++
+          return 'read'
+        },
+      },
+    })
+    await drain(runtime)
+
+    assert.equal((await runtime.turn(scope, 't2'))?.report.status, 'completed')
+    assert.equal(calls, 0)
+    assert.equal(cap.requests.length, 1)
+    assertValidConversation(
+      cap.requests[0]!.messages,
+      ['hello 0', 'hello 1', 'hello 2'],
+      'in flight',
+    )
+    assert.deepEqual(inFlightResults(cap.requests[0]!.messages), [true])
+    await runtime.dispose()
+    host.close()
+  })
+
+  test('a re-merge moves an unfinished turn log turn after the gate log turns that ran after it', async () => {
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    Legacy.load(host, 'stranded')
+    const cap = capturingDispatch()
+    const runtime = await AgentRuntime.instantiate(module, host, {
+      log_migrate_unfinished: true,
+      log_retained_turns: 16,
+      published() {},
+    })
+    await runtime.open(openConfig(), { dispatch: cap.dispatch })
+    await drain(runtime)
+
+    assert.equal((await runtime.turn(scope, 't3'))?.report.status, 'completed')
+    assert.equal(cap.requests.length, 1)
+    assertValidConversation(
+      cap.requests[0]!.messages,
+      ['hello 0', 'hello 1', 'hello 2', 'hello 4', 'hello 3'],
+      'stranded',
+    )
+    assert.deepEqual(inFlightResults(cap.requests[0]!.messages), [true])
+    await doTurns(runtime, 1, 6)
+    assertValidConversation(
+      cap.requests.at(-1)!.messages,
+      ['hello 0', 'hello 1', 'hello 2', 'hello 4', 'hello 3', 'hello 6'],
+      'after stranded',
+    )
+    await runtime.dispose()
+    host.close()
+  })
+
+  test('a re-merge queues the gate log unfinished turn again through log_requeue', async () => {
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    Legacy.load(host, 'stranded')
+    const coverage = (sql: string) => host.transaction('log', 'coverage', [[sql]], 'write')
+    coverage(
+      "INSERT INTO nanocode_gatelog_migrated (migrated_at) SELECT 'log ' || max(seq) || ' s' FROM nanocode_log",
+    )
+    let dispatched!: () => void
+    let crash!: (error: Error) => void
+    const reached = new Promise<void>((resolve) => {
+      dispatched = resolve
+    })
+    const crashed = new Promise<Response>((_, reject) => {
+      crash = reject
+    })
+    const held = await AgentRuntime.instantiate(module, host, {
+      log_acknowledge_started: true,
+      published() {},
+    })
+    await held.open(openConfig(), {
+      dispatch: () => {
+        dispatched()
+        return crashed
+      },
+    })
+    await held.submit(scope, { metadata: {}, prompt: 'hello 5', request_id: 't5' })
+    void held.drive('t5')
+    await reached
+    coverage("DELETE FROM nanocode_gatelog_migrated WHERE migrated_at LIKE 'log %'")
+
+    const plain = await AgentRuntime.instantiate(module, host, {
+      log_migrate_unfinished: true,
+      published() {},
+    })
+    await assert.rejects(
+      plain.open(openConfig(), { dispatch: capturingDispatch().dispatch }),
+      /t5 out of the log, and the host keeps no queue of turns/,
+    )
+
+    const requeued: Contracts.QueuedTurn[] = []
+    const cap = capturingDispatch()
+    const runtime = await AgentRuntime.instantiate(module, host, {
+      log_migrate_unfinished: true,
+      log_requeue(turns) {
+        requeued.push(...turns)
+        return []
+      },
+      log_retained_turns: 16,
+      published() {},
+    })
+    await runtime.open(openConfig(), { dispatch: cap.dispatch })
+    assert.deepEqual(requeued, [{ hand: null, prompt: 'hello 5', request_id: 't5' }])
+    assert.ok(!tableExists(host, 'mws_gate_remerge'))
+    await drain(runtime)
+    assert.equal((await runtime.turn(scope, 't3'))?.report.status, 'completed')
+
+    await runtime.submit(scope, { metadata: {}, prompt: 'hello 5', request_id: 't5' })
+    await drain(runtime)
+    assert.equal((await runtime.turn(scope, 't5'))?.report.status, 'completed')
+    assertValidConversation(
+      cap.requests.at(-1)!.messages,
+      ['hello 0', 'hello 1', 'hello 2', 'hello 4', 'hello 3', 'hello 5'],
+      'requeued',
+    )
+    await runtime.dispose()
+    crash(new Error('the held runner crashed'))
+    await held.dispose().catch(() => undefined)
     host.close()
   })
 })

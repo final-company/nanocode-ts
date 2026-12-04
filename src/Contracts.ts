@@ -554,6 +554,8 @@ export type GateTemplate = { body: Uint8Array; digest: Uint8Array }
 
 export type GateTip = { check: bigint | null; head: GateHead }
 
+export type QueuedTurn = { hand: string | null; prompt: string; request_id: string }
+
 export type HostOptions = {
   blobs?: BlobHost
   /**
@@ -571,6 +573,7 @@ export type HostOptions = {
   log_at_risk?: number
   log_migrate_unfinished?: boolean
   log_model_boundaries?: boolean
+  log_requeue?(turns: QueuedTurn[]): Statement[]
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number

@@ -246,9 +246,7 @@ const optionalTables = {
   pending_steers: [
     'CREATE TABLE IF NOT EXISTS pending_steers (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, request_id TEXT NOT NULL, prompt TEXT NOT NULL, created_at INTEGER NOT NULL)',
   ],
-  pending_turns: [
-    'CREATE TABLE IF NOT EXISTS pending_turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID',
-  ],
+  pending_turns: [Lease.pendingTurnsTable],
   subagent_directories: [
     'CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID',
   ],
@@ -1072,6 +1070,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             if (sql.includes('nanocode_gatelog_migrated'))
               this.tables.add('nanocode_gatelog_migrated')
             if (sql.includes('nanocode_log')) this.tables.add('nanocode_log')
+            if (sql.includes('pending_turns')) this.tables.add('pending_turns')
           }
           if (request.clear_pending_turn !== undefined && this.tables.has('pending_turns')) {
             this.ctx.storage.sql.exec(

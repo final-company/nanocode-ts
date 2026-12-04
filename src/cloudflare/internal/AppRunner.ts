@@ -906,6 +906,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ...(app.gateSnapshots ? { gate_snapshots: true } : {}),
       live: (events) => ref.live(events),
       log_migrate_unfinished: true,
+      log_requeue: (turns) => [
+        [Lease.pendingTurnsTable],
+        ...turns.map(
+          (turn): Contracts.Statement => [
+            'INSERT OR IGNORE INTO pending_turns (scope, request_id, input, created_at) VALUES (?, ?, ?, ?)',
+            scope,
+            turn.request_id,
+            JSON.stringify({
+              ...(turn.hand === null ? {} : { hand: turn.hand }),
+              prompt: turn.prompt,
+              request_id: turn.request_id,
+            }),
+            Date.now(),
+          ],
+        ),
+      ],
       log_retained_turns: app.retainedTurns,
       memory_budget: memoryBudget,
       published: (events, bytes) => ref.published(events, bytes),
@@ -1105,6 +1121,51 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     } finally {
       driving.delete(activeKey)
       resolveDone()
+    }
+  }
+
+  async function runQueued(queuedOptions: {
+    activeKey: string
+    queued: readonly Lease.PendingTurn[]
+    ref: RunnerRef<E>
+    remoteSql: RemoteSql.Host
+    runtime: AgentRuntime.AgentRuntime
+    scope: string
+    sessionId: string
+  }): Promise<void> {
+    const { ref, remoteSql, runtime, scope } = queuedOptions
+    for (const queued of queuedOptions.queued) {
+      const existing = await runtime.turn(scope, queued.request_id).catch(() => null)
+      if (existing && !unfinishedStatuses.has(existing.report.status)) {
+        remoteSql.commitNext({ clear_pending_turn: queued.request_id })
+        continue
+      }
+
+      const parsed = (() => {
+        try {
+          return JSON.parse(queued.input) as Record<string, unknown>
+        } catch {
+          return {}
+        }
+      })()
+      if (typeof parsed.prompt !== 'string' || !parsed.prompt) continue
+      await runtime.submit(scope, {
+        ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
+        metadata: ref.descriptor,
+        prompt: parsed.prompt,
+        request_id: queued.request_id,
+      })
+      remoteSql.commitNext({ alarm_ms: null, clear_pending_turn: queued.request_id })
+      await driveToCompletion({
+        activeKey: queuedOptions.activeKey,
+        descriptor: ref.descriptor,
+        ref,
+        remoteSql,
+        requestId: queued.request_id,
+        runtime,
+        scope,
+        sessionId: queuedOptions.sessionId,
+      })
     }
   }
 
@@ -1430,6 +1491,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           remoteSql,
           requestId:
             unfinished[0]?.report.request_id ?? ref.pendingSteers[0]?.request_id ?? 'migrate-drain',
+          runtime,
+          scope,
+          sessionId: begun.session_id,
+        }).catch(async (error: unknown) => {
+          await runtime.dispose().catch(() => undefined)
+          throw error
+        })
+      }
+      if (legacy.mode === 'remerge') {
+        const queued = (await stub.readMeta({ scope })).pending_turns
+        await runQueued({
+          activeKey: key,
+          queued,
+          ref,
+          remoteSql,
           runtime,
           scope,
           sessionId: begun.session_id,

@@ -66,6 +66,17 @@ const echoTool = {
 
 const legacyTables = ['nanocode_checkpoint', 'nanocode_formats', 'nanocode_log']
 
+const readTool = {
+  description: 'Reads a file',
+  effect: 'none',
+  name: 'Read',
+  parameters: {
+    properties: { file_path: { type: 'string' } },
+    required: ['file_path'],
+    type: 'object',
+  },
+}
+
 const nodeSession = '01a22500-0000-7000-8000-000000000003'
 
 function sse(events: readonly (readonly [string, object])[]): Response {
@@ -118,13 +129,13 @@ function claudeText(step: number, text: string, usage = { input: 8, output: 1 })
   ])
 }
 
-function claudeTool(step: number, callId: string, input: object): Response {
+function claudeTool(step: number, callId: string, input: object, name = 'echo'): Response {
   return sse([
     messageStart(step, 8),
     [
       'content_block_start',
       {
-        content_block: { id: callId, input: {}, name: 'echo', type: 'tool_use' },
+        content_block: { id: callId, input: {}, name, type: 'tool_use' },
         index: 0,
         type: 'content_block_start',
       },
@@ -488,6 +499,56 @@ async function nonMonotonic() {
   return session
 }
 
+async function inFlight(host: Host, options: { config: object; id: string; prompt: string }) {
+  let reached!: () => void
+  const held = new Promise<void>((resolve) => {
+    reached = resolve
+  })
+  const runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
+  await runtime.open(options.config, {
+    dispatch: async () => claudeTool(0, 'toolu_in_flight', { file_path: '/in-flight' }, 'Read'),
+    tools: {
+      call: () => {
+        reached()
+        return new Promise<never>(() => {})
+      },
+    },
+  })
+  await runtime.submit('s', { metadata: {}, prompt: options.prompt, request_id: options.id })
+  void runtime.drive(options.id)
+  await held
+}
+
+async function strandedChains() {
+  const config = claudeConfig({ scope: 's', sessionId: nodeSession, tools: [readTool] })
+  const text = (from: number) => counter((step) => claudeText(step, 'reply ' + (from + step)))
+  const host = memory()
+  await phase(host, { config, dispatch: text(0), gateLog: false, scope: 's', ...hello(0, 2) })
+  const turnLog = dump(host, { sessionId: nodeSession })
+
+  const running = copy(turnLog)
+  await inFlight(running, { config, id: 't2', prompt: 'hello 2' })
+  const turnLogInFlight = dump(running, { sessionId: nodeSession })
+
+  await phase(host, { config, dispatch: text(2), gateLog: true, scope: 's', ...hello(2, 1) })
+  host.transaction(
+    'log',
+    'old_marker',
+    [
+      ['CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)'],
+      [
+        "INSERT INTO nanocode_gatelog_migrated (migrated_at) SELECT datetime('now') WHERE NOT EXISTS (SELECT 1 FROM nanocode_gatelog_migrated)",
+      ],
+    ],
+    'write',
+  )
+  await inFlight(host, { config, id: 't3', prompt: 'hello 3' })
+  await phase(host, { config, dispatch: text(4), gateLog: true, scope: 's', ...hello(4, 1) })
+  const stranded = dump(host, { sessionId: nodeSession })
+
+  return { stranded, 'turn-log-in-flight': turnLogInFlight }
+}
+
 async function workerChain() {
   const sessionId = '01a22500-0000-7000-8000-00000000000a'
   const config = {
@@ -584,6 +645,7 @@ const sessions: Record<string, Session> = {
   ...(await nodeChains()),
   'non-monotonic': await nonMonotonic(),
   'split-brain-tools': await splitBrainTools(),
+  ...(await strandedChains()),
   ...(await workerChain()),
 }
 
@@ -644,3 +706,4 @@ const fixtures = {
 Fs.mkdirSync(Path.dirname(values.output), { recursive: true })
 Fs.writeFileSync(values.output, JSON.stringify(fixtures) + '\n')
 console.log(values.output + ' ' + Fs.statSync(values.output).size + ' bytes')
+process.exit(0)

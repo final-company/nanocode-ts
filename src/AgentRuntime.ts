@@ -2016,11 +2016,19 @@ async function create(
                   workspace,
                 })) as Record<string, unknown>
                 if (result.verified) {
+                  const requeued = (result.requeued ?? []) as Contracts.QueuedTurn[]
+                  if (requeued.length > 0 && !hostOptions.log_requeue)
+                    throw new Error(
+                      'turn log re-merge takes unfinished turns ' +
+                        requeued.map((turn) => turn.request_id).join(', ') +
+                        ' out of the log, and the host keeps no queue of turns',
+                    )
                   await sql.transaction(
                     'log',
                     'remerge_marker',
                     [
                       logCoverage(logScope),
+                      ...(requeued.length > 0 ? (hostOptions.log_requeue?.(requeued) ?? []) : []),
                       ['DROP TABLE IF EXISTS mws_gate_remerge'],
                       ['DROP TABLE IF EXISTS mws_root_remerge'],
                       ['DROP TABLE IF EXISTS mws_spill_remerge'],

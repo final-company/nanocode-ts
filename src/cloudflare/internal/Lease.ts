@@ -122,6 +122,9 @@ export type SteerRequest = {
 
 export const epochKey = 'runner_epoch'
 
+export const pendingTurnsTable =
+  'CREATE TABLE IF NOT EXISTS pending_turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID'
+
 const boundKeys = [
   'claude_orchestration',
   'codex_orchestration',

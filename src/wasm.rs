@@ -2913,6 +2913,165 @@ fn finished_turn(chunk: &TurnChunk) -> bool {
 }
 
 #[cfg(feature = "full")]
+struct Stranded {
+    moved: Vec<TurnChunk>,
+    requeued: Vec<Value>,
+}
+
+#[cfg(feature = "full")]
+fn prompted(chunk: &TurnChunk) -> bool {
+    use nanocode_durability_core::{Fact, Input, InputKind};
+
+    chunk.facts.iter().all(|fact| match fact {
+        Fact::Input(Input { kind, .. }) => matches!(kind, InputKind::Prompt | InputKind::Harness),
+        Fact::EffectResult(_) | Fact::Intent(_) | Fact::ModelOut(_) => false,
+        Fact::Base(_) | Fact::Decision(_) | Fact::Marker(_) => true,
+    })
+}
+
+#[cfg(feature = "full")]
+fn requeue(chunk: &TurnChunk) -> Result<Value, String> {
+    use nanocode_durability_core::{Fact, Input, InputKind, Value as Stored};
+
+    chunk
+        .facts
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::Input(Input {
+                kind: InputKind::Prompt,
+                value: Stored::Inline(raw),
+                hand,
+                ..
+            }) => serde_json::from_str::<Value>(raw.get())
+                .ok()
+                .and_then(|value| nanocode_durability_core::prompt_text(&value))
+                .map(|prompt| json!({"hand": hand, "prompt": prompt, "request_id": chunk.turn})),
+            _ => None,
+        })
+        .ok_or_else(|| format!("turn {} holds no prompt text to queue again", chunk.turn))
+}
+
+#[cfg(feature = "full")]
+fn stranded(
+    log_turns: &mut Vec<TurnChunk>,
+    gate_turns: &mut Vec<TurnChunk>,
+) -> Result<Stranded, String> {
+    let gate_only = |chunk: &TurnChunk, log_turns: &[TurnChunk]| {
+        log_turns.iter().all(|log| log.turn != chunk.turn)
+    };
+    let mut moved = Vec::new();
+    if !gate_turns.iter().any(|chunk| gate_only(chunk, log_turns)) {
+        return Ok(Stranded {
+            moved,
+            requeued: Vec::new(),
+        });
+    }
+    while log_turns.last().is_some_and(|chunk| !finished_turn(chunk)) {
+        moved.extend(log_turns.pop());
+    }
+    moved.reverse();
+    if let Some(chunk) = log_turns.iter().find(|chunk| !finished_turn(chunk)) {
+        return Err(format!(
+            "turn log re-merge found unfinished turn {} before a finished turn log turn",
+            chunk.turn
+        ));
+    }
+    if moved.is_empty() {
+        return Ok(Stranded {
+            moved,
+            requeued: Vec::new(),
+        });
+    }
+    let start: u64 = log_turns.iter().map(|chunk| chunk.messages).sum();
+    let rewrites = moved
+        .iter()
+        .flat_map(|chunk| chunk.facts.iter())
+        .filter_map(splice_from)
+        .any(|from| from < start);
+    let open = gate_turns
+        .last()
+        .filter(|chunk| !finished_turn(chunk) && gate_only(chunk, log_turns));
+    let queued: Vec<TurnChunk> = match open {
+        Some(chunk) if prompted(chunk) && !rewrites => gate_turns.pop().into_iter().collect(),
+        Some(_) => std::mem::take(&mut moved),
+        None if rewrites => std::mem::take(&mut moved),
+        None => Vec::new(),
+    };
+    Ok(Stranded {
+        moved,
+        requeued: queued.iter().map(requeue).collect::<Result<_, _>>()?,
+    })
+}
+
+#[cfg(feature = "full")]
+fn unknown_outcomes(
+    facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
+    effects: &nanocode_turnlog::Effects,
+) -> Result<Vec<(u64, nanocode_durability_core::StoredFact)>, String> {
+    use nanocode_durability_core::{EffectResult, Fact, Marker, TurnStatus, Value};
+
+    let finished: Vec<String> = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Marker(Marker::Status {
+                turn,
+                status: TurnStatus::Finished { .. },
+            }) => Some(turn.clone()),
+            _ => None,
+        })
+        .collect();
+    let resulted: Vec<String> = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::EffectResult(result) => Some(result.call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut output = nanocode_tool_host::ToolOutput::text(nanocode::gates::UNKNOWN_OUTCOME);
+    output.success = false;
+    let unknown =
+        serde_json::value::to_raw_value(&output.into_wire().map_err(text)?).map_err(text)?;
+
+    let mut turn = String::new();
+    let mut open: Vec<(String, String)> = Vec::new();
+    let mut settled = Vec::with_capacity(facts.len());
+    let mut facts = facts.into_iter().peekable();
+    while let Some((seq, fact)) = facts.next() {
+        match &fact {
+            Fact::Input(input) => turn.clone_from(&input.turn),
+            Fact::Intent(intent)
+                if !finished.contains(intent.turn.as_ref().unwrap_or(&turn))
+                    && !effects.of(&intent.tool).needs_row()
+                    && !resulted.contains(&intent.call_id) =>
+            {
+                open.push((intent.call_id.clone(), intent.tool.clone()));
+            }
+            _ => {}
+        }
+        settled.push((seq, fact));
+        let round = facts
+            .peek()
+            .is_some_and(|(_, next)| matches!(next, Fact::Intent(_) | Fact::EffectResult(_)));
+        if !round {
+            for (call_id, tool) in open.drain(..) {
+                settled.push((
+                    seq,
+                    Fact::EffectResult(EffectResult {
+                        call_id,
+                        output: Value::Inline(unknown.clone()),
+                        duration_ns: None,
+                        status: Some("failed".to_owned()),
+                        tool: Some(tool),
+                        structured_result: None,
+                    }),
+                ));
+            }
+        }
+    }
+    Ok(settled)
+}
+
+#[cfg(feature = "full")]
 fn resplice(
     fact: nanocode_durability_core::StoredFact,
     moved: &dyn Fn(u64) -> u64,
@@ -3271,6 +3430,7 @@ async fn migrate_onelog(
             _ => harnessed(items, &["template", "rendering", "compacted"], None),
         }
     };
+    let mut requeued = Vec::new();
     let (facts, blobs) = if migrating.merge {
         let stored = host
             .scan(log_scope, 0, nanocode_turnlog::SCAN_END)
@@ -3416,32 +3576,7 @@ async fn migrate_onelog(
             .map_err(text)?;
         let gate_facts = harness_facts(raw_gate_facts)?;
         let (log_preamble, mut log_turns) = group_turns(log_facts, &log_turn_times);
-        let (gate_preamble, gate_turns) = group_turns(gate_facts, &BTreeMap::new());
-        if migrating.remerge
-            && gate_turns
-                .iter()
-                .any(|gate| log_turns.iter().all(|log| log.turn != gate.turn))
-        {
-            for chunk in log_turns.iter_mut().filter(|chunk| !finished_turn(chunk)) {
-                while chunk
-                    .facts
-                    .last()
-                    .is_some_and(|fact| matches!(fact, Fact::ModelOut(_) | Fact::Intent(_)))
-                {
-                    chunk.facts.pop();
-                }
-                chunk.facts.push(Fact::Marker(Marker::Status {
-                    turn: chunk.turn.clone(),
-                    status: nanocode_durability_core::TurnStatus::Finished {
-                        cost_usd: None,
-                        last: 0,
-                        outcome: nanocode_durability_core::Outcome::Failed,
-                        result: RawValue::NULL.to_owned(),
-                    },
-                }));
-                chunk.messages = count_turn_messages(&chunk.facts);
-            }
-        }
+        let (gate_preamble, mut gate_turns) = group_turns(gate_facts, &BTreeMap::new());
         let merged = if migrating.remerge {
             let open: Vec<&str> = log_turns
                 .iter()
@@ -3455,7 +3590,27 @@ async fn migrate_onelog(
                     "unfinished": open,
                 }));
             }
-            remerge_turns(log_preamble, log_turns, gate_preamble, gate_turns)?
+            let held = stranded(&mut log_turns, &mut gate_turns)?;
+            requeued = held.requeued;
+            let start: u64 = log_turns.iter().map(|chunk| chunk.messages).sum();
+            let total = start
+                + gate_turns
+                    .iter()
+                    .filter(|gate| log_turns.iter().all(|log| log.turn != gate.turn))
+                    .map(|chunk| chunk.messages)
+                    .sum::<u64>();
+            let mut merged = remerge_turns(log_preamble, log_turns, gate_preamble, gate_turns)?;
+            let moved = |index: u64| {
+                if index >= start {
+                    total + index - start
+                } else {
+                    index
+                }
+            };
+            for fact in held.moved.into_iter().flat_map(|chunk| chunk.facts) {
+                merged.push((merged.len() as u64 + 1, resplice(fact, &moved)?));
+            }
+            merged
         } else {
             merge_turns(log_preamble, log_turns, gate_preamble, gate_turns, gate_window)?
         };
@@ -3466,6 +3621,7 @@ async fn migrate_onelog(
     } else {
         (harness_facts(raw_facts)?, raw_blobs)
     };
+    let facts = unknown_outcomes(facts, &effects)?;
     let source_statuses = facts
         .iter()
         .filter(|(_, fact)| matches!(fact, Fact::Marker(Marker::Status { .. })))
@@ -3508,29 +3664,6 @@ async fn migrate_onelog(
         source_history.record(fact);
     }
     let (source_history, source_unfinished) = source_history.finish();
-    let in_flight: Vec<String> = facts
-        .iter()
-        .filter_map(|(_, fact)| match fact {
-            Fact::Intent(intent)
-                if intent
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| source_unfinished.contains(turn))
-                    && !effects.of(&intent.tool).needs_row()
-                    && !facts.iter().any(|(_, other)| {
-                        matches!(other, Fact::EffectResult(result) if result.call_id == intent.call_id)
-                    }) =>
-            {
-                Some(format!(
-                    "intent {} {} {}",
-                    intent.turn.as_deref().unwrap_or(""),
-                    intent.call_id,
-                    intent.tool
-                ))
-            }
-            _ => None,
-        })
-        .collect();
     if !source_unfinished.is_empty() && !migrating.unfinished && !migrating.remerge {
         return Ok(json!({
             "migrated": false,
@@ -3657,7 +3790,7 @@ async fn migrate_onelog(
         .collect();
     let source_history: Vec<String> = source_history
         .into_iter()
-        .filter(|entry| !running.contains(entry) && !in_flight.contains(entry))
+        .filter(|entry| !running.contains(entry))
         .collect();
     let resulted = |entry: &String| {
         entry
@@ -3702,6 +3835,7 @@ async fn migrate_onelog(
         },
         "facts": result.facts,
         "gates": result.gates,
+        "requeued": requeued,
         "source": {
             "facts": source_count,
             "turns": source_turns.len(),
