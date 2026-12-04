@@ -649,6 +649,10 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         for (const table of ['mws_gate', 'mws_root', 'mws_spill', 'mws_template']) {
           if (this.tables.has(table)) this.ctx.storage.sql.exec(`DELETE FROM ${table}`)
         }
+        if (this.tables.has('nanocode_gatelog_migrated')) {
+          this.ctx.storage.sql.exec('DROP TABLE nanocode_gatelog_migrated')
+          this.tables.delete('nanocode_gatelog_migrated')
+        }
         return { kind: 'cleared' }
       })
     }

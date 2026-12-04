@@ -519,7 +519,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.ok(lastMessages.includes('post-resume migrated turn'))
   })
 
-  test('Unmigratable referred-ModelOut legacy session falls back cleanly without data loss', async () => {
+  test('Referred-ModelOut legacy session migrates to mws_gate without data loss', async () => {
     const session = 'referred-fallback'
     const r1 = await fetch(running.base + '/test/legacy-turn?session=' + session, {
       body: JSON.stringify({
@@ -550,7 +550,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
     ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
     Assert.equal(inspected.metadata.migrating_to_gatelog, undefined)
-    Assert.equal(inspected.tables.nanocode_gatelog_migrated, undefined)
+    Assert.ok((inspected.tables.nanocode_gatelog_migrated ?? 0) >= 1)
 
     const reqs = (await (
       await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
