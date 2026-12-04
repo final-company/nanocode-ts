@@ -120,7 +120,7 @@ const fileDigest = (path) => createHash("sha256").update(readFileSync(path)).dig
 let built = false;
 if (previousBuild?.inputs !== fingerprint || !existsSync(artifact) || previousBuild.artifact !== fileDigest(artifact)) {
   fetchCrates(".");
-  const result = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm"], { stdio: "inherit" });
+  const result = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, "-C link-arg=-zstack-size=" + gatesStackBytes].filter(Boolean).join(" ") } });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
   built = true;

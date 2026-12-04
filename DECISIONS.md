@@ -288,3 +288,14 @@
 - Added `pwd`, `grp`, `resource`, and `ctypes` shims, a `requests.adapters.HTTPAdapter.send` bridge through `curl` (honoring host `fetch`/offline mode), and a Linux `.so` wheel shadow guard in `src/bash/internal/python/extra.ts`.
 - Added `chown`, `install -o/-g`, and root `stat -c %u/%g/%h` support in `src/bash/internal/commands/files.ts` and `extra.ts`.
 - Validated with `npm run check`, `npm run check:types`, `npm run build:ts`, and end-to-end smoke checks while keeping WASM fingerprint `a508c4cd0120fd6062f0` unchanged.
+
+## 2026-12-04: cut Cloudflare DO reopen and first-turn-after-reopen WASM heap below 8 MiB
+
+- Pinned `sdk-revision.json` to `nanocode` `ffa9d0a7d221027373732fbd68a0b72a101700af`, which removes recursive `djs` `hold_until_past` arena probes, loads stored snapshots in place with pre-sized wasm headroom, compresses embedded `djs` `base.img` and omits unused `PER_CELL_IMAGE` and eager web/node builtins on `wasm32`, drops spare snapshots on recycle, releases settled `GateSession` log prefix entries on `replayed()` without fencing readers, and restores packed `Arc<str>` Claude messages under bounded memory budgets.
+- Updated `src/wasm/bridge.rs` (`HostSnapshots::load`) to reserve `(length + 256 KiB)` rounded to 64 KiB pages so `djs-embed` adopts stored snapshots in place without reallocating, and passed `-C link-arg=-zstack-size=524288` in `scripts/build.mjs` for `nanocode_wasm.wasm` (matching `nanocode_wasm_gates.wasm`).
+- Measured with `node scripts/measure-reopen.ts` (compacted workload, 8.0 MiB memory budget, 200..3,200 turns, `dist/nanocode_wasm.wasm` built on `ffa9d0a7d`):
+  - Reopen: **6.3 MiB max** (at 2,400 turns) / **5.2 MiB mean** / **1.10x** growth (baseline at `7bcffd8`: 9.6 MiB max / 7.7 MiB mean / 1.13x; at `build-e60586f`: 9.6 MiB max / 7.6 MiB mean).
+  - First turn after reopen: **7.5 MiB max** (at 2,400 turns) / **6.5 MiB mean** / **1.08x** growth (baseline at `7bcffd8`: 16.8 MiB max / 13.6 MiB mean / 1.09x; at `build-e60586f`: 16.3 MiB max / 13.7 MiB mean).
+  - Storage: 964 B/turn over turns 1..3,200.
+  - `node scripts/measure-reopen.ts --workload uncompacted` (100..1,600 turns): reopen 8.3 MiB max / 6.6 MiB mean / 0.98x growth; first turn 10.0 MiB max / 8.2 MiB mean / 0.99x growth; 894 B/turn.
+- Verified with `npm run check:types`, `test/cloudflare-bundle.test.ts`, `test/cloudflare-transport.test.ts`, `test/merge-repair.test.ts`, `test/split-brain-repair.test.ts`, `test/session-lifecycle.test.ts`, `test/test-fixtures.test.ts`, `test/gate-log-equality.test.ts`, and `test/vercel-carry.test.ts` (57/57 pass).

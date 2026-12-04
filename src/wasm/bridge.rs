@@ -47,7 +47,8 @@ impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
         if length == 0 {
             return None;
         }
-        let mut bytes = vec![0; length];
+        let mut bytes = Vec::with_capacity((length + (256 << 10)).next_multiple_of(64 << 10));
+        bytes.resize(length, 0);
         unsafe { snapshot_read(setup, bytes.as_mut_ptr(), length) };
         Some(bytes)
     }
