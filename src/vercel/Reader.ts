@@ -25,7 +25,6 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
       transaction: (_kind, _operation, statements, access) => journal.sql.run(statements, access),
     },
     {
-      gate_log: true,
       log_retained_turns: session.gates.retained_turns,
       published: () => undefined,
     },

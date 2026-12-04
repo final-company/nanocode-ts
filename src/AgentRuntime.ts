@@ -493,7 +493,7 @@ async function create(
   state.sql = sql
   state.options = options
   const hostOptions =
-    (options.gate_log ?? true) && options.log_retained_turns === undefined
+    options.log_retained_turns === undefined
       ? { ...options, log_retained_turns: gateLogRetainedTurns }
       : options
   const internal = {
@@ -1809,7 +1809,7 @@ async function create(
         const cold = state.cold
         try {
           await configure(internal, sql, hostOptions)
-          if ((hostOptions.gate_log ?? true) && soleWriter(sql)) {
+          if (soleWriter(sql)) {
             const sessionId = cold?.config?.session_id ?? opening?.session_id ?? ''
             const scope = cold?.config?.scope ?? opening?.scope
             const provider = cold?.config?.provider ?? opening?.provider
@@ -2354,7 +2354,6 @@ async function create(
       }
       const resumable =
         hostOptions.resume === true &&
-        (hostOptions.gate_log ?? true) === true &&
         hostOptions.gate_shard === undefined &&
         init.provider === 'claude' &&
         init.code_mode === false &&
@@ -2837,7 +2836,7 @@ async function create(
     throw new Error('gate_shard.shards must be a positive integer')
 
   await internal.instantiate()
-  if (!(options.gate_log ?? true) || (!options.resume && !soleWriter(sql))) await internal.warm()
+  if (!options.resume && !soleWriter(sql)) await internal.warm()
 
   return self
 }
@@ -2847,44 +2846,24 @@ async function configure(
   sql: Contracts.SqlHost,
   options: Contracts.HostOptions,
 ) {
-  if (
-    sql.value_limit !== undefined ||
-    (options.gate_log ?? true) ||
-    options.log_acknowledge_started !== undefined ||
-    options.log_at_risk !== undefined ||
-    options.log_model_boundaries !== undefined ||
-    options.gate_shard !== undefined ||
-    options.gate_snapshots !== undefined ||
-    options.live === undefined ||
-    options.log_restarts !== undefined ||
-    options.log_retained_turns !== undefined ||
-    options.memory_budget !== undefined ||
-    options.published === undefined ||
-    sql.sole_writer !== undefined ||
-    sql.dialect !== undefined ||
-    options.websocket_message_bytes_max !== undefined ||
-    options.blobs
-  ) {
-    await internal.send('configure', {
-      acknowledges: options.log_acknowledge_started === true,
-      at_risk: options.log_at_risk,
-      blob_threshold: options.blobs
-        ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
-        : undefined,
-      gate_log: options.gate_log ?? true,
-      gate_shard: options.gate_shard !== undefined,
-      gate_snapshots: options.gate_snapshots === true,
-      live: options.live !== undefined,
-      memory_budget: options.memory_budget,
-      model_boundaries: options.log_model_boundaries,
-      published: options.published !== undefined,
-      restarts: options.log_restarts,
-      retain_finished: options.log_retained_turns,
-      sole_writer: soleWriter(sql),
-      value_limit: sql.value_limit,
-      websocket_message_bytes_max: options.websocket_message_bytes_max,
-    })
-  }
+  await internal.send('configure', {
+    acknowledges: options.log_acknowledge_started === true,
+    at_risk: options.log_at_risk,
+    blob_threshold: options.blobs
+      ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
+      : undefined,
+    gate_shard: options.gate_shard !== undefined,
+    gate_snapshots: options.gate_snapshots === true,
+    live: options.live !== undefined,
+    memory_budget: options.memory_budget,
+    model_boundaries: options.log_model_boundaries,
+    published: options.published !== undefined,
+    restarts: options.log_restarts,
+    retain_finished: options.log_retained_turns,
+    sole_writer: soleWriter(sql),
+    value_limit: sql.value_limit,
+    websocket_message_bytes_max: options.websocket_message_bytes_max,
+  })
 }
 
 export async function instantiate(

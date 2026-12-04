@@ -232,7 +232,6 @@ async function driveTurn(
 export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
   const memoryBudget = options.memoryBudget ?? Sql.valueLimitBytes
   const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
-    gate_log: true,
     gate_shard: GateStore.shardHost(options.store),
     // A Worker holds no pending turns of its own: write each prompt before reporting it running.
     log_acknowledge_started: true,
@@ -588,7 +587,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             },
           })
           const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
-            gate_log: true,
             gate_shard: GateStore.shardHost(store),
             log_acknowledge_started: true,
             live: (events) => ref.live?.(events),

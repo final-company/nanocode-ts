@@ -510,7 +510,6 @@ if (isMainThread) {
     allowPositionals: true,
     options: {
       dist: { type: 'string', default: join(root, 'dist') },
-      gate_log: { type: 'boolean', default: false },
       output: { type: 'string', default: join(root, 'output', 'drill') },
     },
   })
@@ -566,7 +565,7 @@ if (isMainThread) {
       new Promise((resolve, reject) => {
         run.lives++
         const worker = new Worker(new URL(import.meta.url), {
-          workerData: { dist: values.dist, file, gate_log: values.gate_log, name, recover },
+          workerData: { dist: values.dist, file, name, recover },
         })
         let crashing = false
         worker.on('message', (event) => {
@@ -612,7 +611,7 @@ if (isMainThread) {
     process.exit(1)
   }
 } else {
-  const { dist, file, gate_log, name, recover } = workerData
+  const { dist, file, name, recover } = workerData
   const scenario = scenarios[name]
   const post = (event) => parentPort.postMessage({ life: recover ? 2 : 1, ...event })
   const load = (path) => import(pathToFileURL(join(dist, path)).href)
@@ -672,7 +671,6 @@ if (isMainThread) {
       Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
       {
         blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
-        gate_log: true,
         live() {},
         published() {},
         resume: true,
@@ -775,12 +773,11 @@ if (isMainThread) {
       Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
       {
         blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
-        gate_log,
         live() {},
-        log_retained_turns: gate_log ? 10 : undefined,
+        log_retained_turns: 10,
         memory_budget: budget,
         published() {},
-        resume: gate_log || undefined,
+        resume: true,
         wake() {},
       },
     )

@@ -17,8 +17,6 @@ mod mcp;
 mod remote;
 mod shard;
 mod store;
-#[cfg(not(nanocode_gates_only))]
-mod threads;
 mod tools;
 mod transport;
 mod workspace;
@@ -65,7 +63,6 @@ use nanocode::{
         CONTEXT_WINDOW_TOKENS, OpenAiAuth, auto_compact_token_limit,
         transport::{ChatGateway, ResponsesGateway, ResponsesTransport},
     },
-    turnlog::{CHILD_SCOPE_CHARS, Effects, OneLog, Policy},
 };
 use nanocode_code_mode::remote::PLACEMENT_INSTRUCTIONS;
 use serde::{Deserialize, Serialize};
@@ -704,8 +701,6 @@ enum Command {
         #[serde(default)]
         blob_threshold: Option<usize>,
         #[serde(default)]
-        gate_log: bool,
-        #[serde(default)]
         gate_shard: bool,
         #[serde(default)]
         gate_snapshots: bool,
@@ -972,7 +967,6 @@ thread_local! {
     static PHASE: RefCell<Phase> = const { RefCell::new(Phase::Empty) };
     static LOGS: RefCell<HashMap<String, Arc<Log>>> = RefCell::new(HashMap::new());
     static BLOB_THRESHOLD: Cell<Option<usize>> = const { Cell::new(None) };
-    static GATE_LOG: Cell<bool> = const { Cell::new(false) };
     static RESTARTS: Cell<Option<u64>> = const { Cell::new(None) };
     static RETAIN_FINISHED: Cell<Option<usize>> = const { Cell::new(None) };
     static MEMORY_BUDGET: RefCell<Option<nanocode_sync::Budget>> = const { RefCell::new(None) };
@@ -987,7 +981,6 @@ struct ObjectContext {
     phase: Phase,
     logs: HashMap<String, Arc<Log>>,
     blob_threshold: Option<usize>,
-    gate_log: bool,
     restarts: Option<u64>,
     retain_finished: Option<usize>,
     memory_budget: Option<nanocode_sync::Budget>,
@@ -1005,8 +998,6 @@ struct Modules {
     remote: remote::Saved,
     resume: crate::resume::Saved,
     store: store::Saved,
-    #[cfg(not(nanocode_gates_only))]
-    threads: threads::Saved,
 }
 
 
@@ -1019,8 +1010,6 @@ fn save_modules() -> Modules {
         remote: remote::save(),
         resume: crate::resume::save(),
         store: store::save(),
-        #[cfg(not(nanocode_gates_only))]
-        threads: threads::save(),
     }
 }
 
@@ -1031,8 +1020,6 @@ fn restore_modules(m: Modules) {
     remote::restore(m.remote);
     crate::resume::restore(m.resume);
     store::restore(m.store);
-    #[cfg(not(nanocode_gates_only))]
-    threads::restore(m.threads);
 }
 
 fn save_context() -> ObjectContext {
@@ -1040,7 +1027,6 @@ fn save_context() -> ObjectContext {
         phase: PHASE.with(|v| std::mem::replace(&mut *v.borrow_mut(), Phase::Empty)),
         logs: LOGS.with(|v| std::mem::take(&mut *v.borrow_mut())),
         blob_threshold: BLOB_THRESHOLD.get(),
-        gate_log: GATE_LOG.get(),
         restarts: RESTARTS.get(),
         retain_finished: RETAIN_FINISHED.get(),
         memory_budget: MEMORY_BUDGET.with(|v| v.borrow_mut().take()),
@@ -1056,7 +1042,6 @@ fn restore_context(ctx: ObjectContext) {
     PHASE.set(ctx.phase);
     LOGS.with(|v| *v.borrow_mut() = ctx.logs);
     BLOB_THRESHOLD.set(ctx.blob_threshold);
-    GATE_LOG.set(ctx.gate_log);
     RESTARTS.set(ctx.restarts);
     RETAIN_FINISHED.set(ctx.retain_finished);
     MEMORY_BUDGET.with(|v| *v.borrow_mut() = ctx.memory_budget);
@@ -1253,61 +1238,9 @@ async fn fire_root_region(client: &ClaudeClient, session: &str) {
     }
 }
 
-const SEQ_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
-
-#[cfg(feature = "full")]
-async fn log(scope: &str) -> Result<Arc<Log>, String> {
-    if let Some(log) = LOGS.with_borrow(|logs| logs.get(scope).cloned()) {
-        return Ok(log);
-    }
-    if GATE_LOG.get() {
-        return Err(format!(
-            "thread {scope} keeps a gate log, which opens with its session"
-        ));
-    }
-    let max_row_bytes = store::value_limit()
-        .map(|limit| {
-            let key = scope.len().max(CHILD_SCOPE_CHARS) + SEQ_DIGITS;
-            limit.checked_sub(key).ok_or_else(|| {
-                format!("thread {scope} leaves no room for a turn log row under the host's {limit}-byte row limit")
-            })
-        })
-        .transpose()?;
-    let max_tail_bytes = store::value_limit()
-        .map_or(Policy::MAX_TAIL_BYTES, |limit| limit.min(Policy::MAX_TAIL_BYTES));
-    let defaults = Policy::default();
-    let over = OneLog::over(
-        threads::threads().await.map_err(text)?,
-        scope,
-        &Policy {
-            effects: Effects::default(),
-            max_row_bytes,
-            max_tail_bytes: Some(max_tail_bytes),
-            restarts: RESTARTS.get().unwrap_or(u64::MAX),
-            retain_finished: RETAIN_FINISHED.get().or(defaults.retain_finished),
-            snapshot_ratio: 1,
-            ..defaults
-        },
-    )
-    .await
-    .map_err(text)?;
-    let opened = over
-        .legacy()
-        .ok_or_else(|| format!("thread {scope} is not served by its old writer"))?;
-    Ok(LOGS.with_borrow_mut(|logs| {
-        Arc::clone(
-            logs.entry(scope.to_owned())
-                .or_insert_with(|| Arc::new(Log::One(opened))),
-        )
-    }))
-}
-
-#[cfg(not(feature = "full"))]
 async fn log(scope: &str) -> Result<Arc<Log>, String> {
     LOGS.with_borrow(|logs| logs.get(scope).cloned())
-        .ok_or_else(|| {
-            format!("thread {scope} has no gate log open, and this module keeps no other log")
-        })
+        .ok_or_else(|| format!("thread {scope} has no gate log open"))
 }
 
 async fn gate_log(scope: &str, session_id: &str) -> Result<Arc<Log>, String> {
@@ -1693,13 +1626,6 @@ fn codex_harness(
     })
 }
 
-#[cfg_attr(
-    not(feature = "full"),
-    expect(
-        irrefutable_let_patterns,
-        reason = "a module without the turn log opens only gate log sessions"
-    )
-)]
 async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let coalesce = Duration::from_millis(config.event_coalesce_ms);
     let model = config.model().map_err(configuration)?;
@@ -1839,25 +1765,8 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     {
         fire_root_region(client, &config.session_id).await;
     }
-    let log = if GATE_LOG.get() {
-        #[cfg(feature = "full")]
-        let gated = matches!(
-            config.provider,
-            Provider::Claude | Provider::Codex | Provider::Antigravity
-        );
-        #[cfg(not(feature = "full"))]
-        let gated = matches!(config.provider, Provider::Claude);
-        if !gated {
-            return Err(configuration("a gate log session runs a Claude or Codex model"));
-        }
-        gate_log(&config.scope, &config.session_id).await?
-    } else {
-        log(&config.scope).await?
-    };
-    if config.remote_children {
-        log.settle_durably();
-    }
-    if (placement || code_mode) && matches!(log.as_ref(), Log::Gates(_)) {
+    let log = gate_log(&config.scope, &config.session_id).await?;
+    if placement || code_mode {
         for name in gates::CODE_MODE_TOOLS {
             log.declare(name, nanocode_turnlog::EffectClass::External);
         }
@@ -1953,9 +1862,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     shared.extend(tools::tools(config.tools));
     #[cfg(not(nanocode_gates_only))]
     if config.log_query {
-        let Log::Gates(gates) = log.as_ref() else {
-            return Err(configuration("log_query reads a gate log session"));
-        };
+        let Log::Gates(gates) = log.as_ref();
         let tool = gates
             .log_query(&config.session_id)
             .await
@@ -2117,9 +2024,8 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         );
         #[cfg(not(feature = "full"))]
         let own = matches!((family, config.provider), (Provider::Claude, Provider::Claude));
-        if let Log::Gates(gates) = log.as_ref()
-            && own
-        {
+        if own {
+            let Log::Gates(gates) = log.as_ref();
             let names = gates::CODE_MODE_TOOLS
                 .iter()
                 .filter(|_| local || placement)
@@ -2208,8 +2114,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         #[cfg(feature = "full")]
         let host: Arc<dyn CodeModeHost> = if local {
             Arc::new(
-                cells::host(config.workspace.as_deref())
-                    .journals(log.journals().await.map_err(text)?),
+                cells::host(config.workspace.as_deref()).journals(log.journals()),
             )
         } else {
             let host = remote::host(None, &config.scope).await?;
@@ -2301,25 +2206,21 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             thinking: thinking.unwrap_or_else(|| model.default_thinking()),
             service_tier: config.service_tier.unwrap_or_default(),
         });
-    if let Log::Gates(gates) = log.as_ref() {
-        gates
-            .open(&config.session_id)
-            .await
-            .map_err(|error| Opening::Failed(error.to_string()))?;
-    }
+    let Log::Gates(gates) = log.as_ref();
+    gates
+        .open(&config.session_id)
+        .await
+        .map_err(|error| Opening::Failed(error.to_string()))?;
     #[cfg(not(nanocode_gates_only))]
-    let reopen = match (config.subagent_facts, &subagents, log.as_ref()) {
-        (Some(mode), Some(subagents), Log::Gates(gates)) => {
+    let reopen = match (config.subagent_facts, &subagents) {
+        (Some(mode), Some(subagents)) => {
             subagents.keep_facts(
                 &config.session_id,
                 nanocode::gates::gate_children(gates.facts()),
             );
             Some((subagents.clone(), matches!(mode, SubagentFacts::Resume)))
         }
-        (Some(_), Some(_), _) => {
-            return Err(configuration("subagent_facts takes a gate log session"));
-        }
-        (Some(_) | None, _, _) => None,
+        (Some(_) | None, _) => None,
     };
     match TurnInbox::open(
         (*runtime).clone(),
@@ -4401,7 +4302,6 @@ fn execute(command: Command) -> Executed {
             acknowledges,
             at_risk,
             blob_threshold,
-            gate_log,
             gate_shard,
             gate_snapshots,
             live,
@@ -4414,18 +4314,14 @@ fn execute(command: Command) -> Executed {
             value_limit,
             websocket_message_bytes_max,
         } => executed(async move {
-            if gate_shard && !gate_log {
-                return Err("gate_shard takes gate_log".to_owned());
-            }
             BLOB_THRESHOLD.set(blob_threshold);
-            GATE_LOG.set(gate_log);
             gates::configure_acknowledges(acknowledges);
             gates::configure_at_risk(at_risk);
             gates::configure_pins(model_boundaries);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
             gates::configure_snapshots(gate_snapshots);
-            store::configure_pg(gate_log && !gate_shard && !sole_writer);
+            store::configure_pg(!gate_shard && !sole_writer);
             events::configure(live.unwrap_or(true), published.unwrap_or(true));
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
             RESTARTS.set(restarts);
@@ -4524,14 +4420,7 @@ fn execute(command: Command) -> Executed {
         }),
         Command::Settle {} => executed(async move { ready()?.inbox.settle().await.map_err(text) }),
         Command::Compact {} => executed(async move { ready()?.compact().await }),
-        Command::Flush {} => executed(async move {
-            if let Some(session) = current()
-                && session.inbox.log().flushes()
-            {
-                session.store.flush().await.map_err(text)?;
-            }
-            Ok(Value::Null)
-        }),
+        Command::Flush {} => executed(async move { Ok(Value::Null) }),
         Command::Models {} => executed(async move { Ok(models()) }),
         Command::Preconnect {} => executed(async move {
             ready()?.inbox.agent().preconnect().await.map_err(text)?;

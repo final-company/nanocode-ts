@@ -2113,7 +2113,6 @@ export declare namespace create {
     driver?: 'object' | 'worker'
     durableSubagents?: boolean
     egress(env: E): PrivateBinding
-    gateLog?: boolean
     gateSnapshots?: boolean
     github?: {
       token?(

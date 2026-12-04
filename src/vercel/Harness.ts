@@ -455,7 +455,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         )(),
         sql,
         {
-          gate_log: true,
           log_retained_turns: gates.retained_turns,
           resume: true,
           ...(layout.migrating ? { log_migrate_unfinished: true } : {}),
@@ -798,7 +797,6 @@ export function create(options: create.Options = {}): create.ReturnType {
             journal.sql.run(statements, access),
         },
         {
-          gate_log: true,
           log_retained_turns: options.gateLog?.retainedTurns ?? session.gates.retained_turns,
           published: () => undefined,
         },

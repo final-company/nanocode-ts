@@ -8,7 +8,6 @@ const root = join(import.meta.dirname, '..')
 const { values } = parseArgs({
   options: {
     dist: { type: 'string', default: join(root, 'dist') },
-    layout: { type: 'string', default: 'log' },
     output: { type: 'string' },
     turns: { type: 'string' },
     workload: { type: 'string' },
@@ -20,9 +19,7 @@ if (variant === undefined) throw new Error('scripts/turns.json names no workload
 const workload = { ...config.workload, ...variant }
 const points = values.turns === undefined ? workload.turns : values.turns.split(',').map(Number)
 const name = values.workload ?? 'compacted'
-if (values.layout !== 'log' && values.layout !== 'gates')
-  throw new Error('--layout is log or gates, not ' + values.layout)
-const output = values.output ?? join(root, 'output', 'turns', values.layout, name)
+const output = values.output ?? join(root, 'output', 'turns', name)
 
 const { settleRounds, seed } = config.world
 
@@ -316,7 +313,6 @@ function session() {
         Checkpoints.create(store, { valueLimit: Sql.valueLimitBytes }),
         {
           blobs: Blobs.create(store, { partBytes: Sql.valueLimitBytes }),
-          gate_log: values.layout === 'gates' ? true : undefined,
           live() {},
           log_restarts: workload.logRestarts,
           log_retained_turns: workload.retainedTurns,
@@ -459,7 +455,6 @@ for (const turns of points) {
   const shape = shapes[turns]
   const line = {
     backend: 'durable_objects',
-    layout: values.layout,
     workload: name,
     turns,
     window: [turns / 2, turns],

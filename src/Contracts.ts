@@ -566,7 +566,6 @@ export type HostOptions = {
    */
   log_acknowledge_started?: boolean
   engine?: EngineFactory
-  gate_log?: boolean
   gate_shard?: GateShardHost
   gate_snapshots?: boolean
   log_at_risk?: number
