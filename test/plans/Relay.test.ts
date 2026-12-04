@@ -145,3 +145,42 @@ test('relays Codex sockets', async () => {
     await relay.close()
   }
 })
+
+test('survives mid-stream upstream resets without crashing the relay process', async () => {
+  let calls = 0
+  const upstream = http.createServer((_request, response) => {
+    calls++
+    if (calls === 1) {
+      response.writeHead(200, { 'content-length': '1000', 'content-type': 'text/event-stream' })
+      response.write('data: {"type":"response.created"}\n\n')
+      setTimeout(() => response.socket?.destroy(), 20)
+      return
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream' })
+    response.end('data: {"type":"response.completed"}\n\n')
+  })
+  const origin = await listen(upstream)
+  const relay = Relay.create({ secret, upstream: origin })
+  const url = await listen(relay)
+  try {
+    const broken = await fetch(url + '/backend-api/codex/responses', {
+      method: 'POST',
+      headers: { [Relay.secretHeader]: secret },
+      body: '{}',
+    })
+    assert.equal(broken.status, 200)
+    await assert.rejects(broken.text())
+    const second = await fetch(url + '/backend-api/codex/responses', {
+      method: 'POST',
+      headers: { [Relay.secretHeader]: secret },
+      body: '{}',
+    })
+    assert.equal(second.status, 200)
+    assert.match(await second.text(), /response\.completed/)
+  } finally {
+    relay.closeAllConnections()
+    await new Promise((resolve) => relay.close(resolve))
+    upstream.closeAllConnections()
+    await new Promise((resolve) => upstream.close(resolve))
+  }
+})
