@@ -102,6 +102,16 @@ impl Log {
         }
     }
 
+    /// A submitted turn's queued event to publish now, or None when the
+    /// host publishes it only once the turn's prompt is written.
+    pub fn withhold(&self, event: LoggedEvent) -> Option<LoggedEvent> {
+        match self {
+            Self::Gates(gates) => gates.withhold(event),
+            #[cfg(feature = "full")]
+            Self::One(_) => Some(event),
+        }
+    }
+
     pub async fn submit_buffered(&self, submission: &Submission) -> Result<Submitted, StoreError> {
         match self {
             Self::Gates(gates) => gates.turns()?.submit(submission).await,
@@ -153,7 +163,10 @@ impl Log {
         fields: &Map<String, Value>,
     ) -> Result<Option<(TurnRecord, Option<LoggedEvent>)>, StoreError> {
         match self {
-            Self::Gates(gates) => TurnLog::cancel(gates.turns()?, request_id, fields).await,
+            Self::Gates(gates) => {
+                gates.discard(request_id);
+                TurnLog::cancel(gates.turns()?, request_id, fields).await
+            }
             #[cfg(feature = "full")]
             Self::One(log) => log.cancel(request_id, fields).await,
         }
@@ -337,7 +350,10 @@ impl TurnLog for Log {
         match self {
             Self::Gates(gates) => Box::pin(async move {
                 let started = TurnLog::start(gates.turns()?, request_id).await?;
-                gates.started(&started).await?;
+                let queued = gates.started(&started).await?;
+                super::events::publish(queued)
+                    .await
+                    .map_err(StoreError::NotCommitted)?;
                 Ok(started)
             }),
             #[cfg(feature = "full")]

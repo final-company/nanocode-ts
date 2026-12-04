@@ -1,8 +1,8 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nanocode::{
     durability::{SessionStore, StoreError},
-    session_host::{Started, TurnState},
+    session_host::{LoggedEvent, Started, TurnState},
     gates::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
@@ -122,6 +122,7 @@ pub struct Gates {
     tools: Arc<HostTools>,
     turns: OnceLock<GateLog>,
     acknowledges: bool,
+    withheld: Mutex<Vec<LoggedEvent>>,
 }
 
 thread_local! {
@@ -284,24 +285,61 @@ impl Gates {
             tools,
             turns: OnceLock::new(),
             acknowledges: ACKNOWLEDGES.get(),
+            withheld: Mutex::new(Vec::new()),
         })
     }
 
-    /// Writes a started turn's prompt as a gate when the host asked for it.
-    /// A started turn's prompt otherwise reaches storage with its first gate.
-    pub async fn started(&self, started: &Option<Started>) -> Result<(), StoreError> {
-        if !self.acknowledges
-            || !started
-                .as_ref()
-                .is_some_and(|started| started.previous == TurnState::Queued)
-        {
-            return Ok(());
+    /// Holds a submitted turn's queued event, when the host asked for each
+    /// started turn's prompt to be written before it is reported, until
+    /// [`Self::started`] has written that prompt. A queued turn is written
+    /// nowhere, so a caller told it was queued would otherwise wait on a turn
+    /// a crash before its first gate loses. Returns the event to publish now.
+    pub fn withhold(&self, event: LoggedEvent) -> Option<LoggedEvent> {
+        if !self.acknowledges {
+            return Some(event);
         }
+        self.withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
+        None
+    }
+
+    /// Drops a turn's withheld queued event, as when it is cancelled before
+    /// it starts: no prompt of it is ever written.
+    pub fn discard(&self, request_id: &str) {
+        drop(self.taken(request_id));
+    }
+
+    fn taken(&self, request_id: &str) -> Vec<LoggedEvent> {
+        let mut withheld = self
+            .withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (taken, kept) = std::mem::take(&mut *withheld)
+            .into_iter()
+            .partition(|event| event.request_id.as_deref() == Some(request_id));
+        *withheld = kept;
+        taken
+    }
+
+    /// Writes a started turn's prompt as a gate when the host asked for it,
+    /// and returns the turn's withheld queued event, now safe to publish
+    /// before its running event. A started turn's prompt otherwise reaches
+    /// storage with its first gate.
+    pub async fn started(&self, started: &Option<Started>) -> Result<Vec<LoggedEvent>, StoreError> {
+        let Some(started) = started
+            .as_ref()
+            .filter(|started| self.acknowledges && started.previous == TurnState::Queued)
+        else {
+            return Ok(Vec::new());
+        };
+        let queued = self.taken(&started.record.request_id);
         self.log
             .ack()
             .await
-            .map(drop)
-            .map_err(|error| StoreError::NotCommitted(error.to_string()))
+            .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+        Ok(queued)
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {

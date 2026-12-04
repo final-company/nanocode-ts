@@ -815,6 +815,43 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.ok(lastMessages.includes('gatestore turn 4'))
   })
 
+  test('A Worker turn killed at or after its prompt gate is never reported queued and lost', async () => {
+    type Run = { error: string | null; state: string | null; timeline: string[] }
+    for (const kill of ['before_ack', 'ack_landed', 'after_ack'] as const) {
+      const session = 'worker-kill-' + kill
+      const drilled = (await (
+        await fetch(running.base + '/test/worker-kill', {
+          body: JSON.stringify({ kill, session }),
+          headers: authHeaders,
+          method: 'POST',
+        })
+      ).json()) as { killed: Run; next: Run; retried: Run }
+      if (process.env.DRILL_PRINT === '1') console.log(kill, JSON.stringify(drilled))
+      const { killed, next, retried } = drilled
+      Assert.notEqual(killed.error, null, JSON.stringify(killed))
+      // The caller hears the turn was queued only once its prompt is written.
+      const reported = killed.timeline.filter((entry) => entry.startsWith('event '))
+      if (kill === 'after_ack') {
+        Assert.deepEqual(
+          killed.timeline.slice(0, 3),
+          ['append 1', 'event queued drill1', 'event running drill1'],
+          JSON.stringify(killed),
+        )
+      } else Assert.deepEqual(reported, [], JSON.stringify(killed))
+      // Retrying the request finishes the turn once; the next turn sees its prompt once.
+      Assert.equal(retried.error, null, JSON.stringify(retried))
+      Assert.equal(retried.state, 'completed', JSON.stringify(retried))
+      Assert.equal(next.state, 'completed', JSON.stringify(next))
+      const requests = (await (
+        await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+      ).json()) as { requests: { messages: unknown[] }[] }
+      const last = JSON.stringify(requests.requests.at(-1)!.messages)
+      const one = '"text":"drill prompt one"'
+      Assert.equal(last.split(one).length - 1, 1, last)
+      Assert.ok(last.indexOf(one) < last.indexOf('"text":"drill prompt two"'), last)
+    }
+  })
+
   test('Lease fencing rejects every stale RPC when two runners race', async () => {
     const fenced = (await (
       await fetch(running.base + '/test/fence', {

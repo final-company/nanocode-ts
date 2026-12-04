@@ -4011,7 +4011,7 @@ async fn submit(scope: &str, submission: Submission, buffered: bool) -> Result<V
     };
     let (status, record) = match submitted.map_err(text)? {
         Submitted::Accepted { record, event } => {
-            events::publish(vec![event]).await?;
+            events::publish(log.withhold(event).into_iter().collect()).await?;
             ("accepted", record)
         }
         Submitted::Existing(record) => ("existing", record),
