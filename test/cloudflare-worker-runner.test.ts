@@ -313,6 +313,53 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       Fs.rmSync(oldDir, { force: true, recursive: true })
     }
   })
+  test('Cold read-only turn and event reads skip workspace shell writes', async () => {
+    const roDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-ro-ws-'))
+    let worker = await startWorkerd(roDir, { MODEL_DELAY_FIXED_MS: '0' })
+    try {
+      const session = 'ro-workspace-session'
+      const ran = await postTurn(worker.base, session, {
+        prompt: 'hello readonly workspace',
+        request_id: 'ro1',
+      })
+      Assert.equal(ran.status, 200, ran.body)
+      Assert.ok(!ran.body.includes('event: error'), ran.body)
+
+      const cleared = await fetch(worker.base + '/test/exec', {
+        body: JSON.stringify({
+          session,
+          statements: [['DELETE FROM nanocode_files']],
+        }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(cleared.status, 200, await cleared.text())
+
+      await stopWorkerd(worker)
+      worker = await launchWorkerd(roDir, Path.join(roDir, 'config.capnp'))
+
+      const turn = await fetch(worker.base + '/sessions/' + session + '/turns/ro1', {
+        headers: authHeaders,
+      })
+      const turnBody = await turn.text()
+      Assert.equal(turn.status, 200, turnBody)
+      Assert.deepEqual(JSON.parse(turnBody), { request_id: 'ro1', status: 'completed' })
+
+      const events = await fetch(
+        worker.base + '/sessions/' + session + '/events?after=0&limit=32',
+        {
+          headers: authHeaders,
+        },
+      )
+      const eventsBody = await events.text()
+      Assert.equal(events.status, 200, eventsBody)
+      const parsed = JSON.parse(eventsBody) as { events: unknown[] }
+      Assert.ok(parsed.events.length > 0, eventsBody)
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(roDir, { force: true, recursive: true })
+    }
+  })
 
   test('Plans payer enforcement rejects unsubscribed plan payer and allows subscribed', async () => {
     const denied = await postTurn(

@@ -1014,7 +1014,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       app.hands === 'always' || (app.hands === 'attached' && openOptions.attachedHands.length > 0)
     const mcp = buildMcp(authority, env)
     const cellFetch = buildCellFetch(authority, env)
-    const shell = await buildShell(sql, scope, env, descriptor, authority, cellFetch.cell)
+    const shell = openOptions.readOnly
+      ? undefined
+      : await buildShell(sql, scope, env, descriptor, authority, cellFetch.cell)
     const codexEndpoint = descriptor.subscription
       ? 'https://chatgpt.com/backend-api/codex'
       : 'https://api.openai.com/v1'
