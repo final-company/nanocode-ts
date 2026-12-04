@@ -3,7 +3,9 @@ import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import { createRequire } from 'node:module'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 
 type Run = { carried: string[]; run: string }
 
@@ -31,6 +33,10 @@ test('a session without gateLog.rotate.carry reads and continues runs that carry
     const written = child(['run', dir, '1', '12', '1'])
     const carried = written.runs.filter((run) => run.carried.length > 0)
     assert.ok(carried.length >= 2, JSON.stringify(written.runs))
+    assert.ok(
+      carried.every((run) => run.carried.every((from) => from === run.run)),
+      JSON.stringify(carried),
+    )
     assert.deepEqual(written.prompts, turns(1, 12))
 
     const read = child(['read', dir, '0', '0', '0'])
@@ -45,6 +51,34 @@ test('a session without gateLog.rotate.carry reads and continues runs that carry
       after.every((run) => run.carried.length === 0),
       JSON.stringify(after),
     )
+  } finally {
+    Fs.rmSync(dir, { force: true, recursive: true })
+  }
+})
+
+test('a carried run opens after the World deleted the data of every run before it', async () => {
+  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
+  try {
+    const written = child(['run', dir, '1', '12', '1'])
+    const head = written.runs.at(-1)!
+    assert.ok(written.runs.length >= 3, JSON.stringify(written.runs))
+    assert.deepEqual(head.carried, [head.run])
+
+    const local = Path.dirname(createRequire(import.meta.url).resolve('@workflow/world-local'))
+    const [{ databaseFor }, { purgeRunData }] = (await Promise.all([
+      import(pathToFileURL(Path.join(local, 'db', 'index.js')).href),
+      import(pathToFileURL(Path.join(local, 'storage', 'run-retention.js')).href),
+    ])) as [
+      { databaseFor(dataDir: string): unknown },
+      { purgeRunData(db: unknown, runId: string): void },
+    ]
+    const db = databaseFor(Path.join(dir, 'world'))
+    for (const run of written.runs.slice(0, -1)) purgeRunData(db, run.run)
+
+    const read = child(['read', dir, '0', '0', '1'])
+    assert.equal(read.answered, true)
+    const continued = child(['run', dir, '13', '24', '1'])
+    assert.deepEqual(continued.prompts, turns(1, 24))
   } finally {
     Fs.rmSync(dir, { force: true, recursive: true })
   }

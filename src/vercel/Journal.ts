@@ -138,7 +138,7 @@ export type Journal = Contracts.SqlHost & {
     transactions: Transaction[],
     options?: {
       base?: Base | undefined
-      carry?: { from: SessionState; pruned: Contracts.Statement[] } | undefined
+      carry?: boolean | undefined
     },
   ): Promise<void>
   settle(): Promise<void>
@@ -839,23 +839,6 @@ function carryDigest(body: Uint8Array): string {
   return crypto.createHash('sha256').update(body).digest('base64url')
 }
 
-function carry(
-  state: SessionState,
-  pruned: Contracts.Statement[],
-): { carried: Carried[]; transactions: Transaction[] } {
-  const batches = inputs(state)
-  const at = newest(batches).at
-  const head = batches[at]
-  const chained = head !== undefined && 'c' in head
-  const carried = chained ? head.c : []
-  const delta = batches.slice(chained ? at + 1 : at).flatMap(decodeBatch)
-  if (pruned.length === 0) return { carried, transactions: delta }
-  return {
-    carried,
-    transactions: [...delta, { kind: 'log', operation: 'base.prune', statements: pruned }],
-  }
-}
-
 async function fetchCarried(world: DriveContext['world'], entry: Carried): Promise<Uint8Array> {
   const name = carryStream(entry.run)
   for (let cursor: string | undefined; ; ) {
@@ -1311,13 +1294,9 @@ export function create(ctx: DriveContext, options: create.Options = {}): Journal
       try {
         const carried = seeding.carry
           ? await (async () => {
-              const carrying = carry(seeding.carry!.from, seeding.carry!.pruned)
-              const body = packCompact(carrying.transactions)
+              const body = packCompact(transactions)
               await ctx.world.streams.write(ctx.runId, carryStream(ctx.runId), body)
-              return [
-                ...carrying.carried,
-                { bytes: body.byteLength, digest: carryDigest(body), run: ctx.runId },
-              ]
+              return [{ bytes: body.byteLength, digest: carryDigest(body), run: ctx.runId }]
             })()
           : undefined
         await commit(transactions, [], { base: seeding.base, carried })

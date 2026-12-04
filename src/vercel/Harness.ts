@@ -1219,17 +1219,17 @@ async function adopt(
       },
       take: (id) => handoffs.take(id) ?? replicas?.take(id),
     })
-    const { pruned, transactions } = (() => {
+    const transactions = (() => {
       try {
-        const pruned = replica.sql.pruneRetiredGates()
-        return { pruned, transactions: replica.sql.snapshot() }
+        replica.sql.pruneRetiredGates()
+        return replica.sql.snapshot()
       } finally {
         replica.sql.close()
       }
     })()
     await journal.seed(transactions, {
       ...(rotated.session.gates ? { base: { gates: rotated.session.gates } } : {}),
-      ...(rotation.carry ? { carry: { from: previous, pruned } } : {}),
+      ...(rotation.carry ? { carry: true } : {}),
     })
   }
 

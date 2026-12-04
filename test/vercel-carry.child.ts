@@ -127,8 +127,8 @@ const settled = async () => {
 const runs = async () => {
   const found: { carried: string[]; run: string }[] = []
   for (let run: string | undefined = sessionId; run; ) {
-    const state = await agent.sessions.inspect(run)
-    const seed = state.effects.get(Journal.batchKey(0))?.input as
+    const state = await agent.sessions.inspect(run).catch(() => undefined)
+    const seed = state?.effects.get(Journal.batchKey(0))?.input as
       | { c?: { run: string }[] }
       | undefined
     found.push({ carried: seed?.c?.map((entry) => entry.run) ?? [], run })
