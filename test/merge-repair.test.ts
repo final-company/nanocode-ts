@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
 import { AgentRuntime, type Contracts } from 'nanocode-ts'
 import { Sql } from 'nanocode-ts/node'
+import * as Legacy from './legacy-fixtures.shared.ts'
 
 const module = await WebAssembly.compile(
   readFileSync(new URL(import.meta.resolve('nanocode-ts/nanocode_wasm.wasm'))),
@@ -46,51 +47,22 @@ function claudeTextReply(step: number, text = 'reply ' + step): Response {
         type: 'message_start',
       },
     ],
-    ['content_block_start', { content_block: { text: '', type: 'text' }, index: 0, type: 'content_block_start' }],
-    ['content_block_delta', { delta: { text, type: 'text_delta' }, index: 0, type: 'content_block_delta' }],
-    ['content_block_stop', { index: 0, type: 'content_block_stop' }],
-    [
-      'message_delta',
-      { delta: { stop_reason: 'end_turn', stop_sequence: null }, type: 'message_delta', usage: { output_tokens: 1 } },
-    ],
-    ['message_stop', { type: 'message_stop' }],
-  ] as const
-  const body = events
-    .map(([name, data]) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
-    .join('')
-  return new Response(encoder.encode(body), { headers: { 'content-type': 'text/event-stream' } })
-}
-
-function claudeToolReply(step: number, callId: string, toolName: string, input: object): Response {
-  const events = [
-    [
-      'message_start',
-      {
-        message: {
-          content: [],
-          id: 'm' + step,
-          model: 'claude-haiku-5-5',
-          role: 'assistant',
-          stop_reason: null,
-          stop_sequence: null,
-          type: 'message',
-          usage: { input_tokens: 8, output_tokens: 0 },
-        },
-        type: 'message_start',
-      },
-    ],
     [
       'content_block_start',
-      { content_block: { id: callId, input: {}, name: toolName, type: 'tool_use' }, index: 0, type: 'content_block_start' },
+      { content_block: { text: '', type: 'text' }, index: 0, type: 'content_block_start' },
     ],
     [
       'content_block_delta',
-      { delta: { partial_json: JSON.stringify(input), type: 'input_json_delta' }, index: 0, type: 'content_block_delta' },
+      { delta: { text, type: 'text_delta' }, index: 0, type: 'content_block_delta' },
     ],
     ['content_block_stop', { index: 0, type: 'content_block_stop' }],
     [
       'message_delta',
-      { delta: { stop_reason: 'tool_use', stop_sequence: null }, type: 'message_delta', usage: { output_tokens: 4 } },
+      {
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        type: 'message_delta',
+        usage: { output_tokens: 1 },
+      },
     ],
     ['message_stop', { type: 'message_stop' }],
   ] as const
@@ -128,10 +100,12 @@ function openConfig(tools: Contracts.HostTool[] = []): Contracts.SessionConfig {
   }
 }
 
-function capturingDispatch(options: {
-  reply?: (step: number, request: CapturedRequest) => Response
-  requests?: CapturedRequest[]
-} = {}) {
+function capturingDispatch(
+  options: {
+    reply?: (step: number, request: CapturedRequest) => Response
+    requests?: CapturedRequest[]
+  } = {},
+) {
   const requests = options.requests ?? []
   let step = 0
   return {
@@ -180,7 +154,11 @@ function assertValidConversation(
     assert.notEqual(
       messages[i]?.role,
       messages[i - 1]?.role,
-      label + ': invalid role alternation at index ' + i + ': ' + JSON.stringify(messages.map((m) => m.role)),
+      label +
+        ': invalid role alternation at index ' +
+        i +
+        ': ' +
+        JSON.stringify(messages.map((m) => m.role)),
     )
   }
 
@@ -188,10 +166,18 @@ function assertValidConversation(
     const blocks = blocksOf(messages[i]!)
     const uses = blocks.filter((block) => block.type === 'tool_use').map((block) => block.id)
     if (uses.length > 0) {
-      assert.equal(messages[i]?.role, 'assistant', label + ': tool_use must be in assistant message')
+      assert.equal(
+        messages[i]?.role,
+        'assistant',
+        label + ': tool_use must be in assistant message',
+      )
       const next = messages[i + 1]
       assert.ok(next !== undefined, label + ': tool_use at ' + i + ' has no following user message')
-      assert.equal(next.role, 'user', label + ': tool_use at ' + i + ' not followed by user message')
+      assert.equal(
+        next.role,
+        'user',
+        label + ': tool_use at ' + i + ' not followed by user message',
+      )
       const resultIds = blocksOf(next)
         .filter((block) => block.type === 'tool_result')
         .map((block) => block.tool_use_id)
@@ -205,7 +191,10 @@ function assertValidConversation(
     if (results.length > 0) {
       assert.equal(messages[i]?.role, 'user', label + ': tool_result must be in user message')
       const prev = messages[i - 1]
-      assert.ok(prev !== undefined && prev.role === 'assistant', label + ': orphan tool_result at ' + i)
+      assert.ok(
+        prev !== undefined && prev.role === 'assistant',
+        label + ': orphan tool_result at ' + i,
+      )
       const prevUses = blocksOf(prev)
         .filter((block) => block.type === 'tool_use')
         .map((block) => block.id)
@@ -235,7 +224,11 @@ async function doTurns(
       await runtime.drive(next.report.request_id)
     }
     const report = (await runtime.turn(scope, 't' + i))?.report
-    assert.equal(report?.status, 'completed', 'turn t' + i + ' did not complete: ' + JSON.stringify(report))
+    assert.equal(
+      report?.status,
+      'completed',
+      'turn t' + i + ' did not complete: ' + JSON.stringify(report),
+    )
   }
 }
 
@@ -249,99 +242,37 @@ function tableExists(host: Sql.Host, name: string): boolean {
   return (rows[0]?.length ?? 0) > 0
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-async function createRawBce3756SplitBrain(
-  host: Sql.Host,
-  options: { postRollback?: boolean; tools?: Contracts.HostTool[] } = {},
-): Promise<void> {
-  const tools = options.tools ?? []
-  const withTools = tools.length > 0
-  const toolExec = withTools
-    ? async (request: { input: unknown; name: string }) => ({
-        content: 'echoed:' + JSON.stringify(request.input),
-      })
-    : undefined
-
-  // Phase 1: Pre-switch turns t0, t1 on nanocode_log (gate_log: false)
-  let runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-  await runtime.open(openConfig(tools), {
-    dispatch: capturingDispatch({
-      reply(step) {
-        if (withTools && step === 1) return claudeToolReply(step, 'call_t1', 'echo', { value: 'pre' })
-        return claudeTextReply(step, 'reply_p1_' + step)
-      },
-    }).dispatch,
-    ...(toolExec ? { tool: toolExec } : {}),
-  })
-  await doTurns(runtime, 2, 0)
-  await runtime.dispose()
-
-  await sleepMs(5)
-
-  // Phase 2: Simulate bce3756 unscoped migration failure — hide nanocode_log so
-  // mws_gate starts completely fresh with ONLY t2, t3 (the exact bce3756 bug)
-  host.transaction('log', 'hide_log', [['ALTER TABLE nanocode_log RENAME TO nanocode_log_hidden']], 'write')
-  runtime = await AgentRuntime.instantiate(module, host, {
-    gate_log: true,
-    log_retained_turns: 16,
-    published() {},
-  })
-  await runtime.open(openConfig(tools), {
-    dispatch: capturingDispatch({
-      reply(step) {
-        if (withTools && step === 0) return claudeToolReply(step, 'call_t2', 'echo', { value: 'bce' })
-        return claudeTextReply(step, 'reply_p2_' + step)
-      },
-    }).dispatch,
-    ...(toolExec ? { tool: toolExec } : {}),
-  })
-  await doTurns(runtime, 2, 2)
-  await runtime.dispose()
-  host.transaction('log', 'restore_log', [['ALTER TABLE nanocode_log_hidden RENAME TO nanocode_log']], 'write')
-
-  if (options.postRollback !== false) {
-    await sleepMs(5)
-    // Phase 3: Post-rollback turns t4, t5 written to nanocode_log (gate_log: false)
-    runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(tools), {
-      dispatch: capturingDispatch({
-        reply(step) {
-          if (withTools && step === 0) return claudeToolReply(step, 'call_t4', 'echo', { value: 'post' })
-          return claudeTextReply(step, 'reply_p3_' + step)
-        },
-      }).dispatch,
-      ...(toolExec ? { tool: toolExec } : {}),
-    })
-    await doTurns(runtime, 2, 4)
-    await runtime.dispose()
-  }
-}
-
 describe('merge repair', () => {
   test('a raw bce3756 split-brain session merges t0-t5 in exact order in outgoing model requests across >=5 reopens', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(host)
+    Legacy.load(host, 'split-brain')
 
     assert.ok(!tableExists(host, 'nanocode_gatelog_migrated'), 'no migration marker before repair')
     assert.ok(!tableExists(host, 'mws_gate_bce3756'), 'no backup before repair')
 
-    // Repair on reopen with gate_log: true
     const firstCap = capturingDispatch()
     let runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
     })
     await runtime.open(openConfig(), { dispatch: firstCap.dispatch })
 
     assert.ok(tableExists(host, 'mws_gate_bce3756'), 'backup table should exist')
-    assert.ok(tableExists(host, 'nanocode_gatelog_migrated'), 'migration marker should be written after merge')
+    assert.ok(
+      tableExists(host, 'nanocode_gatelog_migrated'),
+      'migration marker should be written after merge',
+    )
 
-    const marker = host.transaction('log', 'marker', [['SELECT migrated_at FROM nanocode_gatelog_migrated']], 'read')
-    assert.ok(String(marker[0]?.[0]?.[0] ?? '').startsWith('merged:'), 'marker should record merged repair')
+    const marker = host.transaction(
+      'log',
+      'marker',
+      [['SELECT migrated_at FROM nanocode_gatelog_migrated']],
+      'read',
+    )
+    assert.ok(
+      String(marker[0]?.[0]?.[0] ?? '').startsWith('merged:'),
+      'marker should record merged repair',
+    )
 
     // Run t6 and inspect ACTUAL outgoing model HTTP request body
     await doTurns(runtime, 1, 6)
@@ -354,7 +285,9 @@ describe('merge repair', () => {
 
     // Verify event page also exposes ALL merged turns in order
     const page = await runtime.page(scope, 0, 10000)
-    const visibleTurns = [...new Set(page.events.map((e: Contracts.LoggedEvent) => e.request_id).filter(Boolean))]
+    const visibleTurns = [
+      ...new Set(page.events.map((e: Contracts.LoggedEvent) => e.request_id).filter(Boolean)),
+    ]
     assert.deepEqual(visibleTurns, ['t0', 't1', 't2', 't3', 't4', 't5', 't6'])
     await runtime.dispose()
 
@@ -365,7 +298,6 @@ describe('merge repair', () => {
       expected.push('hello ' + turnIdx)
       const cap = capturingDispatch()
       runtime = await AgentRuntime.instantiate(module, host, {
-        gate_log: true,
         log_retained_turns: 16,
         published() {},
       })
@@ -380,10 +312,8 @@ describe('merge repair', () => {
 
   test('repairs a session ALREADY touched by 32e511971 (PK-less mws_gate_bce3756 with duplicate rows)', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(host, { postRollback: false })
+    Legacy.load(host, 'split-brain')
 
-    // Simulate 32e511971 running TWICE: PK-less backup table gets duplicate rows,
-    // no migration marker, and subsequent turns t4-t5 go to nanocode_log
     for (let run = 0; run < 2; run++) {
       host.transaction(
         'log',
@@ -395,16 +325,9 @@ describe('merge repair', () => {
         'write',
       )
     }
-    await sleepMs(5)
-    let runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await doTurns(runtime, 2, 4)
-    await runtime.dispose()
 
-    // Now reopen with gate_log: true — our repair must merge t0-t1 + t2-t3 + t4-t5 cleanly
     const cap = capturingDispatch()
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
+    let runtime = await AgentRuntime.instantiate(module, host, {
       log_retained_turns: 16,
       published() {},
     })
@@ -424,13 +347,16 @@ describe('merge repair', () => {
       expected.push('hello ' + turnIdx)
       const reopenCap = capturingDispatch()
       runtime = await AgentRuntime.instantiate(module, host, {
-        gate_log: true,
         log_retained_turns: 16,
         published() {},
       })
       await runtime.open(openConfig(), { dispatch: reopenCap.dispatch })
       await doTurns(runtime, 1, turnIdx)
-      assertValidConversation(reopenCap.requests[0]!.messages, expected, '32e511971 reopen ' + reopen)
+      assertValidConversation(
+        reopenCap.requests[0]!.messages,
+        expected,
+        '32e511971 reopen ' + reopen,
+      )
       await runtime.dispose()
     }
     host.close()
@@ -438,7 +364,7 @@ describe('merge repair', () => {
 
   test('repairs when mws_gate and mws_root were cleared leaving only mws_gate_bce3756 and nanocode_log', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(host)
+    Legacy.load(host, 'split-brain')
 
     // Back up mws_gate like 32e511971, then clear mws_gate and mws_root completely
     host.transaction(
@@ -455,7 +381,6 @@ describe('merge repair', () => {
 
     const cap = capturingDispatch()
     const runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
     })
@@ -472,11 +397,10 @@ describe('merge repair', () => {
 
   test('preserves tool_use and tool_result pairing across pre-switch, bce3756-window, and post-rollback turns', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(host, { tools: [echoTool] })
+    Legacy.load(host, 'split-brain-tools')
 
     const cap = capturingDispatch()
     let runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
     })
@@ -499,13 +423,16 @@ describe('merge repair', () => {
         .filter((block) => block.type === 'tool_use')
         .map((block) => block.id),
     )
-    assert.deepEqual(toolIds, ['call_t1', 'call_t2', 'call_t4'], 'all three eras tool calls present in order')
+    assert.deepEqual(
+      toolIds,
+      ['call_t1', 'call_t2', 'call_t4'],
+      'all three eras tool calls present in order',
+    )
     await runtime.dispose()
 
     // Reopen and verify tool pairing persists
     const cap2 = capturingDispatch()
     runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
     })
@@ -526,33 +453,10 @@ describe('merge repair', () => {
   test('overlapping mws_gate (t0-t3) and nanocode_log (t0-t1, t4-t5) merges without duplicating t0-t1', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
 
-    // Phase 1: t0, t1 on nanocode_log
-    let runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await doTurns(runtime, 2, 0)
-    await runtime.dispose()
+    Legacy.load(host, 'rollback')
 
-    // Phase 2: Properly migrate t0-t1 to gate log, then run t2-t3 on gate log
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
-      log_retained_turns: 16,
-      published() {},
-    })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await doTurns(runtime, 2, 2)
-    await runtime.dispose()
-
-    // Phase 3: Rollback — drop marker, add t4-t5 on nanocode_log
-    host.transaction('log', 'drop_marker', [['DROP TABLE IF EXISTS nanocode_gatelog_migrated']], 'write')
-    runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await doTurns(runtime, 2, 4)
-    await runtime.dispose()
-
-    // Phase 4: Reopen with gate_log: true — merges without duplicating t0-t1
     const cap = capturingDispatch()
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
+    const runtime = await AgentRuntime.instantiate(module, host, {
       log_retained_turns: 16,
       published() {},
     })
@@ -569,11 +473,10 @@ describe('merge repair', () => {
 
   test('a bce3756 session without post-rollback turns merges t0-t1 and t2-t3 in order', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(host, { postRollback: false })
+    Legacy.load(host, 'split-brain-no-rollback')
 
     const cap = capturingDispatch()
     const runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
     })
@@ -590,11 +493,10 @@ describe('merge repair', () => {
 
   test('resume: true path repairs split-brain without sending an unmerged speculative request', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(host)
+    Legacy.load(host, 'split-brain')
 
     const cap = capturingDispatch()
     const runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
       resume: true,
@@ -613,7 +515,11 @@ describe('merge repair', () => {
 
   test('orders turns by timestamp window even when request IDs are non-monotonic', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    const submitTurn = async (runtime: AgentRuntime.AgentRuntime, request_id: string, prompt: string) => {
+    const submitTurn = async (
+      runtime: AgentRuntime.AgentRuntime,
+      request_id: string,
+      prompt: string,
+    ) => {
       await runtime.submit(scope, { metadata: {}, prompt, request_id })
       for (;;) {
         const next = (await runtime.pending(scope))[0]
@@ -624,40 +530,10 @@ describe('merge repair', () => {
       assert.equal(report?.status, 'completed')
     }
 
-    // Phase 1: pre-switch with reverse-lexicographical IDs
-    let runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await submitTurn(runtime, 'z-pre-0', 'pre 0')
-    await submitTurn(runtime, 'y-pre-1', 'pre 1')
-    await runtime.dispose()
-
-    await sleepMs(15)
-
-    // Phase 2: bce3756 window with IDs smaller than pre-switch IDs
-    host.transaction('log', 'hide_log', [['ALTER TABLE nanocode_log RENAME TO nanocode_log_hidden']], 'write')
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
-      log_retained_turns: 16,
-      published() {},
-    })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await submitTurn(runtime, 'a-bce-2', 'bce 2')
-    await submitTurn(runtime, 'b-bce-3', 'bce 3')
-    await runtime.dispose()
-    host.transaction('log', 'restore_log', [['ALTER TABLE nanocode_log_hidden RENAME TO nanocode_log']], 'write')
-
-    await sleepMs(15)
-
-    // Phase 3: post-rollback with mixed IDs
-    runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: capturingDispatch().dispatch })
-    await submitTurn(runtime, 'm-post-4', 'post 4')
-    await submitTurn(runtime, 'c-post-5', 'post 5')
-    await runtime.dispose()
+    Legacy.load(host, 'non-monotonic')
 
     const cap = capturingDispatch()
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
+    const runtime = await AgentRuntime.instantiate(module, host, {
       log_retained_turns: 16,
       published() {},
     })
@@ -675,7 +551,7 @@ describe('merge repair', () => {
   test('crash-at-every-step idempotency — crashing before or after every write transaction yields identical merged state', async () => {
     // First measure how many write transactions a full repair executes
     const probeHost = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createRawBce3756SplitBrain(probeHost)
+    Legacy.load(probeHost, 'split-brain')
     const writeOps: string[] = []
     const countingHost: Contracts.SqlHost = {
       sole_writer: true,
@@ -685,7 +561,6 @@ describe('merge repair', () => {
       },
     }
     const probeRuntime = await AgentRuntime.instantiate(module, countingHost, {
-      gate_log: true,
       log_retained_turns: 16,
       published() {},
     })
@@ -693,13 +568,16 @@ describe('merge repair', () => {
     await probeRuntime.dispose()
     probeHost.close()
 
-    assert.ok(writeOps.length >= 4, 'expected >= 4 write transactions during merge repair, got ' + writeOps.join(', '))
+    assert.ok(
+      writeOps.length >= 4,
+      'expected >= 4 write transactions during merge repair, got ' + writeOps.join(', '),
+    )
 
     // Crash BEFORE commit AND AFTER commit at EVERY write transaction boundary
     for (const mode of ['before', 'after'] as const) {
       for (let crashAt = 1; crashAt <= writeOps.length; crashAt++) {
         const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-        await createRawBce3756SplitBrain(host)
+        Legacy.load(host, 'split-brain')
 
         let writeCount = 0
         let dead = false
@@ -725,7 +603,6 @@ describe('merge repair', () => {
         }
 
         const crashed = await AgentRuntime.instantiate(module, crashingHost, {
-          gate_log: true,
           log_retained_turns: 16,
           published() {},
         })
@@ -739,7 +616,6 @@ describe('merge repair', () => {
         // Retry cleanly after crash and verify full merged history in outgoing model request
         const cap = capturingDispatch()
         let recovered = await AgentRuntime.instantiate(module, host, {
-          gate_log: true,
           log_retained_turns: 16,
           published() {},
         })
@@ -753,13 +629,20 @@ describe('merge repair', () => {
         await recovered.dispose()
 
         // Verify subsequent reopens stay clean
-        const expected = ['hello 0', 'hello 1', 'hello 2', 'hello 3', 'hello 4', 'hello 5', 'hello 6']
+        const expected = [
+          'hello 0',
+          'hello 1',
+          'hello 2',
+          'hello 3',
+          'hello 4',
+          'hello 5',
+          'hello 6',
+        ]
         for (let reopen = 0; reopen < 2; reopen++) {
           const turnIdx = 7 + reopen
           expected.push('hello ' + turnIdx)
           const reopenCap = capturingDispatch()
           recovered = await AgentRuntime.instantiate(module, host, {
-            gate_log: true,
             log_retained_turns: 16,
             published() {},
           })
@@ -817,11 +700,19 @@ describe('merge repair', () => {
     for (const t of expectedTurns) {
       assert.ok(
         historyUserPrompts.some((p) => p.includes('hello ' + t)),
-        label + ': model request body must contain prompt "hello ' + t + '" but got: ' + JSON.stringify(historyUserPrompts),
+        label +
+          ': model request body must contain prompt "hello ' +
+          t +
+          '" but got: ' +
+          JSON.stringify(historyUserPrompts),
       )
       assert.ok(
         assistantResponses.some((r) => r.includes('reply ' + t)),
-        label + ': model request body must contain response "reply ' + t + '" but got: ' + JSON.stringify(assistantResponses),
+        label +
+          ': model request body must contain response "reply ' +
+          t +
+          '" but got: ' +
+          JSON.stringify(assistantResponses),
       )
     }
 
@@ -832,43 +723,26 @@ describe('merge repair', () => {
       const idxB = historyUserPrompts.findIndex((p) => p.includes('hello ' + b))
       assert.ok(
         idxA < idxB,
-        label + ': prompt "hello ' + a + '" (at ' + idxA + ') must appear before "hello ' + b + '" (at ' + idxB + ')',
+        label +
+          ': prompt "hello ' +
+          a +
+          '" (at ' +
+          idxA +
+          ') must appear before "hello ' +
+          b +
+          '" (at ' +
+          idxB +
+          ')',
       )
     }
   }
 
-  async function createSplitBrain(host: Sql.Host): Promise<void> {
-    let step = 0
-    const sequentialDispatch = async () => claudeTextReply(step++)
-
-    let runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: sequentialDispatch })
-    await doTurns(runtime, 2)
-    await runtime.dispose()
-
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
-      log_retained_turns: 16,
-      published() {},
-    })
-    await runtime.open(openConfig(), { dispatch: sequentialDispatch })
-    await doTurns(runtime, 2, 2)
-    await runtime.dispose()
-
-    host.transaction('log', 'drop_marker', [['DROP TABLE IF EXISTS nanocode_gatelog_migrated']], 'write')
-    runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: sequentialDispatch })
-    await doTurns(runtime, 2, 4)
-    await runtime.dispose()
-  }
-
   test('ACCEPTANCE: after repair + >=5 reopens, model request body contains t0-t5 in order', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    await createSplitBrain(host)
+    Legacy.load(host, 'rollback')
     for (let reopen = 0; reopen < 6; reopen++) {
       const { dispatch: cd, requests: bodies } = capturingDispatch()
       const runtime = await AgentRuntime.instantiate(module, host, {
-        gate_log: true,
         log_retained_turns: 16,
         published() {},
       })
@@ -878,16 +752,28 @@ describe('merge repair', () => {
       for (const t of ['t0', 't1', 't2', 't3', 't4', 't5']) {
         assert.ok(
           pageTurns.includes(t),
-          'reopen ' + reopen + ': event page must include ' + t + ', got: ' + JSON.stringify(pageTurns),
+          'reopen ' +
+            reopen +
+            ': event page must include ' +
+            t +
+            ', got: ' +
+            JSON.stringify(pageTurns),
         )
       }
-      await runtime.submit(scope, { request_id: 'r' + reopen, prompt: 'check ' + reopen, metadata: {} })
+      await runtime.submit(scope, {
+        request_id: 'r' + reopen,
+        prompt: 'check ' + reopen,
+        metadata: {},
+      })
       for (;;) {
         const next = (await runtime.pending(scope))[0]
         if (!next) break
         await runtime.drive(next.report.request_id)
       }
-      assert.ok(bodies.length > 0, 'reopen ' + reopen + ': should have captured at least one model request')
+      assert.ok(
+        bodies.length > 0,
+        'reopen ' + reopen + ': should have captured at least one model request',
+      )
       assertModelBodyHasTurns(bodies[bodies.length - 1]!, [0, 1, 2, 3, 4, 5], 'reopen ' + reopen)
       await runtime.dispose()
     }
@@ -896,26 +782,10 @@ describe('merge repair', () => {
 
   test('ACCEPTANCE: session without post-rollback turns (t0..t3) has all in model request', async () => {
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
-    let step = 0
-    const sequentialDispatch = async () => claudeTextReply(step++)
-
-    let runtime = await AgentRuntime.instantiate(module, host, { gate_log: false, published() {} })
-    await runtime.open(openConfig(), { dispatch: sequentialDispatch })
-    await doTurns(runtime, 2)
-    await runtime.dispose()
-    runtime = await AgentRuntime.instantiate(module, host, {
-      gate_log: true,
-      log_retained_turns: 16,
-      published() {},
-    })
-    await runtime.open(openConfig(), { dispatch: sequentialDispatch })
-    await doTurns(runtime, 2, 2)
-    await runtime.dispose()
-    host.transaction('log', 'drop_marker', [['DROP TABLE IF EXISTS nanocode_gatelog_migrated']], 'write')
+    Legacy.load(host, 'rollback-no-post')
     for (let reopen = 0; reopen < 6; reopen++) {
       const { dispatch: cd, requests: bodies } = capturingDispatch()
-      runtime = await AgentRuntime.instantiate(module, host, {
-        gate_log: true,
+      const runtime = await AgentRuntime.instantiate(module, host, {
         log_retained_turns: 16,
         published() {},
       })
@@ -925,10 +795,19 @@ describe('merge repair', () => {
       for (const t of ['t0', 't1', 't2', 't3']) {
         assert.ok(
           pageTurns.includes(t),
-          'reopen ' + reopen + ': event page must include ' + t + ', got: ' + JSON.stringify(pageTurns),
+          'reopen ' +
+            reopen +
+            ': event page must include ' +
+            t +
+            ', got: ' +
+            JSON.stringify(pageTurns),
         )
       }
-      await runtime.submit(scope, { request_id: 'r' + reopen, prompt: 'check ' + reopen, metadata: {} })
+      await runtime.submit(scope, {
+        request_id: 'r' + reopen,
+        prompt: 'check ' + reopen,
+        metadata: {},
+      })
       for (;;) {
         const next = (await runtime.pending(scope))[0]
         if (!next) break

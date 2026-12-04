@@ -3514,8 +3514,33 @@ async fn migrate_onelog(
             .await
             .map_err(text)?;
         let gate_facts = harness_facts(raw_gate_facts)?;
-        let (log_preamble, log_turns) = group_turns(log_facts, &log_turn_times);
+        let (log_preamble, mut log_turns) = group_turns(log_facts, &log_turn_times);
         let (gate_preamble, gate_turns) = group_turns(gate_facts, &BTreeMap::new());
+        if migrating.remerge
+            && gate_turns
+                .iter()
+                .any(|gate| log_turns.iter().all(|log| log.turn != gate.turn))
+        {
+            for chunk in log_turns.iter_mut().filter(|chunk| !finished_turn(chunk)) {
+                while chunk
+                    .facts
+                    .last()
+                    .is_some_and(|fact| matches!(fact, Fact::ModelOut(_) | Fact::Intent(_)))
+                {
+                    chunk.facts.pop();
+                }
+                chunk.facts.push(Fact::Marker(Marker::Status {
+                    turn: chunk.turn.clone(),
+                    status: nanocode_durability_core::TurnStatus::Finished {
+                        cost_usd: None,
+                        last: 0,
+                        outcome: nanocode_durability_core::Outcome::Failed,
+                        result: RawValue::NULL.to_owned(),
+                    },
+                }));
+                chunk.messages = count_turn_messages(&chunk.facts);
+            }
+        }
         let merged = if migrating.remerge {
             let open: Vec<&str> = log_turns
                 .iter()
@@ -3582,6 +3607,29 @@ async fn migrate_onelog(
         source_history.record(fact);
     }
     let (source_history, source_unfinished) = source_history.finish();
+    let in_flight: Vec<String> = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Intent(intent)
+                if intent
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| source_unfinished.contains(turn))
+                    && !effects.of(&intent.tool).needs_row()
+                    && !facts.iter().any(|(_, other)| {
+                        matches!(other, Fact::EffectResult(result) if result.call_id == intent.call_id)
+                    }) =>
+            {
+                Some(format!(
+                    "intent {} {} {}",
+                    intent.turn.as_deref().unwrap_or(""),
+                    intent.call_id,
+                    intent.tool
+                ))
+            }
+            _ => None,
+        })
+        .collect();
     if !source_unfinished.is_empty() && !migrating.unfinished && !migrating.remerge {
         return Ok(json!({
             "migrated": false,
@@ -3708,7 +3756,7 @@ async fn migrate_onelog(
         .collect();
     let source_history: Vec<String> = source_history
         .into_iter()
-        .filter(|entry| !running.contains(entry))
+        .filter(|entry| !running.contains(entry) && !in_flight.contains(entry))
         .collect();
     let resulted = |entry: &String| {
         entry

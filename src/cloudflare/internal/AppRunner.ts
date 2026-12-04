@@ -194,12 +194,9 @@ type WarmSession<E extends App.Env> = {
   attachedHands: Lease.AttachedHand[]
   configKey: string
   epoch: number
-  gateLog: boolean
   handVersion: number
-  hasLegacyLog: boolean
   lastUsedAt: number
   metadata: Record<string, string>
-  migrated: boolean
   pendingTurns: Lease.PendingTurn[]
   recorded: boolean
   ref: RunnerRef<E>
@@ -680,7 +677,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     provider: Contracts.ModelProvider,
     model: string | undefined,
     attachedHands: readonly Lease.AttachedHand[],
-    gateLog: boolean,
   ): string {
     return JSON.stringify([
       provider,
@@ -695,7 +691,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor.web_search ?? null,
       descriptor.project_instructions ?? '',
       attachedHands,
-      gateLog,
     ])
   }
 
@@ -704,11 +699,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     descriptor: App.SessionDescriptor
     env: E
     epoch: number
-    gateLog: boolean
-    omitMemoryBudget?: boolean | undefined
     readOnly?: boolean | undefined
     ref: RunnerRef<E>
-    resume: boolean
     scope: string
     sessionDate: string
     sessionId: string
@@ -894,13 +886,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ...(openOptions.readOnly
         ? {}
         : { blobs: RemoteSql.blobs(() => ref.stub, { epoch: openOptions.epoch }) }),
-      gate_log: openOptions.gateLog,
       ...(app.gateSnapshots ? { gate_snapshots: true } : {}),
       live: (events) => ref.live(events),
+      log_migrate_unfinished: true,
       log_retained_turns: app.retainedTurns,
-      ...(openOptions.omitMemoryBudget ? {} : { memory_budget: memoryBudget }),
+      memory_budget: memoryBudget,
       published: (events, bytes) => ref.published(events, bytes),
-      resume: openOptions.resume,
+      resume: true,
       wake() {},
       ...(env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
         ? {}
@@ -1217,8 +1209,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing &&
       !acquireOptions.forceBegin &&
       !needsHandSync &&
-      existing.gateLog &&
-      !existing.hasLegacyLog &&
       existing.runtime.reusable &&
       existing.runtime.memoryBytes <= retireBytes
     ) {
@@ -1255,7 +1245,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         descriptor.provider ?? 'claude',
         descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
         existing.attachedHands,
-        existing.gateLog,
       )
       if (existing.configKey === nextConfigKey) {
         existing.ref.abort = new AbortController()
@@ -1317,21 +1306,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const attachedHands = begun.attached_hands ?? []
     const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
     const legacy = await SessionMigration.prepareLegacy({ begun, stub })
-    const useGateLog = (app.gateLog ?? true) && legacy.mode !== 'split_brain'
 
     if (
       existing &&
+      legacy.mode === 'gate' &&
       existing.epoch === begun.epoch &&
       existing.runtime.reusable &&
       existing.runtime.memoryBytes <= retireBytes &&
-      existing.gateLog === useGateLog &&
       existing.configKey ===
         configDigest(
           descriptor,
           descriptor.provider ?? 'claude',
           descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
           attachedHands,
-          useGateLog,
         )
     ) {
       existing.attachedHands = attachedHands
@@ -1378,215 +1365,62 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
     }
 
-    let gateLog = useGateLog
-    let migrated = begun.migrated ?? false
-    let runtime: AgentRuntime.AgentRuntime
-
-    if (legacy.mode === 'remerge') {
-      let merging: AgentRuntime.AgentRuntime | undefined
-      try {
-        const drainRuntime = await openRuntime({
-          attachedHands,
-          descriptor,
-          env,
-          epoch: begun.epoch,
-          gateLog: false,
-          omitMemoryBudget: true,
-          ref,
-          resume: false,
-          scope,
-          sessionDate,
-          sessionId: begun.session_id,
-          sql: remoteSql,
-          stub,
-        })
-        try {
-          const unfinished = await drainRuntime.pending(scope)
-          if (unfinished[0] !== undefined) {
-            await driveToCompletion({
-              activeKey: key,
-              descriptor,
-              ref,
-              remoteSql,
-              requestId: unfinished[0].report.request_id,
-              runtime: drainRuntime,
-              scope,
-              sessionId: begun.session_id,
-            })
-          }
-        } finally {
-          await drainRuntime.dispose().catch(() => undefined)
-        }
-        merging = await openRuntime({
-          attachedHands,
-          descriptor,
-          env,
-          epoch: begun.epoch,
-          gateLog: app.gateLog ?? true,
-          ref,
-          resume: app.gateLog ?? true,
-          scope,
-          sessionDate,
-          sessionId: begun.session_id,
-          sql: remoteSql,
-          stub,
-        })
-        await merging.pending(scope)
-        if (!(await stub.readMeta({ scope })).migrated)
-          throw new Error('turn log re-merge left the session unmerged')
-        runtime = merging
-        migrated = true
-      } catch (error) {
-        if (error instanceof RemoteSql.StaleLeaseError) throw error
-        await merging?.dispose().catch(() => undefined)
-        gateLog = false
-        migrated = false
-        runtime = await openRuntime({
-          attachedHands,
-          descriptor,
-          env,
-          epoch: begun.epoch,
-          gateLog: false,
-          ref,
-          resume: false,
-          scope,
-          sessionDate,
-          sessionId: begun.session_id,
-          sql: remoteSql,
-          stub,
-        })
-      }
-    } else if (legacy.mode === 'migrate' || legacy.mode === 'split_brain') {
-      if (legacy.mode === 'split_brain') {
-        runtime = await openRuntime({
-          attachedHands,
-          descriptor,
-          env,
-          epoch: begun.epoch,
-          gateLog: app.gateLog ?? true,
-          ref,
-          resume: app.gateLog ?? true,
-          scope,
-          sessionDate,
-          sessionId: begun.session_id,
-          sql: remoteSql,
-          stub,
-        })
-        await runtime.pending(scope).catch(() => [])
-        const afterSplit = await stub.readMeta({ scope })
-        gateLog = afterSplit.migrated
-        migrated = afterSplit.migrated
-      } else {
-        try {
-          runtime = await openRuntime({
-            attachedHands,
-            descriptor,
-            env,
-            epoch: begun.epoch,
-            gateLog: app.gateLog ?? true,
-            ref,
-            resume: app.gateLog ?? true,
-            scope,
-            sessionDate,
-            sessionId: begun.session_id,
-            sql: remoteSql,
-            stub,
-          })
-          await runtime.pending(scope)
-          const afterCheck = await stub.readMeta({ scope })
-          if (!afterCheck.migrated) {
-            await runtime.dispose().catch(() => undefined)
-            await stub.clearPartialGates({ epoch: begun.epoch })
-            const drainRuntime = await openRuntime({
-              attachedHands,
-              descriptor,
-              env,
-              epoch: begun.epoch,
-              gateLog: false,
-              omitMemoryBudget: true,
-              ref,
-              resume: false,
-              scope,
-              sessionDate,
-              sessionId: begun.session_id,
-              sql: remoteSql,
-              stub,
-            })
-            try {
-              const unfinished = await drainRuntime.pending(scope)
-              if (unfinished.length > 0 || ref.pendingSteers.length > 0) {
-                await driveToCompletion({
-                  activeKey: key,
-                  descriptor,
-                  ref,
-                  remoteSql,
-                  requestId:
-                    unfinished[0]?.report.request_id ??
-                    ref.pendingSteers[0]?.request_id ??
-                    'migrate-drain',
-                  runtime: drainRuntime,
-                  scope,
-                  sessionId: begun.session_id,
-                })
-              }
-            } finally {
-              await drainRuntime.dispose().catch(() => undefined)
-            }
-            runtime = await openRuntime({
-              attachedHands,
-              descriptor,
-              env,
-              epoch: begun.epoch,
-              gateLog: app.gateLog ?? true,
-              ref,
-              resume: app.gateLog ?? true,
-              scope,
-              sessionDate,
-              sessionId: begun.session_id,
-              sql: remoteSql,
-              stub,
-            })
-            await runtime.pending(scope)
-          }
-          await SessionMigration.finishLegacy({ epoch: begun.epoch, stub })
-          migrated = true
-        } catch (error) {
-          if (error instanceof RemoteSql.StaleLeaseError) throw error
-          await stub.clearPartialGates({ epoch: begun.epoch }).catch(() => undefined)
-          await SessionMigration.finishLegacy({ epoch: begun.epoch, stub }).catch(() => undefined)
-          gateLog = false
-          migrated = false
-          runtime = await openRuntime({
-            attachedHands,
-            descriptor,
-            env,
-            epoch: begun.epoch,
-            gateLog: false,
-            ref,
-            resume: false,
-            scope,
-            sessionDate,
-            sessionId: begun.session_id,
-            sql: remoteSql,
-            stub,
-          })
-        }
-      }
-    } else {
-      runtime = await openRuntime({
+    const open = () =>
+      openRuntime({
         attachedHands,
         descriptor,
         env,
         epoch: begun.epoch,
-        gateLog,
         ref,
-        resume: gateLog,
         scope,
         sessionDate,
         sessionId: begun.session_id,
         sql: remoteSql,
         stub,
       })
+    const runtime = await (async () => {
+      if (legacy.mode === 'gate') return open()
+      let opened: AgentRuntime.AgentRuntime | undefined
+      try {
+        opened = await open()
+        await opened.pending(scope)
+        if (!(await stub.readMeta({ scope })).migrated)
+          throw new Error('migrate_one_log wrote no migration marker')
+        if (legacy.mode === 'migrate')
+          await SessionMigration.finishLegacy({ epoch: begun.epoch, stub })
+        return opened
+      } catch (error) {
+        await opened?.dispose().catch(() => undefined)
+        if (error instanceof RemoteSql.StaleLeaseError) throw error
+        if (legacy.mode === 'migrate') {
+          await stub.clearPartialGates({ epoch: begun.epoch }).catch(() => undefined)
+          await SessionMigration.finishLegacy({ epoch: begun.epoch, stub }).catch(() => undefined)
+        }
+        throw new Error(
+          `session scope ${scope} did not move its turn log onto the gate log (${legacy.mode}); its turn log is kept: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    })()
+
+    if (legacy.mode !== 'gate') {
+      const unfinished = await runtime.pending(scope)
+      if (unfinished.length > 0 || ref.pendingSteers.length > 0) {
+        await driveToCompletion({
+          activeKey: key,
+          descriptor,
+          ref,
+          remoteSql,
+          requestId:
+            unfinished[0]?.report.request_id ?? ref.pendingSteers[0]?.request_id ?? 'migrate-drain',
+          runtime,
+          scope,
+          sessionId: begun.session_id,
+        }).catch(async (error: unknown) => {
+          await runtime.dispose().catch(() => undefined)
+          throw error
+        })
+      }
     }
 
     const nextMeta: Record<string, string> = {
@@ -1608,15 +1442,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         descriptor.provider ?? 'claude',
         descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
         attachedHands,
-        gateLog,
       ),
       epoch: begun.epoch,
-      gateLog,
       handVersion: ref.handVersion,
-      hasLegacyLog: legacy.mode === 'split_brain',
       lastUsedAt: Date.now(),
       metadata: nextMeta,
-      migrated,
       pendingTurns: [...(begun.pending_turns ?? [])],
       recorded: begun.recorded ?? false,
       ref,
@@ -1972,11 +1802,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function openReadOnlyRuntime(
-    meta: ReadMeta,
+    read: ReadMeta,
     env: E,
     params: SessionParams,
   ): Promise<AgentRuntime.AgentRuntime> {
     const { descriptor, scope, stub } = params
+    const meta = await (async () => {
+      if (!read.has_legacy_log || read.migrated) return read
+      await resumeSession(env, params)
+      const moved = await stub.readMeta({ scope })
+      if (moved.has_legacy_log && !moved.migrated)
+        throw new Error(`session scope ${scope} has not moved its turn log onto the gate log`)
+      return moved
+    })()
     const provider =
       (meta.metadata.model_provider as Contracts.ModelProvider | undefined) ?? 'claude'
     const readDescriptor: App.SessionDescriptor = {
@@ -1995,7 +1833,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         meta.metadata.subagents === undefined ? undefined : meta.metadata.subagents === 'true',
     }
     const readSql = RemoteSql.readOnly(stub, { valueLimit: meta.value_limit })
-    const useGateLog = (app.gateLog ?? true) && (!meta.has_legacy_log || meta.migrated)
     const ref: RunnerRef<E> = {
       abort: new AbortController(),
       attachedHands: meta.attached_hands,
@@ -2016,10 +1853,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor: readDescriptor,
       env,
       epoch: 0,
-      gateLog: useGateLog,
       readOnly: true,
       ref,
-      resume: useGateLog,
       scope,
       sessionDate: meta.session_date ?? new Date().toISOString().slice(0, 10),
       sessionId: meta.session_id ?? '',

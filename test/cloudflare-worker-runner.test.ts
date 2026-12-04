@@ -8,6 +8,7 @@ import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
 import workerdModule from 'workerd'
+import * as Legacy from './legacy-fixtures.shared.ts'
 
 const here = Path.dirname(fileURLToPath(import.meta.url))
 const root = Path.resolve(here, '..')
@@ -26,6 +27,17 @@ type RunningWorkerd = {
   dir: string
   log: () => string
   proc: ChildProcess
+}
+
+function seedLegacy(base: string, options: { fixture: string; session: string }) {
+  return fetch(base + '/test/seed-legacy', {
+    body: JSON.stringify({
+      session: options.session,
+      statements: Legacy.session(options.fixture).statements,
+    }),
+    headers: authHeaders,
+    method: 'POST',
+  })
 }
 
 async function bundleWorker(dir: string): Promise<string[]> {
@@ -377,14 +389,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('Legacy nanocode_log migrates one-shot to mws_gate and crash-retry is idempotent', async () => {
     const session = 'legacy-migrate'
-    const seeded = await fetch(running.base + '/test/seed-legacy', {
-      body: JSON.stringify({
-        prompts: ['legacy prompt 1', 'legacy prompt 2'],
-        session,
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
+    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-2', session })
     Assert.equal(seeded.status, 200)
     const seededJson = (await seeded.json()) as { ok: boolean }
     Assert.equal(seededJson.ok, true)
@@ -420,14 +425,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('Crash-interrupted migration cleans partial mws_gate rows and retries cleanly', async () => {
     const session = 'crash-retry-mig'
-    const seeded = await fetch(running.base + '/test/seed-legacy', {
-      body: JSON.stringify({
-        prompts: ['before crash prompt 1'],
-        session,
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
+    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })
     Assert.equal(seeded.status, 200)
 
     await fetch(running.base + '/test/exec', {
@@ -467,15 +465,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('Mid-turn unfinished legacy turn and pending steer resume cleanly before migration', async () => {
     const session = 'mid-turn-mig'
-    const seeded = await fetch(running.base + '/test/seed-legacy', {
-      body: JSON.stringify({
-        prompts: ['completed legacy 1'],
-        session,
-        unfinished_prompt: 'unfinished legacy mid-turn',
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
+    const seeded = await seedLegacy(running.base, { fixture: 'worker-mid-turn', session })
     Assert.equal(seeded.status, 200)
 
     const steered = (await (
@@ -513,7 +503,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
     ).json()) as { requests: { messages: unknown[] }[] }
     const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('completed legacy 1'))
+    Assert.ok(lastMessages.includes('legacy prompt 1'))
     Assert.ok(lastMessages.includes('unfinished legacy mid-turn'))
     Assert.ok(lastMessages.includes('pending steer during legacy crash'))
     Assert.ok(lastMessages.includes('post-resume migrated turn'))
@@ -521,19 +511,8 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('Referred-ModelOut legacy session migrates to mws_gate without data loss', async () => {
     const session = 'referred-fallback'
-    const r1 = await fetch(running.base + '/test/legacy-turn?session=' + session, {
-      body: JSON.stringify({
-        claude_orchestration: 'direct',
-        model: 'claude-haiku-5-5',
-        prompt: 'referred legacy prompt 1',
-        provider: 'claude',
-        request_id: 'ref1',
-      }),
-      headers: { ...authHeaders, accept: 'text/event-stream' },
-      method: 'POST',
-    })
-    Assert.equal(r1.status, 200)
-    await r1.text()
+    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })
+    Assert.equal(seeded.status, 200)
 
     const restartFile = Path.join(dir, 'config.capnp')
     await stopWorkerd(running)
@@ -556,7 +535,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
     ).json()) as { requests: { messages: unknown[] }[] }
     const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('referred legacy prompt 1'))
+    Assert.ok(lastMessages.includes('legacy prompt 1'))
     Assert.ok(lastMessages.includes('fallback continuation prompt 2'))
   })
 
@@ -566,11 +545,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       (await (
         await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
       ).json()) as { tables: Record<string, number> }
-    const seeded = await fetch(running.base + '/test/seed-legacy', {
-      body: JSON.stringify({ prompts: ['marker prompt 1', 'marker prompt 2'], session }),
-      headers: authHeaders,
-      method: 'POST',
-    })
+    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-2', session })
     Assert.equal(seeded.status, 200)
 
     const migrated = await postTurn(running.base, session, {
@@ -588,11 +563,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       headers: authHeaders,
       method: 'POST',
     })
-    const appended = await fetch(running.base + '/test/seed-legacy', {
-      body: JSON.stringify({ first: 4, prompts: ['turn log prompt 4'], session }),
-      headers: authHeaders,
-      method: 'POST',
-    })
+    const appended = await seedLegacy(running.base, { fixture: 'worker-legacy-4', session })
     Assert.equal(appended.status, 200)
 
     await stopWorkerd(running)
@@ -622,8 +593,8 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     ).json()) as { requests: { messages: unknown[] }[] }
     const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
     const order = [
-      'marker prompt 1',
-      'marker prompt 2',
+      'legacy prompt 1',
+      'legacy prompt 2',
       'gate log prompt 3',
       'turn log prompt 4',
       'remerged prompt 5',
@@ -703,14 +674,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('bce3756 split-brain session is preserved intact by WorkerRunner and SessionMigration', async () => {
     const session = 'bce3756-split'
-    const seeded = await fetch(running.base + '/test/seed-legacy', {
-      body: JSON.stringify({
-        prompts: ['pre-switch turn 1'],
-        session,
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
+    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })
     Assert.equal(seeded.status, 200)
 
     const tWindow = await postTurn(running.base, session, {
@@ -760,7 +724,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
     ).json()) as { requests: { messages: unknown[] }[] }
     const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('pre-switch turn 1'))
+    Assert.ok(lastMessages.includes('legacy prompt 1'))
     Assert.ok(lastMessages.includes('bce3756-window turn 2'))
     Assert.ok(lastMessages.includes('post-repair turn 3'))
 

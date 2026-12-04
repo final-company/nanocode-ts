@@ -1979,7 +1979,7 @@ async function create(
                   unfinished: merging || hostOptions.log_migrate_unfinished === true,
                   workspace,
                 })) as Record<string, unknown>
-                if (result.verified) {
+                if (result.verified || result.reason === 'no facts') {
                   await sql.transaction(
                     'log',
                     'migrate_marker',

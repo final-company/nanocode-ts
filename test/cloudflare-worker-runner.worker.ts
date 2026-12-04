@@ -1,5 +1,4 @@
 import wasm from 'nanocode-ts/nanocode_wasm.wasm'
-import * as AgentRuntime from '../src/AgentRuntime.ts'
 import type * as Contracts from '../src/Contracts.ts'
 import * as Remote from '../src/Remote.ts'
 import * as App from '../src/cloudflare/App.ts'
@@ -159,17 +158,6 @@ export const nanocode = App.create<Env>({
   workspace: {},
 })
 
-export const legacyApp = App.create<Env>({
-  authenticate: (request, env) =>
-    Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
-  egress: (env) =>
-    Forward.create({ fetch: (request, dispatch) => fakeModel(request, env, dispatch) }),
-  gateLog: false,
-  hands: 'attached',
-  subagents: false,
-  workspace: false,
-})
-
 const gateStoreFactory = GateStore.create()
 export const GateStoreObject = gateStoreFactory.GateStore
 
@@ -323,12 +311,7 @@ export default {
     }
 
     if (url.pathname === '/test/seed-legacy' && request.method === 'POST') {
-      const body = (await request.json()) as {
-        first?: number
-        prompts: string[]
-        session: string
-        unfinished_prompt?: string
-      }
+      const body = (await request.json()) as { session: string; statements: string[] }
       const stub = stubFor(env, body.session)
       const begun = await stub.begin({ scope: 'owner' })
       if (begun.kind !== 'leased') return Response.json({ error: 'busy' }, 500)
@@ -344,86 +327,13 @@ export default {
         },
         session_id: begun.session_id,
       })
-      const runtime = await AgentRuntime.instantiate(wasm, sql, {
-        gate_log: false,
-        published() {},
-      })
-      try {
-        await runtime.open(
-          {
-            claude_orchestration: 'direct',
-            code_mode: false,
-            endpoint: 'https://api.anthropic.com/v1/messages',
-            hands: false,
-            model: 'claude-haiku-5-5',
-            provider: 'claude',
-            scope: 'owner',
-            session_id: begun.session_id,
-            subscription: false,
-            tools: [],
-          },
-          {
-            dispatch: async (call, signal) =>
-              fakeModel(
-                new Request('https://egress.internal/model', {
-                  body:
-                    call.body instanceof Uint8Array
-                      ? (call.body as Uint8Array<ArrayBuffer>)
-                      : call.body.pipeThrough(new FixedLengthStream(call.length)),
-                  headers: {
-                    'content-type': 'application/octet-stream',
-                    'x-nanocode-model': JSON.stringify({
-                      authority: {
-                        account_id: 'acct',
-                        session_id: begun.session_id,
-                        session_name: body.session,
-                      },
-                      endpoint: call.endpoint,
-                      headers: call.headers,
-                      origin: call.origin,
-                      provider: call.provider,
-                      subagent: call.subagent,
-                      subscription: false,
-                    }),
-                  },
-                  method: 'POST',
-                  signal,
-                }),
-                env,
-              ),
-          },
-        )
-        for (let index = 0; index < body.prompts.length; index++) {
-          const reqId = 'seed' + ((body.first ?? 1) + index)
-          await runtime.submit('owner', {
-            metadata: {},
-            prompt: body.prompts[index]!,
-            request_id: reqId,
-          })
-          for (;;) {
-            const pending = await runtime.pending('owner')
-            if (pending.length === 0) break
-            await runtime.drive(pending[0]!.report.request_id)
-          }
-        }
-        if (body.unfinished_prompt) {
-          await runtime.submit('owner', {
-            metadata: {},
-            prompt: body.unfinished_prompt,
-            request_id: 'unfinished1',
-          })
-        }
-      } finally {
-        await runtime.dispose()
-      }
+      await sql.transaction(
+        'log',
+        'legacy_fixture',
+        body.statements.map((statement) => [statement]),
+        'write',
+      )
       return Response.json({ ok: true, session_id: begun.session_id })
-    }
-
-    if (url.pathname === '/test/legacy-turn' && request.method === 'POST') {
-      const name = url.searchParams.get('session') ?? ''
-      const target = new URL(request.url)
-      target.pathname = '/sessions/' + encodeURIComponent(name) + '/turns'
-      return legacyApp.fetch(new Request(target, request), env, ctx)
     }
 
     if (url.pathname === '/test/exec' && request.method === 'POST') {
