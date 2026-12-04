@@ -19,6 +19,43 @@ const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
 pub struct HostShards;
 
+async fn live_between(
+    session: &Session,
+    after: u64,
+    until: Option<u64>,
+    sink: &mut dyn LiveSink,
+) -> Result<Head, StoreError> {
+    let request = match until {
+        Some(until) => json!({
+            "after": after,
+            "op": "gate_live_after",
+            "session": named(session),
+            "until": until,
+        }),
+        None => json!({"after": after, "op": "gate_live_after", "session": named(session)}),
+    };
+    let (head, bytes) = call_framed(request, None).await.map_err(backend)?;
+    let head = Head::from(decoded::<Mark>(head)?);
+    sink.head(head)?;
+    let end = until.map_or(head.last, |until| until.min(head.last));
+    let mut seq = head.first().max(after + 1);
+    let mut at = 0;
+    while at < bytes.len() {
+        if seq > end {
+            return Err(backend(format!("the live gates run past {end} to {seq}")));
+        }
+        sink.gate(seq, prefixed(&bytes, &mut at)?)?;
+        seq += 1;
+    }
+    if seq <= end {
+        return Err(backend(format!(
+            "the live gates end at {} below {end}",
+            seq - 1
+        )));
+    }
+    Ok(head)
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Mark {
     epoch: u64,
@@ -287,30 +324,22 @@ impl GateStore for HostShards {
         after: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move {
-            let (head, bytes) = call_framed(
-                json!({"after": after, "op": "gate_live_after", "session": named(session)}),
-                None,
-            )
-            .await
-            .map_err(backend)?;
-            let head = Head::from(decoded::<Mark>(head)?);
-            sink.head(head)?;
-            let mut seq = head.first().max(after + 1);
-            let mut at = 0;
-            while at < bytes.len() {
-                sink.gate(seq, prefixed(&bytes, &mut at)?)?;
-                seq += 1;
-            }
-            if seq < head.next() {
-                return Err(backend(format!(
-                    "the live gates end at {} below the head's {}",
-                    seq - 1,
-                    head.last
-                )));
-            }
-            Ok(head)
-        })
+        Box::pin(live_between(session, after, None, sink))
+    }
+
+    fn live_range<'a>(
+        &'a self,
+        session: &'a Session,
+        after: u64,
+        until: u64,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(live_between(
+            session,
+            after,
+            (until < u64::MAX).then_some(until),
+            sink,
+        ))
     }
 
     fn chunks<'a>(

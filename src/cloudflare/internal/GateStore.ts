@@ -94,6 +94,7 @@ export type ImportSession = {
 export type LiveAfter = {
   after: number
   session: Contracts.GateSession
+  until?: number | undefined
 }
 
 export type Opened = {
@@ -487,7 +488,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         const current = this.#head(key)
         if (!current) throw new Error('the session was never claimed')
         if (current.id !== request.session.id) throw collides(request.session)
-        return this.#live(key, current, request.after)
+        return this.#live(key, current, request)
       })
     }
 
@@ -499,7 +500,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           const current = this.#head(key)
           if (current && current.id !== session.id) throw collides(session)
 
-          const live = current ? this.#live(key, current, 0) : null
+          const live = current ? this.#live(key, current, { after: 0, session }) : null
           const snapshot = current ? this.#template(snapshotKey(session.id)) : null
           const claimed = this.#claim(session)
           return { check: claimed.check, claimed: gateHead(claimed), live, snapshot }
@@ -625,18 +626,19 @@ export function create(options: create.Options = {}): create.ReturnType {
       return parseHead(found.value)
     }
 
-    #live(key: bigint, current: HeadRow, after: number): Contracts.GateLive {
+    #live(key: bigint, current: HeadRow, range: LiveAfter): Contracts.GateLive {
       const head = gateHead(current)
       if (head.last === 0) return { gates: [], head }
 
-      const start = Math.max(head.root === 0 ? 1 : head.root, after + 1)
-      if (start > head.last) return { gates: [], head }
+      const start = Math.max(head.root === 0 ? 1 : head.root, range.after + 1)
+      const last = range.until === undefined ? head.last : Math.min(head.last, range.until)
+      if (start > last) return { gates: [], head }
 
       const gates: Uint8Array[] = []
       const spilled: { index: number; seq: number }[] = []
       let expected = start
       for (const columns of this.ctx.storage.sql
-        .exec(sqlText.liveAfter, signed(key), String(start), String(head.last))
+        .exec(sqlText.liveAfter, signed(key), String(start), String(last))
         .raw()) {
         const seq = integer(columns[0])
         if (seq !== expected) throw new Error(`the live gates skip from ${expected} to ${seq}`)
@@ -645,8 +647,8 @@ export function create(options: create.Options = {}): create.ReturnType {
         gates.push(body)
         expected++
       }
-      if (expected !== head.last + 1)
-        throw new Error(`the live gates end at ${expected - 1} below the head's ${head.last}`)
+      if (expected !== last + 1)
+        throw new Error(`the live gates end at ${expected - 1} below ${last}`)
 
       if (spilled.length > 0) {
         if (!this.#hasSpill) throw new Error('a spilled gate row is missing')

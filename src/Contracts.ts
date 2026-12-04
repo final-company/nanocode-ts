@@ -529,7 +529,7 @@ export type GateHead = { epoch: number; last: number; root: number }
 
 export type GateLive = { gates: readonly Uint8Array[]; head: GateHead }
 
-export type GateLiveAfter = { after: number; session: GateSession }
+export type GateLiveAfter = { after: number; session: GateSession; until?: number | undefined }
 
 export type GateSession = { id: string; key: bigint }
 

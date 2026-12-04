@@ -1331,9 +1331,13 @@ async function create(
           const shard = internal.shard(request.session.key)
           const session = internal.gateSession(request.session)
           const after: number = request.after
-          const live = shard.liveAfter
-            ? await shard.liveAfter({ after, session })
-            : liveFrom(await shard.live(session), after)
+          const until: number | undefined = request.until ?? undefined
+          const live = liveUntil(
+            shard.liveAfter
+              ? await shard.liveAfter({ after, session, until })
+              : liveFrom(await shard.live(session), after),
+            { after, until },
+          )
           return framed(live.head, prefixed(live.gates))
         }
         case 'gate_put_template': {
@@ -2870,6 +2874,17 @@ type Framed = { [FRAMED]: true; head: unknown; body: Uint8Array }
 function liveFrom(live: Contracts.GateLive, after: number): Contracts.GateLive {
   const first = live.head.root === 0 ? 1 : live.head.root
   return { gates: live.gates.slice(Math.max(0, after + 1 - first)), head: live.head }
+}
+
+function liveUntil(live: Contracts.GateLive, options: liveUntil.Options): Contracts.GateLive {
+  if (options.until === undefined) return live
+
+  const first = Math.max(live.head.root === 0 ? 1 : live.head.root, options.after + 1)
+  return { gates: live.gates.slice(0, Math.max(0, options.until + 1 - first)), head: live.head }
+}
+
+declare namespace liveUntil {
+  type Options = { after: number; until: number | undefined }
 }
 
 function framed(head: unknown, body: Uint8Array): Framed {
