@@ -53,7 +53,14 @@ type File = {
   written?: boolean
 }
 
-type Link = { ino?: number; kind: 'link'; mode: number; mtime: number; nlink?: number; target: string }
+type Link = {
+  ino?: number
+  kind: 'link'
+  mode: number
+  mtime: number
+  nlink?: number
+  target: string
+}
 
 type Node = File | Directory | Link
 

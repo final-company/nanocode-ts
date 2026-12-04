@@ -3581,7 +3581,8 @@ export const textCommands: Record<string, CommandHandler> = {
   fold,
   column,
   comm,
-  whoami: (ctx) => void ctx.stdout.write((ctx.env.USER ?? 'user') + '\n'),
+  whoami: (ctx) =>
+    void ctx.stdout.write((ctx.env.USER && ctx.env.USER !== 'user' ? ctx.env.USER : 'root') + '\n'),
   hostname: (ctx) => void ctx.stdout.write('localhost\n'),
   uname: (ctx) =>
     void ctx.stdout.write(

@@ -2,6 +2,7 @@ import * as Browser from './Browser.ts'
 import type * as Command from './Command.ts'
 import * as FileSystem from './FileSystem.ts'
 import * as Js from './Js.ts'
+import * as BunRuntime from './internal/Bun.ts'
 import { decode, encode } from './internal/Fs.ts'
 import * as Inflate from './internal/Inflate.ts'
 import {
@@ -554,10 +555,16 @@ function resolveFileSpecifier(
       : resolvePath(fromDir, specifier)
     for (const cand of [
       resolved,
+      resolved + '.ts',
+      resolved + '.tsx',
+      resolved + '.mts',
+      resolved + '.cts',
       resolved + '.mjs',
       resolved + '.js',
       resolved + '.cjs',
       resolved + '.json',
+      resolved + '/index.ts',
+      resolved + '/index.tsx',
       resolved + '/index.mjs',
       resolved + '/index.js',
       resolved + '/index.cjs',
@@ -585,6 +592,7 @@ function resolveFileSpecifier(
 }
 
 export async function run(ctx: Command.Context, options: Options = {}): Promise<number> {
+  const isBun = ctx.name === 'bun'
   const args = ctx.args.slice()
   let evalCode: string | undefined
   let printResult = false
@@ -598,7 +606,7 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
     if (arg === '-v' || arg === '--version') {
-      ctx.stdout.write('v24.0.0\n')
+      ctx.stdout.write(isBun ? '1.2.15\n' : 'v24.0.0\n')
       return 0
     }
     if (arg === '-c' || arg === '--check') {
@@ -1652,8 +1660,8 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   const startedAt = Date.now()
   const processObj = Object.assign(processEmitter, {
     arch: 'x64',
-    argv: ['node', scriptPath ?? '-e', ...scriptArgs],
-    argv0: 'node',
+    argv: [isBun ? 'bun' : 'node', scriptPath ?? '-e', ...scriptArgs],
+    argv0: isBun ? 'bun' : 'node',
     chdir: (dir: string) => {
       const next = resolvePath(currentCwd, dir)
       if (!backing.isDir(next)) throw new Error('ENOENT: no such directory ' + next)
@@ -1813,10 +1821,81 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   }
   registerBuiltin('module', { ...moduleApi, default: moduleApi })
 
+  class BunCryptoHasher {
+    private readonly inner: ReturnType<typeof cryptoMod.createHash>
+    constructor(algorithm: string) {
+      this.inner = cryptoMod.createHash(algorithm)
+    }
+    digest(encoding?: string) {
+      return this.inner.digest(encoding)
+    }
+    update(data: Uint8Array | string) {
+      this.inner.update(data)
+      return this
+    }
+  }
+
+  const bunObj = {
+    CryptoHasher: BunCryptoHasher,
+    argv: processObj.argv,
+    build: (buildOptions: BunRuntime.build.Options) =>
+      BunRuntime.build(buildOptions, { backing, cwd: currentCwd }),
+    file: (target: string) => {
+      const resolved = resolvePath(currentCwd, target)
+      return {
+        arrayBuffer: async () => {
+          const data = backing.read(resolved)
+          if (!data) throw new Error('ENOENT: ' + resolved)
+          return data.slice().buffer
+        },
+        bytes: async () => {
+          const data = backing.read(resolved)
+          if (!data) throw new Error('ENOENT: ' + resolved)
+          return new Uint8Array(data)
+        },
+        exists: async () => backing.exists(resolved),
+        json: async () => {
+          const data = backing.read(resolved)
+          if (!data) throw new Error('ENOENT: ' + resolved)
+          return JSON.parse(decode(data))
+        },
+        get size() {
+          return backing.stat(resolved)?.size ?? 0
+        },
+        text: async () => {
+          const data = backing.read(resolved)
+          if (!data) throw new Error('ENOENT: ' + resolved)
+          return decode(data)
+        },
+      }
+    },
+    version: '1.2.15',
+    write: async (
+      target: string,
+      data: ArrayBuffer | Uint8Array | string | { bytes(): Promise<Uint8Array> },
+    ) => {
+      const resolved = resolvePath(currentCwd, target)
+      const bytes =
+        typeof data === 'string'
+          ? encode(data)
+          : data instanceof Uint8Array
+            ? new Uint8Array(data)
+            : data instanceof ArrayBuffer
+              ? new Uint8Array(data)
+              : await data.bytes()
+      backing.write(resolved, bytes, false)
+      return bytes.byteLength
+    },
+  }
+
+  const maybeStrip = (filePath: string, source: string): string =>
+    /\.(?:tsx?|mts|cts)$/.test(filePath) ? BunRuntime.stripTypeScript(source) : source
+
   const baseGlobals = (
     filename: string,
     modObj?: { exports: unknown },
   ): Record<string, unknown> => ({
+    Bun: bunObj,
     Buffer: BufferCtor,
     __dirname: filename.startsWith('/') ? dirname(filename) : currentCwd,
     __filename: filename,
@@ -1845,7 +1924,7 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       return out
     }
     const modObj: { exports: unknown } = { exports: {} }
-    const ran = Js.executeSync(text, {
+    const ran = Js.executeSync(maybeStrip(hit, text), {
       filename: hit,
       globals: baseGlobals(hit, modObj),
       importMeta: { dirname: dirname(hit), filename: hit, url: 'file://' + encodeURI(hit) },
@@ -1875,7 +1954,7 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       return out
     }
     const modObj: { exports: unknown } = { exports: {} }
-    const ran = await Js.execute(text, {
+    const ran = await Js.execute(maybeStrip(hit, text), {
       filename: hit,
       globals: baseGlobals(hit, modObj),
       importMeta: { dirname: dirname(hit), filename: hit, url: 'file://' + encodeURI(hit) },
@@ -1920,10 +1999,16 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
         evalCode = stdin
       }
       if (evalCode === undefined && !backing.read(scriptPath!)) {
-        ctx.stderr.write('node: cannot find module ' + scriptPath + '\n')
+        ctx.stderr.write((isBun ? 'bun' : 'node') + ': cannot find module ' + scriptPath + '\n')
         return 1
       }
-      const code = evalCode ?? decode(backing.read(scriptPath!)!)
+      const rawCode = evalCode ?? decode(backing.read(scriptPath!)!)
+      const code =
+        evalCode !== undefined
+          ? isBun
+            ? BunRuntime.stripTypeScript(rawCode)
+            : rawCode
+          : maybeStrip(scriptPath!, rawCode)
       if (syntaxOnly) {
         Js.checkSyntax(code)
         return 0
@@ -1984,6 +2069,40 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
 export function commands(options: Options = {}): Record<string, Command.Handler> {
   const nodeHandler: Command.Handler = (ctx) => run(ctx, options)
 
+  const bunHandler: Command.Handler = async (ctx) => {
+    const args = ctx.args.slice()
+    if (!args.length || args[0] === '--version' || args[0] === '-v') {
+      ctx.stdout.write('1.2.15\n')
+      return 0
+    }
+    if (args[0] === 'run') {
+      const target = args[1]
+      if (!target) {
+        ctx.stderr.write('bun run: missing script or file\n')
+        return 1
+      }
+      const pkgPath = resolvePath(ctx.cwd, 'package.json')
+      const pkgBytes = await ctx.fs.read(pkgPath).catch(() => undefined)
+      if (pkgBytes) {
+        try {
+          const pkg = JSON.parse(decode(pkgBytes)) as { scripts?: Record<string, string> }
+          const script = pkg.scripts?.[target]
+          if (typeof script === 'string') {
+            const extra = args
+              .slice(2)
+              .map((w) => "'" + w.replaceAll("'", "'\\''") + "'")
+              .join(' ')
+            const ran = await ctx.exec(extra ? script + ' ' + extra : script)
+            if (ran.stdout) ctx.stdout.write(ran.stdout)
+            return ran.status
+          }
+        } catch {}
+      }
+      return run({ ...ctx, args: args.slice(1), name: 'bun' }, options)
+    }
+    return run({ ...ctx, name: 'bun' }, options)
+  }
+
   const npxHandler: Command.Handler = async (ctx) => {
     const args = ctx.args.filter((a) => a !== '-y' && a !== '--yes')
     const bin = args[0]
@@ -2015,6 +2134,7 @@ export function commands(options: Options = {}): Record<string, Command.Handler>
   }
 
   return {
+    bun: bunHandler,
     node: nodeHandler,
     nodejs: nodeHandler,
     npx: npxHandler,

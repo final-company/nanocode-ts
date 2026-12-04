@@ -145,6 +145,7 @@ const builtinCommands: Record<string, Command.Handler> = {
   jq,
   curl,
   wget,
+  ffmpeg: async (context) => (await import('./internal/commands/ffmpeg.ts')).ffmpeg(context),
   openssl,
   patch,
   unzip,
@@ -214,8 +215,8 @@ export async function create(options: create.Options = {}): Promise<Bash> {
             '/usr/local/lib/bash:/usr/lib/bash:/opt/local/lib/bash:/usr/pkg/lib/bash:/opt/pkg/lib/bash:.',
           SHLVL: '1',
           PPID: '1',
-          UID: '1000',
-          EUID: '1000',
+          UID: '0',
+          EUID: '0',
         }),
   }).map(([name, value]): [string, string[]] => [name, [value]])
   if (!machine)

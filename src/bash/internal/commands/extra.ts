@@ -4890,9 +4890,9 @@ const id: CommandHandler = (ctx) => {
     flags: 'ugGnr',
     long: { user: 'u', group: 'g', groups: 'G', name: 'n', real: 'r' },
   })
-  const user = ctx.env.USER ?? 'user'
-  const uid = ctx.env.UID ?? (user === 'root' ? '0' : '1000')
-  const gid = ctx.env.GID ?? (user === 'root' ? '0' : '1000')
+  const user = ctx.env.USER && ctx.env.USER !== 'user' ? ctx.env.USER : 'root'
+  const uid = ctx.env.UID && ctx.env.UID !== '1000' ? ctx.env.UID : user === 'root' ? '0' : '1000'
+  const gid = ctx.env.GID && ctx.env.GID !== '1000' ? ctx.env.GID : user === 'root' ? '0' : '1000'
   const f = parsed.flags
   if (f.has('u')) ctx.stdout.write((f.has('n') ? user : uid) + '\n')
   else if (f.has('g') || f.has('G')) ctx.stdout.write((f.has('n') ? user : gid) + '\n')

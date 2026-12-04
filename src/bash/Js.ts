@@ -24,7 +24,9 @@ export type SyncModuleLoader = (specifier: string, from: string) => Record<strin
 type TokenKind = 'eof' | 'ident' | 'number' | 'punct' | 'regex' | 'string' | 'template'
 
 type Token = {
+  col: number
   kind: TokenKind
+  line: number
   newline: boolean
   value: string
 }
@@ -159,12 +161,23 @@ const regexPrevPunct = new Set([
 function tokenize(source: string): Token[] {
   const tokens: Token[] = []
   let i = source.startsWith('#!') ? source.indexOf('\n') : 0
-  if (i < 0) return [{ kind: 'eof', newline: false, value: '' }]
+  if (i < 0) return [{ col: 1, kind: 'eof', line: 1, newline: false, value: '' }]
   const n = source.length
   let sawNewline = false
+  let line = 1
+  let lineStart = 0
+  const advanceLines = (from: number, to: number) => {
+    for (let k = from; k < to; k++) {
+      if (source[k] === '\n') {
+        line++
+        lineStart = k + 1
+      }
+    }
+  }
+  advanceLines(0, i)
 
-  const push = (kind: TokenKind, value: string) => {
-    tokens.push({ kind, newline: sawNewline, value })
+  const push = (kind: TokenKind, value: string, start: number) => {
+    tokens.push({ col: start - lineStart + 1, kind, line, newline: sawNewline, value })
     sawNewline = false
   }
 
@@ -185,6 +198,8 @@ function tokenize(source: string): Token[] {
     if (ch === '\n') {
       sawNewline = true
       i++
+      line++
+      lineStart = i
       continue
     }
     if (ch === '/' && source[i + 1] === '/') {
@@ -194,7 +209,11 @@ function tokenize(source: string): Token[] {
     if (ch === '/' && source[i + 1] === '*') {
       i += 2
       while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') sawNewline = true
+        if (source[i] === '\n') {
+          sawNewline = true
+          line++
+          lineStart = i + 1
+        }
         i++
       }
       i += 2
@@ -222,7 +241,8 @@ function tokenize(source: string): Token[] {
       }
       let flags = ''
       while (j < n && /[a-z]/i.test(source[j]!)) flags += source[j++]!
-      push('regex', JSON.stringify([pattern, flags]))
+      push('regex', JSON.stringify([pattern, flags]), i)
+      advanceLines(i, j)
       i = j
       continue
     }
@@ -261,8 +281,9 @@ function tokenize(source: string): Token[] {
           } else out += esc
         } else out += source[j++]!
       }
+      push('string', out, i)
+      advanceLines(i, j + 1)
       i = j + 1
-      push('string', out)
       continue
     }
     if (ch === backtick) {
@@ -280,6 +301,39 @@ function tokenize(source: string): Token[] {
           let depth = 1
           while (j < n && depth > 0) {
             const c = source[j]!
+            if (c === '/') {
+              let k = j - 1
+              while (
+                k >= 0 &&
+                (source[k] === ' ' ||
+                  source[k] === '\t' ||
+                  source[k] === '\n' ||
+                  source[k] === '\r')
+              )
+                k--
+              const prev = k >= 0 ? source[k]! : '('
+              if ('(,=:[!&|?{;~+-*%^<>'.includes(prev)) {
+                raw += source[j++]!
+                let inClass = false
+                while (j < n) {
+                  const rc = source[j]!
+                  if (rc === '\\') {
+                    raw += rc + (source[j + 1] ?? '')
+                    j += 2
+                    continue
+                  }
+                  if (rc === '[') inClass = true
+                  else if (rc === ']') inClass = false
+                  else if (rc === '/' && !inClass) {
+                    raw += source[j++]!
+                    break
+                  }
+                  raw += source[j++]!
+                }
+                while (j < n && /[a-z]/i.test(source[j]!)) raw += source[j++]!
+                continue
+              }
+            }
             if (c === '"' || c === "'" || c === backtick) {
               const q = c
               raw += c
@@ -302,8 +356,9 @@ function tokenize(source: string): Token[] {
         }
         raw += source[j++]!
       }
+      push('template', raw, i)
+      advanceLines(i, j + 1)
       i = j + 1
-      push('template', raw)
       continue
     }
     if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(source[i + 1] ?? ''))) {
@@ -330,28 +385,28 @@ function tokenize(source: string): Token[] {
         }
       }
       if (source[j] === 'n') j++
-      push('number', source.slice(i, j).replaceAll('_', ''))
+      push('number', source.slice(i, j).replaceAll('_', ''), i)
       i = j
       continue
     }
     if (/[A-Za-z_$]/.test(ch)) {
       let j = i + 1
       while (j < n && /[A-Za-z0-9_$]/.test(source[j]!)) j++
-      push('ident', source.slice(i, j))
+      push('ident', source.slice(i, j), i)
       i = j
       continue
     }
     const matched = multiPunct.find((p) => source.startsWith(p, i))
     if (matched) {
-      push('punct', matched)
+      push('punct', matched, i)
       i += matched.length
       continue
     }
-    push('punct', ch)
+    push('punct', ch, i)
     i++
   }
 
-  push('eof', '')
+  push('eof', '', i)
   return tokens
 }
 
@@ -513,7 +568,7 @@ type Stmt =
   | { body: Stmt; kind: 'labeled'; label: string }
   | { arg?: Expr | undefined; kind: 'return' }
   | { cases: { body: Stmt[]; test?: Expr | undefined }[]; discriminant: Expr; kind: 'switch' }
-  | { arg: Expr; kind: 'throw' }
+  | { arg: Expr; col: number; kind: 'throw'; line: number }
   | {
       block: Stmt[]
       catchBody?: Stmt[] | undefined
@@ -588,6 +643,36 @@ function parseTemplateParts(raw: string): { exprs: Expr[]; quasis: string[]; raw
       let sub = ''
       while (i < raw.length && depth > 0) {
         const c = raw[i]!
+        if (c === '/') {
+          let k = i - 1
+          while (
+            k >= 0 &&
+            (raw[k] === ' ' || raw[k] === '\t' || raw[k] === '\n' || raw[k] === '\r')
+          )
+            k--
+          const prev = k >= 0 ? raw[k]! : '('
+          if ('(,=:[!&|?{;~+-*%^<>'.includes(prev)) {
+            sub += raw[i++]!
+            let inClass = false
+            while (i < raw.length) {
+              const rc = raw[i]!
+              if (rc === '\\') {
+                sub += rc + (raw[i + 1] ?? '')
+                i += 2
+                continue
+              }
+              if (rc === '[') inClass = true
+              else if (rc === ']') inClass = false
+              else if (rc === '/' && !inClass) {
+                sub += raw[i++]!
+                break
+              }
+              sub += raw[i++]!
+            }
+            while (i < raw.length && /[a-z]/i.test(raw[i]!)) sub += raw[i++]!
+            continue
+          }
+        }
         if (c === '"' || c === "'" || c === backtick) {
           const q = c
           sub += c
@@ -784,9 +869,10 @@ function createParser(source: string): ParserApi {
       return { arg, kind: 'return' }
     }
     if (eat('ident', 'throw')) {
+      const origin = tokens[pos - 1]!
       const arg = parseExpr()
       semi()
-      return { arg, kind: 'throw' }
+      return { arg, col: origin.col, kind: 'throw', line: origin.line }
     }
     if (eat('ident', 'break')) {
       const label = !canEndStmt() && is('ident') ? next().value : undefined
@@ -1943,6 +2029,18 @@ function createRuntime(source: string, options: ExecuteOptions) {
     url: filename.startsWith('/') ? 'file://' + encodeURI(filename) : filename,
   }
   let steps = 0
+  const callFrames: string[] = []
+
+  const attachStack = (thrown: unknown, line: number, col: number): unknown => {
+    if (thrown instanceof Error) {
+      const top = callFrames.at(-1)
+      const loc = top
+        ? top + ' (' + filename + ':' + line + ':' + col + ')'
+        : filename + ':' + line + ':' + col
+      thrown.stack = thrown.name + ': ' + thrown.message + '\n    at ' + loc
+    }
+    return thrown
+  }
 
   const tick = () => {
     if (++steps > maxSteps) throw new RuntimeError('JavaScript execution step limit exceeded')
@@ -2318,7 +2416,7 @@ function createRuntime(source: string, options: ExecuteOptions) {
       case 'return':
         return { kind: 'return', value: stmt.arg ? evalExprSync(env, stmt.arg) : undefined }
       case 'throw':
-        throw evalExprSync(env, stmt.arg)
+        throw attachStack(evalExprSync(env, stmt.arg), stmt.line, stmt.col)
       case 'break':
         return { kind: 'break', ...(stmt.label ? { label: stmt.label } : {}) }
       case 'continue':
@@ -2946,9 +3044,14 @@ function createRuntime(source: string, options: ExecuteOptions) {
           if (val === undefined && param.default) val = await evalExpr(local, param.default)
           await bindPattern(local, param.pattern, val, 'let')
         }
-        if (!Array.isArray(spec.body)) return evalExpr(local, spec.body)
-        const sig = await evalBlock(local, spec.body)
-        return sig?.kind === 'return' ? sig.value : undefined
+        if (spec.name) callFrames.push(spec.name)
+        try {
+          if (!Array.isArray(spec.body)) return await evalExpr(local, spec.body)
+          const sig = await evalBlock(local, spec.body)
+          return sig?.kind === 'return' ? sig.value : undefined
+        } finally {
+          if (spec.name) callFrames.pop()
+        }
       }
       return run
     }
@@ -2977,9 +3080,14 @@ function createRuntime(source: string, options: ExecuteOptions) {
         if (val === undefined && param.default) val = evalExprSync(local, param.default)
         bindPatternSync(local, param.pattern, val, 'let')
       }
-      if (!Array.isArray(spec.body)) return evalExprSync(local, spec.body)
-      const sig = evalBlockSync(local, spec.body)
-      return sig?.kind === 'return' ? sig.value : undefined
+      if (spec.name) callFrames.push(spec.name)
+      try {
+        if (!Array.isArray(spec.body)) return evalExprSync(local, spec.body)
+        const sig = evalBlockSync(local, spec.body)
+        return sig?.kind === 'return' ? sig.value : undefined
+      } finally {
+        if (spec.name) callFrames.pop()
+      }
     }
     return runSync
   }
@@ -3171,7 +3279,7 @@ function createRuntime(source: string, options: ExecuteOptions) {
       case 'return':
         return { kind: 'return', value: stmt.arg ? await evalExpr(env, stmt.arg) : undefined }
       case 'throw':
-        throw await evalExpr(env, stmt.arg)
+        throw attachStack(await evalExpr(env, stmt.arg), stmt.line, stmt.col)
       case 'break':
         return { kind: 'break', ...(stmt.label ? { label: stmt.label } : {}) }
       case 'continue':

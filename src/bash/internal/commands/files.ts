@@ -1759,17 +1759,21 @@ const chown: CommandHandler = async (ctx) => {
   const recursive = parsed.flags.has('R')
   const quiet = parsed.flags.has('f')
   const noDeref = parsed.flags.has('h')
+  const verbose = parsed.flags.has('v')
+  const ownerSpec = reference ?? parsed.operands[0] ?? 'root'
   let status = 0
   const visit = async (path: string, display: string) => {
     const info = noDeref ? await lstatOf(ctx, path) : await ctx.fs.stat(path)
     if (!info) {
-      if (!quiet)
+      if (!quiet) {
         ctx.stderr.write(
           ctx.name + ": cannot access '" + display + "': No such file or directory\n",
         )
-      status = 1
+        status = 1
+      }
       return
     }
+    if (verbose) ctx.stdout.write("ownership of '" + display + "' retained as " + ownerSpec + '\n')
     if (recursive && info.kind === 'directory')
       for (const name of await ctx.fs.list(path))
         await visit(join(path, name), display.replace(/\/$/, '') + '/' + name)
@@ -1957,11 +1961,11 @@ const stat: CommandHandler = async (ctx) => {
           (info.kind === 'directory' ? 0o40000 : info.kind === 'symlink' ? 0o120000 : 0o100000) |
           bits
         ).toString(16),
-        U: ctx.env.USER || 'user',
-        G: ctx.env.USER || 'user',
-        u: ctx.env.UID ?? (ctx.env.USER === 'root' ? '0' : '1000'),
-        g: ctx.env.GID ?? (ctx.env.USER === 'root' ? '0' : '1000'),
-        h: info.kind === 'directory' ? '2' : '1',
+        U: ctx.env.USER && ctx.env.USER !== 'user' ? ctx.env.USER : 'root',
+        G: ctx.env.USER && ctx.env.USER !== 'user' ? ctx.env.USER : 'root',
+        u: ctx.env.UID && ctx.env.UID !== '1000' ? ctx.env.UID : '0',
+        g: ctx.env.GID && ctx.env.GID !== '1000' ? ctx.env.GID : '0',
+        h: '1',
         b: String(Math.ceil(info.size / 512)),
         B: '512',
         o: '4096',

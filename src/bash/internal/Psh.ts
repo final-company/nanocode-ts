@@ -420,8 +420,10 @@ export function runNow(instance: Instance, options: run.Options): Ran | undefine
 }
 
 export function identity(env: Record<string, string | undefined>): run.Identity {
+  const user = env.USER && env.USER !== 'user' ? env.USER : 'root'
+  const uid = env.UID && env.UID !== '1000' ? Number(env.UID) || 0 : 0
   return {
-    group: env.USER ?? 'user',
+    group: user,
     home: env.HOME ?? '/',
     hostname: 'localhost',
     hosttype: 'x86_64',
@@ -429,8 +431,8 @@ export function identity(env: Record<string, string | undefined>): run.Identity 
     ostype: 'linux-gnu',
     pid: 1,
     release: '6.0.0',
-    uid: 1000,
-    user: env.USER ?? 'user',
+    uid,
+    user,
     version: '#1 SMP',
   }
 }

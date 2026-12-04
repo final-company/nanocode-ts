@@ -2669,7 +2669,10 @@ export function gitCommands(github: GitHub.Options = {}): Record<string, Command
 }
 
 function stripPrefix(raw: string, strip: number): string {
-  const clean = raw.replace(/^"(.*)"$/, '$1').split('\t')[0]!.trim()
+  const clean = raw
+    .replace(/^"(.*)"$/, '$1')
+    .split('\t')[0]!
+    .trim()
   if (clean === '/dev/null') return '/dev/null'
   const parts = clean.split('/')
   return parts.slice(Math.min(strip, Math.max(0, parts.length - 1))).join('/')
@@ -2877,9 +2880,7 @@ async function parseGitPatch(text: string, strip: number): Promise<FilePatch[]> 
 function applyTextHunks(original: string, hunks: readonly Hunk[], reverse: boolean): string {
   const hadTrailingNewline = original.endsWith('\n')
   const fileLines =
-    original.length === 0
-      ? []
-      : (hadTrailingNewline ? original.slice(0, -1) : original).split('\n')
+    original.length === 0 ? [] : (hadTrailingNewline ? original.slice(0, -1) : original).split('\n')
   let trailingNewline = original.length === 0 ? true : hadTrailingNewline
   let offset = 0
   for (const hunk of hunks) {
@@ -2956,12 +2957,7 @@ async function gitApply(ctx: CommandContext, args: string[]): Promise<number> {
     else if (/^-p\d+$/.test(arg)) strip = Number(arg.slice(2))
     else if (arg === '--directory') directory = args[++i] ?? ''
     else if (arg.startsWith('--directory=')) directory = arg.slice(12)
-    else if (
-      arg === '--whitespace' ||
-      arg === '-C' ||
-      arg === '--include' ||
-      arg === '--exclude'
-    )
+    else if (arg === '--whitespace' || arg === '-C' || arg === '--include' || arg === '--exclude')
       i++
     else if (arg.startsWith('-') && arg !== '-') continue
     else files.push(arg)
@@ -2999,9 +2995,7 @@ async function gitApply(ctx: CommandContext, args: string[]): Promise<number> {
         continue
       }
       if (entry.binaryLiteral !== null) {
-        const bytes = reverse
-          ? (entry.binaryOldLiteral ?? new Uint8Array())
-          : entry.binaryLiteral
+        const bytes = reverse ? (entry.binaryOldLiteral ?? new Uint8Array()) : entry.binaryLiteral
         stagedWrites.push({ path: targetFull, data: bytes })
         if (sourceFull !== targetFull) stagedWrites.push({ path: sourceFull, data: null })
         continue

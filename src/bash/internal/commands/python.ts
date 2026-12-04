@@ -884,7 +884,7 @@ async function executeRust(
   return 127
 }
 
-const stdlibShims = new Set(['mmap'])
+const stdlibShims = new Set(['ctypes', 'grp', 'mmap', 'pwd', 'resource'])
 
 function needsStdlibUnlock(ran: RustPython.Ran): boolean {
   if (ran.kind === 'needs') return ran.missing.some((m) => stdlibShims.has(m.module.split('.')[0]!))
