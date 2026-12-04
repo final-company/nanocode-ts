@@ -35,6 +35,18 @@ function antigravityReply(step: number): Response {
   })
 }
 
+function codexReply(step: number): Response {
+  const body = JSON.stringify({
+    id: 'resp_' + step,
+    object: 'response',
+    status: 'completed',
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'codex reply ' + step }] }],
+    usage: { input_tokens: 10 + step, output_tokens: 2 + step, total_tokens: 12 + 2 * step },
+    model: 'o3-2025-04-16',
+  })
+  return new Response(encoder.encode(body), { headers: { 'content-type': 'application/json' } })
+}
+
 type Event = { type: string; payload: Record<string, unknown> }
 
 function agentEvents(page: Contracts.LogPage): Event[] {
@@ -229,6 +241,59 @@ describe('gate log event page equality', () => {
       }
     }
 
+    await rt.dispose()
+    host.close()
+  })
+
+  test('gate log model.call.completed carries parsed usage for Codex', async () => {
+    const scope = 's'
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    let step = 0
+    const rt = await AgentRuntime.instantiate(module, host, { gate_log: true, published() {} })
+    await rt.open({ scope, session_id: crypto.randomUUID(), provider: 'codex', model: 'o3-2025-04-16', endpoint: 'https://api.openai.com/v1/responses', subscription: false, code_mode: false, hands: false, tools: [] }, { dispatch: async () => codexReply(step++) })
+    await run(rt, scope, 1)
+    const page = await rt.page(scope, 0, 10000)
+    const events = agentEvents(page)
+    const completed = events.find((e) => e.type === 'model.call.completed')
+    assert.ok(completed, 'no model.call.completed for Codex')
+    assert.equal(typeof completed.payload.call_index, 'number')
+    const usage = completed.payload.usage as Record<string, unknown>
+    assert.ok(usage, 'no usage')
+    assert.equal(typeof usage.input_tokens, 'number')
+    await rt.dispose()
+    host.close()
+  })
+
+  test('gate log input.accepted carries kind and request_id', async () => {
+    const scope = 's'
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    let step = 0
+    const rt = await AgentRuntime.instantiate(module, host, { gate_log: true, published() {} })
+    await rt.open({ scope, session_id: crypto.randomUUID(), provider: 'claude', model: 'claude-haiku-5-5', endpoint: 'https://api.anthropic.com/v1/messages', subscription: false, code_mode: false, hands: false, tools: [] }, { dispatch: async () => claudeReply(step++) })
+    await run(rt, scope, 1)
+    const page = await rt.page(scope, 0, 10000)
+    const events = agentEvents(page)
+    const accepted = events.find((e) => e.type === 'input.accepted')
+    assert.ok(accepted, 'no input.accepted')
+    assert.equal(accepted.payload.kind, 'prompt')
+    assert.equal(accepted.payload.request_id, 't0')
+    await rt.dispose()
+    host.close()
+  })
+
+  test('gate log run.completed carries request_id and status', async () => {
+    const scope = 's'
+    const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    let step = 0
+    const rt = await AgentRuntime.instantiate(module, host, { gate_log: true, published() {} })
+    await rt.open({ scope, session_id: crypto.randomUUID(), provider: 'claude', model: 'claude-haiku-5-5', endpoint: 'https://api.anthropic.com/v1/messages', subscription: false, code_mode: false, hands: false, tools: [] }, { dispatch: async () => claudeReply(step++) })
+    await run(rt, scope, 1)
+    const page = await rt.page(scope, 0, 10000)
+    const events = agentEvents(page)
+    const completed = events.find((e) => e.type === 'run.completed')
+    assert.ok(completed, 'no run.completed')
+    assert.equal(typeof completed.payload.request_id, 'string')
+    assert.equal(typeof completed.payload.status, 'string')
     await rt.dispose()
     host.close()
   })
