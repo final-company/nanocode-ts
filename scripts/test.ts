@@ -94,6 +94,7 @@ try {
         'test/session-lifecycle.test.ts',
         'test/session-reads.test.ts',
         'test/session-writes.test.ts',
+        'test/merge-repair.test.ts',
         'test/split-brain-repair.test.ts',
         'test/test-fixtures.test.ts',
         'test/vercel-carry.test.ts',
