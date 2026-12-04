@@ -1269,6 +1269,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return entries
   }
 
+  async function attachedWith(
+    stub: AgentSessionStub,
+    scope: string,
+    hand: string,
+    attached: Lease.AttachedHand[],
+    waitMs: number,
+  ): Promise<Lease.AttachedHand[]> {
+    const deadline = Date.now() + waitMs
+    let hands = attached
+    while (!hands.some((entry) => entry.hand === hand) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      hands = (await stub.handList({ scope })).hands
+    }
+    return hands
+  }
+
   async function acquireSession(acquireOptions: {
     descriptor: App.SessionDescriptor
     env: E
@@ -1381,7 +1397,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ),
       }
 
-    const attachedHands = begun.attached_hands ?? []
+    const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
+    const attachedHands =
+      selected === undefined
+        ? (begun.attached_hands ?? [])
+        : await attachedWith(
+            stub,
+            scope,
+            selected,
+            begun.attached_hands ?? [],
+            policy(env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
+          )
     const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
     const legacy = await SessionMigration.prepareLegacy({ begun, stub })
 
