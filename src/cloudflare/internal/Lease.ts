@@ -1,5 +1,5 @@
 import type * as Contracts from '../../Contracts.ts'
-import type * as Sql from '../Sql.ts'
+import * as Sql from '../Sql.ts'
 import type * as Blobs from './Blobs.ts'
 import type * as Metadata from './Metadata.ts'
 
@@ -180,10 +180,41 @@ export declare namespace put {
   type ReturnType = Stale | { kind: 'stored' }
 }
 
-export function read(store: transaction.Store, options: read.Request): read.ReturnType {
+export type SqlError = {
+  bytes?: number | undefined
+  kind: 'error'
+  max?: number | undefined
+  message: string
+  name: string
+  query?: string | undefined
+}
+
+function toSqlError(error: unknown): SqlError {
+  if (error instanceof Sql.TooLargeError) {
+    return {
+      bytes: error.bytes,
+      kind: 'error',
+      max: error.max,
+      message: error.message,
+      name: error.name,
+      query: error.message,
+    }
+  }
   return {
-    kind: 'rows',
-    rows: store.transaction(options.kind, options.operation, options.statements, 'read'),
+    kind: 'error',
+    message: error instanceof Error ? error.message : String(error),
+    name: error instanceof Error ? error.name : 'Error',
+  }
+}
+
+export function read(store: transaction.Store, options: read.Request): read.ReturnType {
+  try {
+    return {
+      kind: 'rows',
+      rows: store.transaction(options.kind, options.operation, options.statements, 'read'),
+    }
+  } catch (error) {
+    return toSqlError(error)
   }
 }
 
@@ -193,7 +224,7 @@ export declare namespace read {
     operation: string
     statements: Contracts.Statement[]
   }
-  type ReturnType = { kind: 'rows'; rows: Contracts.SqlValue[][][] }
+  type ReturnType = SqlError | { kind: 'rows'; rows: Contracts.SqlValue[][][] }
 }
 
 export function take(metadata: Metadata.Metadata): number {
@@ -206,17 +237,21 @@ export function transaction(
   store: transaction.Store,
   options: transaction.Options,
 ): transaction.ReturnType {
-  return store.storage.transactionSync(() => {
-    const epoch = current(options.metadata)
-    if (epoch !== options.epoch) return { epoch, kind: 'stale' }
-    if (options.bind) {
-      for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
-    }
-    return {
-      kind: 'rows',
-      rows: store.transaction(options.kind, options.operation, options.statements, options.access),
-    }
-  })
+  try {
+    return store.storage.transactionSync(() => {
+      const epoch = current(options.metadata)
+      if (epoch !== options.epoch) return { epoch, kind: 'stale' }
+      if (options.bind) {
+        for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
+      }
+      return {
+        kind: 'rows',
+        rows: store.transaction(options.kind, options.operation, options.statements, options.access),
+      }
+    })
+  } catch (error) {
+    return toSqlError(error)
+  }
 }
 
 export declare namespace transaction {
@@ -233,6 +268,7 @@ export declare namespace transaction {
     statements: Contracts.Statement[]
   }
   type ReturnType =
+    | SqlError
     | Stale
     | { kind: 'rows'; rows: Contracts.SqlValue[][][]; sideband?: Sideband | undefined }
   type Store = Pick<Sql.Host, 'storage'> & {

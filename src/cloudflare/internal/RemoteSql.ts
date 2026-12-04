@@ -1,3 +1,4 @@
+import * as Sql from '../Sql.ts'
 import type * as Contracts from '../../Contracts.ts'
 import type * as Lease from './Lease.ts'
 
@@ -50,6 +51,19 @@ export function blobs(
 
 export declare namespace blobs {
   type Options = { epoch: number }
+}
+
+function rethrowSqlError(result: Lease.SqlError): never {
+  if (
+    result.name === 'Sql.TooLargeError' &&
+    result.bytes !== undefined &&
+    result.max !== undefined &&
+    result.query !== undefined
+  )
+    throw new Sql.TooLargeError({ bytes: result.bytes, max: result.max, query: result.query })
+  const error = new Error(result.message)
+  error.name = result.name
+  throw error
 }
 
 export function create(
@@ -109,6 +123,7 @@ export function create(
       })
       if (result.kind === 'stale')
         throw new StaleLeaseError({ current: result.epoch, epoch: options.epoch })
+      if (result.kind === 'error') rethrowSqlError(result)
       if (attached !== undefined) {
         if (writesGate || (attached.clear_pending_turn === undefined && attached.alarm_ms !== null))
           pendingCommit = undefined
@@ -149,6 +164,7 @@ export function readOnly(
       if (access === 'write')
         throw new Error('a read-only RemoteSql host executes no write transactions')
       const result = await stub.sqlRead({ kind, operation, statements })
+      if (result.kind === 'error') rethrowSqlError(result)
       return result.rows
     },
     value_limit: options.valueLimit,
