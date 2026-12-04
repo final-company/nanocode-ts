@@ -46,6 +46,13 @@ async function bundle(dir: string) {
       alias: { 'nanocode-ts-bench-app': Path.join(root, 'src', 'cloudflare', 'index.ts') },
       conditionNames: ['workerd', 'worker', 'import', 'default'],
     },
+    transform: {
+      define: {
+        BENCH_GATE_SNAPSHOTS: String(
+          process.env.BENCH_GATE_SNAPSHOTS === '1' || process.env.BENCH_IDLE_MS !== undefined,
+        ),
+      },
+    },
   })
   const { output: chunks } = await made.generate({ format: 'esm' })
   await made.close()
@@ -93,6 +100,7 @@ function config(dir: string, modules: readonly string[]) {
     MODEL_SOCKET_LINGER_MS: '30000',
     PAYLOAD: payload,
     RECOVERY_BACKOFF_MS: '3600000',
+    ...(process.env.BENCH_IDLE_MS ? { GATE_SNAPSHOT_IDLE_MS: process.env.BENCH_IDLE_MS } : {}),
     RECOVERY_DELAY_MS: process.env.BENCH_RECOVERY_DELAY_MS ?? '5000',
     ...(process.env.BENCH_KILL_LOG_URL ? { KILL_LOG_URL: process.env.BENCH_KILL_LOG_URL } : {}),
     ...(delay > 0 ? { MODEL_DELAY_FIXED_MS: String(delay) } : {}),
@@ -416,6 +424,8 @@ const result: Record<string, unknown> = {
   sql_selects_per_turn: r3(sum('selects') / N),
   sql_transactions_per_turn: r3(sum('transactions') / N),
   alarms_per_turn: r3(sum('alarms') / N),
+  alarm_deletes_per_turn: r3(sum('alarm_deletes') / N),
+  alarm_rows_per_turn: r3((sum('alarms') + sum('alarm_deletes')) / N),
   syncs_per_turn: r3(sum('syncs') / N),
   rows_written_per_turn: r3(sum('rows_written') / N),
   rows_read_per_turn: r3(sum('rows_read') / N),
@@ -453,6 +463,21 @@ const result: Record<string, unknown> = {
   statuses: Object.fromEntries(statuses),
   queries_last: last.stats.queries,
   ...(traced ? { strace_turns: traced } : {}),
+}
+const idleWait = Number(flags.get('idle-wait') ?? '0')
+if (idleWait > 0) {
+  await new Promise((resolve) => setTimeout(resolve, idleWait))
+  const idle = (await stats(worker)).stats
+  result.idle = {
+    alarm_deletes: idle.alarm_deletes,
+    alarms: idle.alarms,
+    billed_rows_written: idle.billed_rows_written,
+    bound_bytes: idle.bound_bytes,
+    do_alarm_runs: idle.do_alarm_runs,
+    rows_read: idle.rows_read,
+    rows_written: idle.rows_written,
+    wait_ms: idleWait,
+  }
 }
 if (resume && storageKind === 'disk') {
   await stop(worker)

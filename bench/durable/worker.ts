@@ -8,9 +8,13 @@ type Env = App.Env & {
   PAYLOAD: string
 }
 
+// run.ts defines this at bundle time: BENCH_GATE_SNAPSHOTS=1 or BENCH_IDLE_MS turns gate snapshots on.
+declare const BENCH_GATE_SNAPSHOTS: boolean
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const stats = {
+  alarm_deletes: 0,
   alarms: 0,
   bound_bytes: 0,
   deletes: 0,
@@ -180,6 +184,14 @@ function instrument(ctx: DurableObjectState) {
       stats.alarms++
       return setAlarm.apply(this, args)
     } as DurableObjectStorage['setAlarm']
+    const deleteAlarm = storage.deleteAlarm
+    storage.deleteAlarm = function (
+      this: DurableObjectStorage,
+      ...args: Parameters<DurableObjectStorage['deleteAlarm']>
+    ) {
+      stats.alarm_deletes++
+      return deleteAlarm.apply(this, args)
+    } as DurableObjectStorage['deleteAlarm']
     const sync = storage.sync
     storage.sync = function (this: DurableObjectStorage) {
       stats.syncs++
@@ -351,6 +363,7 @@ export const nanocode = App.create<Env>({
   authenticate: (request, env) =>
     request.headers.get('authorization') === 'Bearer ' + env.ACCESS_TOKEN ? 'bench' : null,
   egress: (env) => Forward.create({ fetch: (request) => fake(request, env) }),
+  gateSnapshots: BENCH_GATE_SNAPSHOTS,
   hands: 'attached',
   subagents: false,
   tools: {
