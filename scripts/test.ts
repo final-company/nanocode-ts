@@ -99,6 +99,7 @@ try {
         'test/split-brain-repair.test.ts',
         'test/test-fixtures.test.ts',
         'test/vercel-carry.test.ts',
+        'test/vercel-live.test.ts',
       ],
       {
         cwd: Wasm.root,

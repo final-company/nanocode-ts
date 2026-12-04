@@ -144,6 +144,8 @@ type LiveCoalescer = {
 
 const immediateLiveTypes = new Set(['effort', 'error', 'idle', 'steered', 'subagent_control'])
 
+const silentLive: LiveCoalescer = { emit: () => undefined, flush: () => undefined }
+
 export function expandLive(event: unknown): readonly unknown[] | undefined {
   if (!event || typeof event !== 'object') return undefined
   const candidate = event as { type?: unknown; z?: unknown }
@@ -423,7 +425,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       flushLive: live.flush,
       journal,
       live: live.emit,
-      publish: publisher(live.emit),
+      publish: live === silentLive ? () => undefined : publisher(live.emit),
     })
     const gates = { retained_turns: options.gateLog?.retainedTurns ?? layout.gates.retained_turns }
     const sql: Contracts.SqlHost = {
@@ -825,7 +827,9 @@ export function create(options: create.Options = {}): create.ReturnType {
         journal.close()
       }
     },
-    async drive(ctx) {
+    async drive(driven) {
+      const ctx: DriveContext =
+        options.live === false ? { ...driven, live: () => undefined } : driven
       const started = performance.now()
       const warm =
         ctx.onHint && ctx.state().submissions.length === 0 ? options.warmed?.(ctx.runId) : undefined
@@ -951,7 +955,10 @@ export function create(options: create.Options = {}): create.ReturnType {
       let ran = false
       let moved = false
       let rotatingDispose: (() => Promise<void>) | undefined
-      const live = liveCoalescer(ctx, options.eventCoalesceMs ?? defaultEventCoalesceMs)
+      const live =
+        options.live === false
+          ? silentLive
+          : liveCoalescer(ctx, options.eventCoalesceMs ?? defaultEventCoalesceMs)
       try {
         const derived =
           recordedSession(ctx.state()) || rotated ? undefined : runSessionUuid(ctx.runId)
@@ -1103,6 +1110,14 @@ export declare namespace create {
     hands?: false | Hands
     instructions?: string
     lingerMs?: number
+    /**
+     * Whether drives write UI events (text deltas, tool calls, usage, errors, idle) to the session's `<runId>_live`
+     * stream. Default `true`. `false` is for headless sessions that nobody watches live: no drive writes a live
+     * chunk, so `sessions.live` and `sessions.liveEntries` yield nothing from nanocode, while the session's log,
+     * turns, replies and resumes are unchanged. Live events durable-harness writes itself, such as a failed drive's,
+     * are not affected.
+     */
+    live?: boolean
     logQuery?: boolean
     maxPrompts?: number
     mcp?: {
