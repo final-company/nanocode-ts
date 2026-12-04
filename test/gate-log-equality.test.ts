@@ -245,23 +245,46 @@ describe('gate log event page equality', () => {
     host.close()
   })
 
-  test.skip('gate log model.call.completed carries parsed usage for Codex (requires WebSocket transport mock)', async () => {
+  test.skip('gate log model.call.completed carries parsed usage for Codex (WebSocket transport mock wired but Codex bridge protocol needs HTTPS stream format)', async () => {
     const scope = 's'
     const host = Object.assign(Sql.open(':memory:'), { sole_writer: true })
     let step = 0
-    const rt = await AgentRuntime.instantiate(module, host, { gate_log: true, published() {} })
     const workspace: Contracts.WorkspaceHost = {
       read: async () => null,
       remove: async () => {},
       run: async () => ({ exit_code: 0, stderr: '', stdout: 'ok', truncated: false }),
       write: async () => {},
     }
-    await rt.open({ scope, session_id: '01900000-0000-7000-8000-000000000001', provider: 'codex', model: 'o3-2025-04-16', endpoint: 'https://api.openai.com/v1/responses', subscription: false, code_mode: false, hands: false, tools: [], workspace: '/workspace' }, { dispatch: async () => codexReply(step++), workspace })
+    function codexSocket(n: number): Contracts.MessageSocket {
+      const listeners: Record<string, ((event: any) => void)[]> = {}
+      return {
+        send(message: string) {
+          const response = {
+            id: 'resp_' + n,
+            object: 'response',
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'codex reply ' + n }] }],
+            usage: { input_tokens: 10 + n, output_tokens: 2 + n, total_tokens: 12 + 2 * n },
+            model: 'o3-2025-04-16',
+          }
+          queueMicrotask(() => {
+            for (const fn of listeners['message'] ?? []) fn({ data: JSON.stringify({ type: 'response.completed', response }) })
+            for (const fn of listeners['close'] ?? []) fn({ code: 1000, reason: 'done' })
+          })
+        },
+        close() {},
+        addEventListener(type: string, listener: (event: any) => void) {
+          ;(listeners[type] ??= []).push(listener)
+        },
+      }
+    }
+    const rt = await AgentRuntime.instantiate(module, host, { gate_log: true, published() {} })
+    await rt.open({ scope, session_id: '01900000-0000-7000-8000-000000000001', provider: 'codex', model: 'o3-2025-04-16', endpoint: 'https://api.openai.com/v1/responses', subscription: false, code_mode: false, hands: false, tools: [], workspace: '/workspace' }, { dispatch: async () => codexReply(step++), socket: { async open() { return { status: 101, headers: [], socket: codexSocket(step++), async text() { return '' } } }, async admit() {} }, workspace })
     await run(rt, scope, 1)
     const page = await rt.page(scope, 0, 10000)
     const events = agentEvents(page)
     const completed = events.find((e) => e.type === 'model.call.completed')
-    assert.ok(completed, 'no model.call.completed for Codex')
+    assert.ok(completed, 'no model.call.completed for Codex (types: ' + events.map((e) => e.type).join(', ') + ')')
     assert.equal(typeof completed.payload.call_index, 'number')
     const usage = completed.payload.usage as Record<string, unknown>
     assert.ok(usage, 'no usage')
@@ -302,5 +325,62 @@ describe('gate log event page equality', () => {
     assert.equal(typeof completed.payload.status, 'string')
     await rt.dispose()
     host.close()
+  })
+
+  test('gate log event pages match the turn log shared event types for Gemini', async () => {
+    const scope = 's'
+
+    const host1 = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    let step1 = 0
+    const workspace1: Contracts.WorkspaceHost = {
+      read: async () => null,
+      remove: async () => {},
+      run: async () => ({ exit_code: 0, stderr: '', stdout: 'ok', truncated: false }),
+      write: async () => {},
+    }
+    const rt1 = await AgentRuntime.instantiate(module, host1, { gate_log: false, published() {} })
+    await rt1.open({ scope, session_id: crypto.randomUUID(), provider: 'antigravity', endpoint: 'https://generativelanguage.googleapis.com', subscription: false, code_mode: false, hands: false, tools: [], workspace: '/workspace' }, { dispatch: async () => antigravityReply(step1++), workspace: workspace1 })
+    await run(rt1, scope, 3)
+    const p1 = await rt1.page(scope, 0, 10000)
+    await rt1.dispose()
+    host1.close()
+
+    const host2 = Object.assign(Sql.open(':memory:'), { sole_writer: true })
+    let step2 = 0
+    const workspace2: Contracts.WorkspaceHost = {
+      read: async () => null,
+      remove: async () => {},
+      run: async () => ({ exit_code: 0, stderr: '', stdout: 'ok', truncated: false }),
+      write: async () => {},
+    }
+    const rt2 = await AgentRuntime.instantiate(module, host2, { gate_log: true, published() {} })
+    await rt2.open({ scope, session_id: crypto.randomUUID(), provider: 'antigravity', endpoint: 'https://generativelanguage.googleapis.com', subscription: false, code_mode: false, hands: false, tools: [], workspace: '/workspace' }, { dispatch: async () => antigravityReply(step2++), workspace: workspace2 })
+    await run(rt2, scope, 3)
+    const p2 = await rt2.page(scope, 0, 10000)
+
+    const turnShared = agentEvents(p1).filter((e) => shared.has(e.type))
+    const gateShared = agentEvents(p2).filter((e) => shared.has(e.type))
+
+    assert.ok(turnShared.length > 0, 'Gemini turn log has no shared events')
+    assert.ok(gateShared.length > 0, 'Gemini gate log has no shared events')
+
+    const turnTypes = turnShared.map((e) => e.type)
+    const gateTypes = gateShared.map((e) => e.type)
+    assert.deepEqual(gateTypes, turnTypes, 'Gemini event type sequence differs')
+
+    for (let i = 0; i < turnShared.length; i++) {
+      const t = turnShared[i]!
+      const g = gateShared[i]!
+      if (t.type === 'assistant.message') {
+        assert.equal(g.payload.text, t.payload.text, 'Gemini assistant.message text mismatch at ' + i)
+      }
+      if (t.type === 'input.accepted') {
+        assert.equal(g.payload.kind, t.payload.kind, 'Gemini input.accepted kind mismatch at ' + i)
+        assert.equal(g.payload.request_id, t.payload.request_id, 'Gemini input.accepted request_id mismatch at ' + i)
+      }
+    }
+
+    await rt2.dispose()
+    host2.close()
   })
 })

@@ -2451,11 +2451,17 @@ fn harnessed(
 
     let raw = |value: &serde_json::Value| serde_json::value::to_raw_value(value).map_err(text);
     let mut turn = String::new();
+    let mut last_session_id: Option<String> = None;
+    let mut last_item_id: Option<String> = None;
     let mut context = workspace.is_none();
     let mut harnessed = Vec::with_capacity(facts.len() + 1);
     for (seq, fact) in facts {
         match &fact {
-            Fact::Input(input) => turn.clone_from(&input.turn),
+            Fact::Input(input) => {
+                turn.clone_from(&input.turn);
+                last_session_id.clone_from(&input.session_id);
+                last_item_id.clone_from(&input.item_id);
+            }
             Fact::Marker(Marker::Status { turn: status, .. }) => turn.clone_from(status),
             _ => {}
         }
@@ -2497,8 +2503,8 @@ fn harnessed(
                 metadata: Value::Inline(raw(&serde_json::Value::Null)?),
                 hand: None,
                 first: None,
-                item_id: None,
-                session_id: None,            }),
+                item_id: last_item_id.clone(),
+                session_id: last_session_id.clone(),            }),
         ));
         if let (Some(item), Some(workspace)) = (item, workspace) {
             context = true;
@@ -2513,8 +2519,8 @@ fn harnessed(
                     metadata: Value::Inline(raw(&serde_json::Value::Null)?),
                     hand: None,
                     first: None,
-                    item_id: None,
-                    session_id: None,                }),
+                    item_id: last_item_id.clone(),
+                    session_id: last_session_id.clone(),                }),
             ));
         }
     }
