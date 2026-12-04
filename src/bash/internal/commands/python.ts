@@ -549,7 +549,7 @@ function shellScript(argv: readonly string[]): string | undefined {
 
 const refusedStatus = 126
 
-const programs = ['/usr/bin/', '/bin/']
+const programs = ['/usr/bin/', '/bin/', '/usr/sbin/', '/sbin/']
 
 function program(path: string): string {
   const directory = programs.find((prefix) => path.startsWith(prefix))
@@ -603,6 +603,20 @@ async function executeRust(
         time: number
       }
     | undefined
+  const hasExec = (child: RustPython.Child): boolean => {
+    const target = child.argv[0] ?? ''
+    if (!target) return false
+    if (target.includes('/')) {
+      const resolved = target.startsWith('/')
+        ? target
+        : (child.cwd === '/' ? '/' : child.cwd + '/') + target
+      return files.stat(resolved)?.kind === 'file'
+    }
+    for (const dir of (child.env.PATH ?? '/usr/local/bin:/usr/bin:/bin').split(':')) {
+      if (dir && files.stat((dir.endsWith('/') ? dir : dir + '/') + target)?.kind === 'file') return true
+    }
+    return false
+  }
   const now = (child: RustPython.Child): RustPython.Exited | 'host' | FsError['code'] => {
     const name = program(child.argv[0] ?? '')
     if (!engine) return 'host'
@@ -643,12 +657,13 @@ async function executeRust(
     })
     if (!ran) return host ? 'host' : 'EAGAIN'
     if (ran.ended === 'cancelled') return 'EINTR'
-    const hasFile = (target: string): boolean => {
-      if (!target) return false
-      const resolved = target.startsWith('/') ? target : (child.cwd === '/' ? '/' : child.cwd + '/') + target
-      return files.stat(resolved)?.kind === 'file'
-    }
-    if (host && ran.missing.some((missing) => host.has(missing) || hasFile(missing))) return 'host'
+    const missing = ran.missing.length > 0 || (ran.ended === 'exited' && ran.status === notFound)
+    if (
+      host &&
+      missing &&
+      (hasExec(child) || ran.missing.some((item) => host.has(item) || host.has(program(item))))
+    )
+      return 'host'
     if (ran.ended === 'exited' && ran.status === notFound && ran.missing.includes(name))
       return 'ENOENT'
     if (ran.ended === 'exited')
@@ -702,7 +717,7 @@ async function executeRust(
     replaced = before !== undefined
     journal.rollback(mark)
     const name = program(child.argv[0] ?? '')
-    if (shellScript(child.argv) === undefined && !host!.has(name)) return 'ENOENT'
+    if (shellScript(child.argv) === undefined && !host!.has(name) && !hasExec(child)) return 'ENOENT'
     if (journal.overflowed()) return 'ENOMEM'
     pending = {
       at,
@@ -822,8 +837,10 @@ async function executeRust(
       const ran = spawn(child)
       return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
-  let effectiveArgv: readonly string[] = ctx.args
-  let retriedStdlib = false
+  const forceSite = ctx.env['VIRTUAL_UID'] !== undefined && ctx.env['VIRTUAL_UID'] !== '0'
+  let effectiveArgv: readonly string[] =
+    (forceSite ? wrapWithSitecustomize(ctx.args) : undefined) ?? ctx.args
+  let retriedStdlib = forceSite && effectiveArgv !== ctx.args
   const again = () => {
     if (cache) cache.reset()
     else journal.rollback({ first: 0, changes: 0 })
@@ -889,7 +906,7 @@ async function executeRust(
   return 127
 }
 
-const stdlibShims = new Set(['ctypes', 'grp', 'mmap', 'pwd', 'resource'])
+const stdlibShims = new Set(['ctypes', 'grp', 'mmap', 'pwd', 'resource', 'ssl'])
 
 function needsStdlibUnlock(ran: RustPython.Ran): boolean {
   if (ran.kind === 'needs') return ran.missing.some((m) => stdlibShims.has(m.module.split('.')[0]!))

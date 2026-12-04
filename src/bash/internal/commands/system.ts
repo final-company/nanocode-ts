@@ -185,18 +185,10 @@ const runuser: CommandHandler = async (ctx) => {
   }
   const cmd = shellCmd !== undefined ? ['sh', '-c', shellCmd] : ctx.args.slice(i)
   if (!cmd.length) return 0
-  const prevUid = ctx.env['VIRTUAL_UID']
-  const prevUser = ctx.env['USER']
-  ctx.env['VIRTUAL_UID'] = user === 'root' || user === '0' ? '0' : '65534'
-  ctx.env['USER'] = user
-  try {
-    return await ctx.run(cmd)
-  } finally {
-    if (prevUid === undefined) delete ctx.env['VIRTUAL_UID']
-    else ctx.env['VIRTUAL_UID'] = prevUid
-    if (prevUser === undefined) delete ctx.env['USER']
-    else ctx.env['USER'] = prevUser
-  }
+  const uid = user === 'root' || user === '0' ? '0' : '65534'
+  const q = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"
+  const body = 'export VIRTUAL_UID=' + uid + ' USER=' + q(user) + '; ' + cmd.map(q).join(' ')
+  return await ctx.run(['sh', '-c', body])
 }
 
 const nohup: CommandHandler = async (ctx) => {

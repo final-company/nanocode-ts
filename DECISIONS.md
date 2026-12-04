@@ -320,3 +320,10 @@
   - Storage: 964 B/turn over turns 1..3,200.
   - `node scripts/measure-reopen.ts --workload uncompacted` (100..1,600 turns): reopen 8.3 MiB max / 6.6 MiB mean / 0.98x growth; first turn 10.0 MiB max / 8.2 MiB mean / 0.99x growth; 894 B/turn.
 - Verified with `npm run check:types`, `test/cloudflare-bundle.test.ts`, `test/cloudflare-transport.test.ts`, `test/merge-repair.test.ts`, `test/split-brain-repair.test.ts`, `test/session-lifecycle.test.ts`, `test/test-fixtures.test.ts`, `test/gate-log-equality.test.ts`, and `test/vercel-carry.test.ts` (57/57 pass).
+
+## 2026-12-04: Python subprocess executable routing, runuser env propagation, ssl/orjson/pydantic.VERSION shims
+
+- `src/bash/internal/commands/python.ts`: extended `programs` with `/usr/sbin/` and `/sbin/`, hoisted `hasExec(child)` across both `now()` and `start()` so Python `subprocess.run` routes file-backed WASI binaries and scripts (including `/usr/local/bin/*`, `/opt/*`, and `PATH` entries) to `host.run` instead of returning `ENOENT`, and preloaded `sitecustomize` whenever `VIRTUAL_UID` is non-zero so `os.getuid()`/`os.access()` enforce POSIX `other` permissions under `runuser`.
+- `src/bash/internal/commands/system.ts`: ran `runuser` child commands via `sh -c 'export VIRTUAL_UID=... USER=...; ...'` so `VIRTUAL_UID` propagates across both `Psh` and `Shell` subshells.
+- `src/bash/internal/python/extra.ts`, `index.ts`, `pydantic.ts`: added embedded `ssl.py` stdlib stub (registered in `stdlibShims` and `_stdlib` discard) and `orjson.py` pure-Python shim (registered in `_BUILTIN_PKGS` shadow guard and `embeddedPackages` aliases), plus `pydantic.VERSION = __version__`.
+- Validated with `npm run check:types`, `npm run build:ts`, and full Terminal-Bench 4.1 oracle runs (`ks-solver-cpp`, `sglang-qwen-burst`, `risk-scorer-replay`, `mvcc-lsm-compaction`, `satb-audio-transcription` all passing end-to-end).
