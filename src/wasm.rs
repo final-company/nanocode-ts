@@ -1350,8 +1350,10 @@ fn claude_harness(
         }
     };
     let harness = harness.configure(move |claude| {
+        nanocode_sync::install_external_store(Arc::new(bridge::HostChunkStore));
         let claude = claude
             .hedging(Arc::clone(&hedging))
+            .wire_chunk_store(Arc::new(bridge::HostChunkStore))
             .tool_input_deltas(stream_tool_input);
         let mut claude = match auto_compact_window_tokens {
             Some(tokens) => claude.auto_compact_window_tokens(tokens),

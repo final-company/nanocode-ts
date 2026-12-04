@@ -9,7 +9,7 @@ use nanocode_turnlog::EffectClass;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::bridge::call;
+use super::bridge::{Reply, request, settle};
 
 #[derive(Deserialize)]
 pub struct HostTool {
@@ -43,14 +43,21 @@ impl FunctionHandler for Bridge {
                 "origin": context.host_context(),
                 "subagent": super::subagent(context.session_id()).await,
             });
-            call(json!({"op": "tool_call", "name": name, "input": input, "context": context}))
-                .await
-                .map_err(|error| {
+            match request(
+                json!({"op": "tool_call", "name": name, "input": input, "context": context}),
+            )
+            .await
+            {
+                Reply::Bytes(bytes) => String::from_utf8(bytes)
+                    .map(Value::String)
+                    .map_err(|error| format!("invalid UTF-8 tool output: {error}")),
+                reply => settle(reply).map_err(|error| {
                     error
                         .get("detail")
                         .and_then(Value::as_str)
                         .map_or_else(|| error.to_string(), str::to_owned)
-                })
+                }),
+            }
         })
     }
 }

@@ -20,6 +20,10 @@ unsafe extern "C" {
     fn body_push(slot: u32, pointer: *const u8, length: usize);
     fn body_push_cache(slot: u32, id_lo: u32, id_hi: u32, pointer: *const u8, length: usize);
     fn body_push_cached(slot: u32, id_lo: u32, id_hi: u32) -> u32;
+    fn chunk_put(id_lo: u32, id_hi: u32, pointer: *const u8, length: usize) -> u32;
+    fn chunk_length(id_lo: u32, id_hi: u32) -> i32;
+    fn chunk_get(id_lo: u32, id_hi: u32, pointer: *mut u8, length: usize) -> u32;
+    fn chunk_drop(id_lo: u32, id_hi: u32);
     fn dispatch_body(
         id: u32,
         pointer: *const u8,
@@ -57,6 +61,71 @@ impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
 
     fn save(&self, setup: u64, bytes: Vec<u8>) {
         unsafe { snapshot_write(setup, bytes.as_ptr(), bytes.len()) };
+    }
+}
+
+#[cfg(feature = "agents")]
+pub struct HostChunkStore;
+
+#[cfg(feature = "agents")]
+impl nanocode::claude::WireChunkStore for HostChunkStore {
+    fn put(&self, id: u64, bytes: &[u8]) -> bool {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        unsafe { chunk_put(lo, hi, bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
+    fn get(&self, id: u64) -> Option<std::sync::Arc<str>> {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        let len = unsafe { chunk_length(lo, hi) };
+        if len < 0 {
+            return None;
+        }
+        let len = len as usize;
+        let mut buf = vec![0_u8; len];
+        let read = unsafe { chunk_get(lo, hi, buf.as_mut_ptr(), len) } as usize;
+        if read != len {
+            return None;
+        }
+        String::from_utf8(buf).ok().map(std::sync::Arc::from)
+    }
+
+    fn drop_chunk(&self, id: u64) {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        unsafe { chunk_drop(lo, hi) };
+    }
+}
+
+#[cfg(feature = "agents")]
+impl nanocode_sync::ExternalStore for HostChunkStore {
+    fn put(&self, id: u64, bytes: &[u8]) -> bool {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        unsafe { chunk_put(lo, hi, bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
+    fn get(&self, id: u64) -> Option<Vec<u8>> {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        let len = unsafe { chunk_length(lo, hi) };
+        if len < 0 {
+            return None;
+        }
+        let len = len as usize;
+        let mut buf = vec![0_u8; len];
+        let read = unsafe { chunk_get(lo, hi, buf.as_mut_ptr(), len) } as usize;
+        if read != len {
+            return None;
+        }
+        Some(buf)
+    }
+
+    fn drop_blob(&self, id: u64) {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        unsafe { chunk_drop(lo, hi) };
     }
 }
 
@@ -359,6 +428,12 @@ impl PushedBody {
         }
     }
 
+    pub fn push_cached_only(&mut self, id: u64) -> usize {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        unsafe { body_push_cached(self.slot, lo, hi) as usize }
+    }
+
     pub async fn dispatch(mut self, request: &Value) -> Result<Value, Value> {
         let bytes = encode(request);
         let id = NEXT.with_borrow_mut(|next| {
@@ -426,7 +501,7 @@ pub fn local_date(timezone: &str) -> Option<String> {
     })
 }
 
-fn settle(reply: Reply) -> Result<Value, Value> {
+pub fn settle(reply: Reply) -> Result<Value, Value> {
     let Reply::Json(mut response) = reply else {
         panic!("expected JSON host response")
     };

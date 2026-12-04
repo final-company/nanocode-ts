@@ -72,6 +72,13 @@ impl Extract for HostExtract {
         self.inner()?.result(output)
     }
 
+    fn result_bytes<'a>(
+        &self,
+        output: &'a RawValue,
+    ) -> Result<(Status, std::borrow::Cow<'a, [u8]>), String> {
+        self.inner()?.result_bytes(output)
+    }
+
     fn output(&self, status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
         self.inner()?.output(status, bytes)
     }

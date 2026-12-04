@@ -122,100 +122,127 @@ type BodyPusher = {
   push(slot: number, pointer: number, length: number): void
   pushCache(slot: number, lo: number, hi: number, pointer: number, length: number): void
   pushCached(slot: number, lo: number, hi: number): number
-  take(slot: number): Uint8Array
+  take(slot: number): Uint8Array | ReadableStream<Uint8Array>
+  chunkPut(lo: number, hi: number, pointer: number, length: number): number
+  chunkLength(lo: number, hi: number): number
+  chunkGet(lo: number, hi: number, pointer: number, length: number): number
+  chunkDrop(lo: number, hi: number): void
+  clear(): void
 }
 
 function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8Array): BodyPusher {
-  let buffer: Uint8Array | undefined
-  const cached = new Map<number, { length: number; offset: number }>()
-  let prefixEnd = 0
-  const pushed = new Map<number, { bytes: Uint8Array; offset: number; pooled: boolean }>()
-
-  const invalidateFrom = (offset: number) => {
-    if (offset >= prefixEnd) return
-    for (const [id, entry] of cached) {
-      if (entry.offset + entry.length > offset) cached.delete(id)
-    }
-    prefixEnd = offset
+  const chunks = new Map<number, Uint8Array>()
+  type Slot = {
+    parts: Uint8Array[]
+    tail: Uint8Array | undefined
+    tailLen: number
+    total: number
   }
-
-  const ensureBuffer = (length: number) => {
-    if (buffer && buffer.byteLength >= length) return buffer
-    const current = buffer ? buffer.byteLength : 0
-    const grown =
-      current === 0
-        ? Math.max(length, 16384)
-        : Math.max(length, Math.min(current * 2, current + 2 * 1024 * 1024))
-    const next = new Uint8Array(grown)
-    if (buffer && prefixEnd > 0) next.set(buffer.subarray(0, prefixEnd))
-    buffer = next
-    return buffer
-  }
+  const pushed = new Map<number, Slot>()
+  const tailBlockBytes = 16384
+  const streamThresholdBytes = 256 * 1024
 
   const key = (lo: number, hi: number) => (hi >>> 0) * 4294967296 + (lo >>> 0)
 
+  const flushTail = (slot: Slot) => {
+    if (slot.tail && slot.tailLen > 0) {
+      slot.parts.push(slot.tail.subarray(0, slot.tailLen))
+      slot.tail = undefined
+      slot.tailLen = 0
+    }
+  }
+
   return {
-    begin: (slot: number, length: number) => {
-      if (pushed.size === 0) {
-        const backing = ensureBuffer(length)
-        pushed.set(slot, {
-          bytes: new Uint8Array(backing.buffer, 0, length),
-          offset: 0,
-          pooled: true,
-        })
-      } else {
-        pushed.set(slot, { bytes: new Uint8Array(length), offset: 0, pooled: false })
-      }
+    begin: (slot: number, _length: number) => {
+      pushed.set(slot, { parts: [], tail: undefined, tailLen: 0, total: 0 })
     },
     drop: (slot: number) => {
       pushed.delete(slot)
     },
     push: (slot: number, pointer: number, length: number) => {
       const target = pushed.get(slot)
-      if (!target) return
+      if (!target || length === 0) return
       const src = readBytes(pointer, length)
-      if (target.pooled) {
-        const end = target.offset + length
-        if (end <= prefixEnd && bytesEqual(target.bytes.subarray(target.offset, end), src)) {
-          target.offset = end
-          return
-        }
-        invalidateFrom(target.offset)
-        target.bytes.set(src, target.offset)
-        target.offset = end
-        if (end > prefixEnd) prefixEnd = end
+      target.total += length
+      if (length >= tailBlockBytes) {
+        flushTail(target)
+        target.parts.push(src.slice())
         return
       }
-      target.bytes.set(src, target.offset)
-      target.offset += length
+      if (!target.tail || target.tail.byteLength - target.tailLen < length) {
+        flushTail(target)
+        target.tail = new Uint8Array(tailBlockBytes)
+        target.tailLen = 0
+      }
+      target.tail.set(src, target.tailLen)
+      target.tailLen += length
     },
     pushCache: (slot: number, lo: number, hi: number, pointer: number, length: number) => {
       const target = pushed.get(slot)
-      if (!target) return
-      const src = readBytes(pointer, length)
-      if (target.pooled) {
-        invalidateFrom(target.offset)
-        target.bytes.set(src, target.offset)
-        cached.set(key(lo, hi), { length, offset: target.offset })
-        target.offset += length
-        if (target.offset > prefixEnd) prefixEnd = target.offset
-        return
-      }
-      target.bytes.set(src, target.offset)
-      target.offset += length
+      if (!target || length === 0) return
+      flushTail(target)
+      const copy = readBytes(pointer, length).slice()
+      chunks.set(key(lo, hi), copy)
+      target.parts.push(copy)
+      target.total += length
     },
     pushCached: (slot: number, lo: number, hi: number) => {
       const target = pushed.get(slot)
-      if (!target || !target.pooled) return 0
-      const entry = cached.get(key(lo, hi))
-      if (!entry || entry.offset !== target.offset) return 0
-      target.offset += entry.length
-      return 1
+      if (!target) return 0
+      const chunk = chunks.get(key(lo, hi))
+      if (!chunk) return 0
+      flushTail(target)
+      target.parts.push(chunk)
+      target.total += chunk.byteLength
+      return chunk.byteLength
     },
     take: (slot: number) => {
       const target = pushed.get(slot)
       pushed.delete(slot)
-      return target ? target.bytes.subarray(0, target.offset) : new Uint8Array(0)
+      if (!target || target.total === 0) return new Uint8Array(0)
+      flushTail(target)
+      if (target.parts.length === 1) return target.parts[0]!
+      if (target.total <= streamThresholdBytes) {
+        const merged = new Uint8Array(target.total)
+        let offset = 0
+        for (const part of target.parts) {
+          merged.set(part, offset)
+          offset += part.byteLength
+        }
+        return merged
+      }
+      const parts = target.parts
+      let index = 0
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (index < parts.length) {
+            controller.enqueue(parts[index++]!)
+          } else {
+            controller.close()
+          }
+        },
+      })
+    },
+    chunkPut: (lo: number, hi: number, pointer: number, length: number) => {
+      chunks.set(key(lo, hi), readBytes(pointer, length).slice())
+      return 1
+    },
+    chunkLength: (lo: number, hi: number) => {
+      const chunk = chunks.get(key(lo, hi))
+      return chunk ? chunk.byteLength : -1
+    },
+    chunkGet: (lo: number, hi: number, pointer: number, length: number) => {
+      const chunk = chunks.get(key(lo, hi))
+      if (!chunk || chunk.byteLength !== length) return 0
+      readBytes(pointer, length).set(chunk)
+      return chunk.byteLength
+    },
+    chunkDrop: (lo: number, hi: number) => {
+      chunks.delete(key(lo, hi))
+    },
+    clear: () => {
+      chunks.clear()
+      pushed.clear()
     },
   }
 }
@@ -250,6 +277,12 @@ export async function localEngine(
     body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
       pusher.pushCache(slot, lo, hi, pointer, length),
     body_push_cached: (slot: number, lo: number, hi: number) => pusher.pushCached(slot, lo, hi),
+    chunk_put: (lo: number, hi: number, pointer: number, length: number) =>
+      pusher.chunkPut(lo, hi, pointer, length),
+    chunk_length: (lo: number, hi: number) => pusher.chunkLength(lo, hi),
+    chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
+      pusher.chunkGet(lo, hi, pointer, length),
+    chunk_drop: (lo: number, hi: number) => pusher.chunkDrop(lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (
@@ -299,6 +332,12 @@ export async function localEngine(
   const wasm = instance.exports as unknown as Exports
   exports = wasm
   return {
+    close() {
+      exports = undefined
+      sql = undefined
+      reply = new Uint8Array(0)
+      pusher.clear()
+    },
     get memoryBytes() {
       return wasm.memory.buffer.byteLength
     },
@@ -351,6 +390,7 @@ async function create(
     encoder: TextEncoder
     decoder: TextDecoder
     inflight: Map<number, () => void>
+    sleeps: Set<number>
     bodies: Map<
       number,
       {
@@ -390,6 +430,9 @@ async function create(
     cold: Cold | undefined
     speculative: Speculative | undefined
     warming: Promise<void> | undefined
+    lastInit: Record<string, unknown> | undefined
+    recycling: boolean
+    recycleFloor: number
     opNames: Map<string, { queue: string; host: string }>
   } = {
     runtimeId: Contracts.sessionUuid(),
@@ -415,6 +458,7 @@ async function create(
     encoder: new TextEncoder(),
     decoder: new TextDecoder(),
     inflight: new Map<number, () => void>(),
+    sleeps: new Set<number>(),
     bodies: new Map<
       number,
       {
@@ -488,6 +532,9 @@ async function create(
     cold: undefined,
     speculative: undefined,
     warming: undefined,
+    lastInit: undefined,
+    recycling: false,
+    recycleFloor: 0,
     opNames: new Map<string, { queue: string; host: string }>(),
   }
   state.sql = sql
@@ -496,6 +543,14 @@ async function create(
     options.log_retained_turns === undefined
       ? { ...options, log_retained_turns: gateLogRetainedTurns }
       : options
+  const recycleBytes =
+    hostOptions.recycle_wasm_bytes ??
+    0
+  const compactRecycleBytes =
+    hostOptions.recycle_wasm_bytes ??
+    ((hostOptions.gate_shard !== undefined || soleWriter(sql)) && hostOptions.engine === undefined
+      ? 12 * 1024 * 1024
+      : 0)
   const internal = {
     async shutdown(): Promise<void> {
       state.counters.disposals++
@@ -513,9 +568,10 @@ async function create(
       if (failure !== undefined) throw failure
     },
 
-    accept(id: number, bytes: Uint8Array, body?: Uint8Array) {
+    accept(id: number, bytes: Uint8Array, body?: Uint8Array | ReadableStream<Uint8Array>) {
       const received = performance.now()
-      state.counters.bridge_request_bytes += bytes.byteLength + (body?.byteLength ?? 0)
+      state.counters.bridge_request_bytes +=
+        bytes.byteLength + (body instanceof Uint8Array ? body.byteLength : 0)
       state.counters.host_calls++
       if (id === 0) {
         const request = JSON.parse(state.decoder.decode(bytes))
@@ -635,6 +691,7 @@ async function create(
             break
           }
           case 10: {
+            state.sleeps.add(id)
             const view = new DataView(raw.buffer, raw.byteOffset + 2, 8)
             const milliseconds = view.getFloat64(0, true)
             const sleep = state.options.sleep
@@ -688,6 +745,7 @@ async function create(
           const cancel = state.inflight.get(id)
           if (!cancel) return
           state.inflight.delete(id)
+          state.sleeps.delete(id)
           state.counters.host_cancellations++
           cancel()
         },
@@ -760,6 +818,7 @@ async function create(
           state.options.wake?.()
           return null
         case 'sleep': {
+          state.sleeps.add(id)
           const sleep = state.options.sleep
           if (sleep) {
             const controller = new AbortController()
@@ -1010,14 +1069,19 @@ async function create(
           state.counters.tool_calls++
           const controller = new AbortController()
           internal.onCancel(id, () => controller.abort())
-          return (
-            (await state.options.tools.call(
-              request.name,
-              request.input,
-              controller.signal,
-              request.context,
-            )) ?? null
+          const value = await state.options.tools.call(
+            request.name,
+            request.input,
+            controller.signal,
+            request.context,
           )
+          if (typeof value === 'string') {
+            const byteLength = utf8Length(value)
+            return encodedReply(byteLength, (target) => {
+              state.encoder.encodeInto(value, target)
+            })
+          }
+          return value ?? null
         }
         case 'file_read':
           return await internal.workspace().read(request.path)
@@ -1601,6 +1665,7 @@ async function create(
         return
       }
       state.inflight.delete(id)
+      state.sleeps.delete(id)
       if (isFramed(result)) internal.enter('complete_bytes', id, ...internal.writeFramed(result))
       else if (isEncoded(result))
         internal.enter('complete_bytes', id, ...internal.writeEncoded(result))
@@ -1619,6 +1684,7 @@ async function create(
         return
       }
       state.inflight.delete(id)
+      state.sleeps.delete(id)
       errorReply.error = encodeError(error)
       internal.enter('complete', id, ...internal.write(errorReply))
       errorReply.error = null
@@ -1779,6 +1845,49 @@ async function create(
       const started = performance.now()
       state.engine = await (hostOptions.engine ?? localEngine)(module, internal.engineHost())
       state.timings.record('wasm.instantiate', performance.now() - started)
+    },
+
+    async recycleIfGrown(threshold = recycleBytes): Promise<void> {
+      const limit = Math.max(threshold, state.recycleFloor)
+      if (
+        threshold <= 0 ||
+        state.recycling ||
+        state.stopped ||
+        !state.opened ||
+        state.lastInit === undefined ||
+        state.engine.memoryBytes <= limit ||
+        state.sockets.size > 0 ||
+        state.commands.size > 0 ||
+        state.attached.size > 0 ||
+        state.hands ||
+        state.remote
+      ) {
+        return
+      }
+      state.recycling = true
+      try {
+        try {
+          await internal.command('dispose', {})
+        } catch {}
+        for (const body of state.bodies.values()) {
+          body.reader.cancel().catch(() => undefined)
+          body.controller?.abort()
+        }
+        state.bodies.clear()
+        for (const cancel of state.inflight.values()) cancel()
+        state.inflight.clear()
+        state.sleeps.clear()
+        state.engine.close?.()
+        state.cold = undefined
+        state.speculative = undefined
+        state.warming = undefined
+        await internal.instantiate()
+        await configure(internal, sql, { ...hostOptions, resume: true })
+        await internal.init(state.lastInit)
+        state.recycleFloor = Math.max(threshold, state.engine.memoryBytes + 4 * 1024 * 1024)
+      } finally {
+        state.recycling = false
+      }
     },
 
     async init(config: Record<string, unknown>): Promise<void> {
@@ -2364,6 +2473,7 @@ async function create(
         event_coalesce_ms: config.event_coalesce_ms ?? 0,
         tools: config.tools ?? [],
       }
+      state.lastInit = init
       const resumable =
         hostOptions.resume === true &&
         hostOptions.gate_shard === undefined &&
@@ -2643,6 +2753,7 @@ async function create(
       else if (result.waiting) state.counters.waits++
       else if (result.resumed !== undefined) state.counters.resumes++
       if (result.retry) await self.dispose().catch(() => undefined)
+      else if (result.finished) await internal.recycleIfGrown()
       return result
     },
 
@@ -2675,7 +2786,9 @@ async function create(
     },
 
     async compact(): Promise<Contracts.Compacted> {
-      return (await internal.command('compact', {})) as Contracts.Compacted
+      const compacted = (await internal.command('compact', {})) as Contracts.Compacted
+      await internal.recycleIfGrown(compactRecycleBytes)
+      return compacted
     },
 
     async sideQuestion(options: { question: string }): Promise<Contracts.SideAnswer> {
@@ -2933,6 +3046,20 @@ function encodedReply(length: number, fill: (target: Uint8Array) => void): Encod
   return { [ENCODED]: true, fill, length }
 }
 
+function utf8Length(text: string): number {
+  let length = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) length += 1
+    else if (code < 0x800) length += 2
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      length += 4
+      i++
+    } else length += 3
+  }
+  return length
+}
+
 function isEncoded(value: unknown): value is Encoded {
   return typeof value === 'object' && value !== null && ENCODED in value
 }
@@ -3168,7 +3295,14 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
       active.pusher.push(slot, pointer, length),
     body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
       active.pusher.pushCache(slot, lo, hi, pointer, length),
-    body_push_cached: (slot: number, lo: number, hi: number) => active.pusher.pushCached(slot, lo, hi),
+    body_push_cached: (slot: number, lo: number, hi: number) =>
+      active.pusher.pushCached(slot, lo, hi),
+    chunk_put: (lo: number, hi: number, pointer: number, length: number) =>
+      active.pusher.chunkPut(lo, hi, pointer, length),
+    chunk_length: (lo: number, hi: number) => active.pusher.chunkLength(lo, hi),
+    chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
+      active.pusher.chunkGet(lo, hi, pointer, length),
+    chunk_drop: (lo: number, hi: number) => active.pusher.chunkDrop(lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       active.host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (

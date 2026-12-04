@@ -478,7 +478,11 @@ export type BlobHost = {
 }
 
 export type EngineHost = {
-  dispatch(id: number, request: Uint8Array, body?: Uint8Array): void
+  dispatch(
+    id: number,
+    request: Uint8Array,
+    body?: Uint8Array | ReadableStream<Uint8Array>,
+  ): void
   cancel(id: number): void
   reply(id: number, bytes: Uint8Array): void
   panicked(bytes: Uint8Array): void
@@ -578,6 +582,7 @@ export type HostOptions = {
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number
+  recycle_wasm_bytes?: number
   live?(events: LoggedEvent[]): void
   published?(events: LoggedEvent[], bytes: number[]): void
   resume?: boolean

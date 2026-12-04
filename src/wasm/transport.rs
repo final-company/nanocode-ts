@@ -154,24 +154,49 @@ impl Sender for WorkerTransport {
                         let mut written = 0usize;
                         while let Some(part) = parts.next().await {
                             let part = part.map_err(layer_error)?;
+                            let added = match part.cache_id {
+                                Some(id) if part.bytes.is_empty() => {
+                                    let hit = pushed.push_cached_only(id);
+                                    if hit > 0 {
+                                        hit
+                                    } else {
+                                        let chunk = nanocode::claude::WireChunkStore::get(
+                                            &super::bridge::HostChunkStore,
+                                            id,
+                                        )
+                                        .ok_or_else(|| {
+                                            layer_error(
+                                                "external wire chunk missing on host".to_owned(),
+                                            )
+                                        })?;
+                                        pushed.push_cached(id, chunk.as_bytes());
+                                        chunk.len()
+                                    }
+                                }
+                                Some(id) => {
+                                    pushed.push_cached(id, &part.bytes);
+                                    part.bytes.len()
+                                }
+                                None => {
+                                    pushed.push(&part.bytes);
+                                    part.bytes.len()
+                                }
+                            };
                             written = written
-                                .checked_add(part.bytes.len())
+                                .checked_add(added)
                                 .filter(|total| *total <= length)
                                 .ok_or_else(|| {
                                     layer_error(format!(
                                         "request body exceeds its {length}-byte length"
                                     ))
                                 })?;
-                            match part.cache_id {
-                                Some(id) => pushed.push_cached(id, &part.bytes),
-                                None => pushed.push(&part.bytes),
-                            }
                         }
                         if written != length {
                             return Err(layer_error(format!(
                                 "request body ended at {written} of {length} bytes"
                             )));
                         }
+                        start["length"] = (length as u64).into();
                         pushed.dispatch(&start).await
                     }
                     None => {

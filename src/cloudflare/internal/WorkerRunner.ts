@@ -17,7 +17,9 @@ const defaultIdleMs = 5_000
 
 const defaultMaxWarmSessions = 1
 
-const defaultRetireBytes = 64 * 1024 * 1024
+const defaultRetireBytes = 10 * 1024 * 1024
+
+const defaultMaxMemoryBytes = 24 * 1024 * 1024
 
 const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
 
