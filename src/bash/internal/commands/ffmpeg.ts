@@ -201,7 +201,8 @@ export const ffmpeg: CommandHandler = async (ctx) => {
     throw new CommandError("File '" + outputPath + "' already exists. Exiting.", 1)
 
   const mp3Bytes = await ctx.fs.read(resolvedIn)
-  const { MPEGDecoder } = await import('mpg123-decoder')
+  const moduleName = 'mpg123-decoder'
+  const { MPEGDecoder } = (await import(moduleName)) as typeof import('mpg123-decoder')
   const decoder = new MPEGDecoder()
   await decoder.ready
   let decoded

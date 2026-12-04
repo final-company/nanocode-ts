@@ -282,6 +282,7 @@
 ## 2026-12-04: expand embedded workspace coverage (ffmpeg MP3->WAV, bun/Bun.build, requests via curl, lxml namespaces, POSIX/ctypes shims)
 
 - Added embedded `ffmpeg` MP3-to-WAV decoding (via `mpg123-decoder`) in `src/bash/internal/commands/ffmpeg.ts` and wired into `Bash.ts`, verified on a real 44.1 kHz chorale MP3 (26.2 MiB float32 WAV).
+- Loaded `mpg123-decoder` through a non-literal dynamic import specifier in `src/bash/internal/commands/ffmpeg.ts` so Cloudflare Worker bundling (`test/cloudflare-bundle.test.ts`) does not trace into `@eshaz/web-worker`.
 - Added embedded `bun` / `Bun.build` TypeScript stripping, bundling, and Source Map v3 emission in `src/bash/internal/Bun.ts` and `src/bash/Node.ts`, plus regex-inside-template-interpolation scanning in `src/bash/Js.ts`.
 - Fixed `lxml.etree.register_namespace` and XML namespace serialization (`xmlns`/`xmlns:prefix`) in `src/bash/internal/python/lxml.ts`.
 - Added `pwd`, `grp`, `resource`, and `ctypes` shims, a `requests.adapters.HTTPAdapter.send` bridge through `curl` (honoring host `fetch`/offline mode), and a Linux `.so` wheel shadow guard in `src/bash/internal/python/extra.ts`.
