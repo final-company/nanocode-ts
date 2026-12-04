@@ -24,6 +24,7 @@ import * as Lease from './internal/Lease.ts'
 import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
 import * as SessionOptions from './internal/SessionOptions.ts'
+import * as WorkerDriver from './internal/WorkerDriver.ts'
 import {
   codexOptions,
   codexSwitches,
@@ -706,6 +707,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const offered: readonly Contracts.Payer[] =
     options.payers ?? (plans || options.subscription ? ['deployment', 'plan'] : ['deployment'])
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
+  const driver = options.driver === 'worker' ? WorkerDriver.create() : undefined
   const tooLarge = `request bodies are limited to ${valueLimit} bytes`
   const isolate: { loaded?: number; objects: number; prestarted?: number } = { objects: 0 }
   class AgentSession extends DurableObject<E> {
@@ -5550,26 +5552,54 @@ ${input.request_id}`
     target.pathname = path
     if (match?.[2] === 'turns' && match[3] === undefined && request.method === 'POST')
       void primeTurn(request.clone(), env)
-    const resolving = performance.now()
-    const sending = sessionFetch(env, {
-      account,
-      bound,
-      host: target.hostname,
-      name,
-      request: new Request(target, {
-        method: head ? 'GET' : request.method,
-        headers,
-        body: head ? null : request.body,
-        redirect: 'manual',
-      }),
-    })
-    if (
+    const streamingTurn =
       match?.[2] === 'turns' &&
       match[3] === undefined &&
       request.method === 'POST' &&
-      request.headers.get('accept')?.includes('text/event-stream')
-    )
-      return relayTurn(sending, { resolving, started })
+      !!request.headers.get('accept')?.includes('text/event-stream')
+    const send = (body: BodyInit | null) =>
+      sessionFetch(env, {
+        account,
+        bound,
+        host: target.hostname,
+        name,
+        request: new Request(target, {
+          method: head ? 'GET' : request.method,
+          headers,
+          body,
+          redirect: 'manual',
+        }),
+      })
+    if (driver && streamingTurn) {
+      const copy = request.clone()
+      const body = await bodyText(copy, valueLimit)
+      if (body !== undefined) {
+        await request.body?.cancel()
+        const driven = await driver.turn(
+          (await sessionObject(env, { account, bound, name })) as unknown as WorkerDriver.Stub,
+          {
+            app: options,
+            body,
+            descriptor: { ...descriptor },
+            egress: egress(env),
+            env,
+            fallback: (after) => {
+              headers.set('last-event-id', String(after))
+              return Promise.resolve(
+                relayTurn(send(body), { resolving: performance.now(), started }),
+              )
+            },
+            key: JSON.stringify([account, name]),
+            request,
+          },
+        )
+        if (driven) return driven
+        return relayTurn(send(body), { resolving: performance.now(), started })
+      }
+    }
+    const resolving = performance.now()
+    const sending = send(head ? null : request.body)
+    if (streamingTurn) return relayTurn(sending, { resolving, started })
     let sent: Awaited<ReturnType<typeof sessionFetch>>
     try {
       sent = await sending
