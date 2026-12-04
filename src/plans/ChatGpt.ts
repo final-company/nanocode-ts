@@ -100,10 +100,9 @@ type PendingLogin = {
 
 type State = { credential?: StoredCredential; pending?: PendingLogin }
 
-const refreshing = Http.singleFlight<void>()
-
 /** Returns the ChatGPT plan stored under `options.key`. */
 export function create(store: Store.Store, options: create.Options): Subscription {
+  const refreshing = Http.singleFlight<void>()
   const key = options.key
   const fetcher = options.fetch ?? ((input, init) => fetch(input, init))
   const origin = options.issuer ?? issuer

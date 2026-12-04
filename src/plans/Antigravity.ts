@@ -121,9 +121,8 @@ type Tokens = {
   id_token?: unknown
 }
 
-const refreshing = Http.singleFlight<void>()
-
 export function create(store: Store.Store, options: create.Options): Subscription {
+  const refreshing = Http.singleFlight<void>()
   const key = options.key
   const fetcher = options.fetch ?? ((input, init) => fetch(input, init))
   if (!key.trim()) throw new InvalidError('subscription key is empty')

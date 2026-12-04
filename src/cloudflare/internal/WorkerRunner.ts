@@ -123,9 +123,7 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
       const first = live.head.root === 0 ? 1 : live.head.root
       const start = Math.max(0, request.after + 1 - first)
       const end =
-        request.until === undefined
-          ? live.gates.length
-          : Math.max(start, request.until + 1 - first)
+        request.until === undefined ? live.gates.length : Math.max(start, request.until + 1 - first)
       return { gates: live.gates.slice(start, end), head: live.head }
     },
     putTemplate(request) {
@@ -345,7 +343,23 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const maxWarmSessions = options.maxWarmSessions ?? defaultMaxWarmSessions
   const retireBytes = options.retireBytes ?? defaultRetireBytes
   const warm = new Map<string, { entry: WarmEntry; ref: DispatchRef; store: cached.ReturnType }>()
+  const active = new Map<string, number>()
+  const queues = new Map<string, Promise<void>>()
   let retiring: Promise<void> = Promise.resolve()
+
+  function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = queues.get(key) ?? Promise.resolve()
+    const run = previous.catch(() => undefined).then(fn)
+    const done = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    queues.set(key, done)
+    void done.then(() => {
+      if (queues.get(key) === done) queues.delete(key)
+    })
+    return run
+  }
 
   async function evict(key: string): Promise<void> {
     const held = warm.get(key)
@@ -362,7 +376,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
 
   async function evictOldest(): Promise<void> {
     while (warm.size >= maxWarmSessions && warm.size > 0) {
-      const oldest = warm.keys().next().value
+      let oldest: string | undefined
+      for (const key of warm.keys()) {
+        if (active.has(key)) continue
+        oldest = key
+        break
+      }
       if (oldest === undefined) break
       await evict(oldest)
     }
@@ -371,9 +390,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   async function sweepIdle(): Promise<void> {
     if (idleMs <= 0) return
     const now = Date.now()
+    const stale: string[] = []
     for (const [key, held] of warm) {
-      if (now - held.entry.lastUsedAt > idleMs) await evict(key)
+      if (active.has(key)) continue
+      if (now - held.entry.lastUsedAt > idleMs) stale.push(key)
     }
+    for (const key of stale) await evict(key)
   }
 
   async function fetch(request: Request, env: E): Promise<Response> {
@@ -537,142 +559,156 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         })
       }
 
-      await sweepIdle()
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let held = warm.get(sessionKey)
-        if (held) {
-          const usable =
-            held.entry.runtime.reusable &&
-            held.entry.configKey === configKey &&
-            !grown(held.entry, { retireBytes }) &&
-            (idleMs <= 0 || Date.now() - held.entry.lastUsedAt <= idleMs)
-          if (!usable) {
-            await evict(sessionKey)
-            held = undefined
-          } else if (held.entry.epoch !== undefined && held.entry.sessionKeyHash !== undefined) {
-            const currentTip = await stub.tip({ id: sessionId, key: held.entry.sessionKeyHash })
-            if (
-              currentTip !== null &&
-              (currentTip.head.epoch !== held.entry.epoch ||
-                currentTip.head.last !== held.entry.last)
-            ) {
-              await evict(sessionKey)
-              held = undefined
-            } else held.store.known(currentTip)
-          }
-        }
-
-        if (!held) {
-          await evictOldest()
-          await retiring
-          const ref: DispatchRef = {
-            dispatch,
-            live: live ?? (() => {}),
-            published: published ?? (() => {}),
-            stub,
-            toolsCall,
-          }
-          let trackedHead: Contracts.GateHead | undefined
-          let trackedKeyHash: bigint | undefined
-          const store = cached(() => ref.stub, {
-            onHead(head, keyHash) {
-              trackedHead = head
-              if (keyHash !== undefined) trackedKeyHash = keyHash
-              const current = warm.get(sessionKey)
-              if (current) {
-                current.entry.epoch = head.epoch
-                current.entry.last = head.last
-                if (keyHash !== undefined) current.entry.sessionKeyHash = keyHash
-              }
-            },
-          })
-          const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
-            gate_shard: GateStore.shardHost(store),
-            log_acknowledge_started: true,
-            live: (events) => ref.live?.(events),
-            log_restarts: 4,
-            log_retained_turns: options.retainedTurns,
-            memory_budget: memoryBudget,
-            published: (events, bytes) => ref.published?.(events, bytes),
-            resume: true,
-            wake() {},
-          })
-          try {
-            await runtime.open(
-              {
-                ...(options.autoCompactWindowTokens === undefined
-                  ? {}
-                  : { auto_compact_window_tokens: options.autoCompactWindowTokens }),
-                ...(orchestration === undefined ? {} : { claude_orchestration: orchestration }),
-                code_mode: options.codeMode ?? false,
-                endpoint: defaultEndpoint(provider),
-                ...(options.instructions === undefined
-                  ? {}
-                  : { instructions: options.instructions }),
-                ...(options.logQuery ? { log_query: true } : {}),
-                model,
-                provider,
-                scope,
-                session_id: sessionId,
-                subscription,
-                tools: options.tools?.definitions ?? [],
-              },
-              {
-                dispatch: (call, signal, flush) => ref.dispatch(call, signal, flush),
-                ...(options.tools
-                  ? {
-                      tools: {
-                        call: (toolName, toolInput, signal, context) =>
-                          ref.toolsCall!(toolName, toolInput, signal, context),
-                      },
-                    }
-                  : {}),
-              },
-            )
-          } catch (error) {
-            await runtime.dispose().catch(() => undefined)
-            throw error
-          }
-          held = {
-            entry: {
-              configKey,
-              epoch: trackedHead?.epoch,
-              fresh: undefined,
-              last: trackedHead?.last,
-              lastUsedAt: Date.now(),
-              live: ref.live,
-              published: ref.published,
-              runtime,
-              sessionKeyHash: trackedKeyHash,
-            },
-            ref,
-            store,
-          }
-          warm.set(sessionKey, held)
-        } else {
-          held.ref.dispatch = dispatch
-          held.ref.live = live ?? (() => {})
-          held.ref.published = published ?? (() => {})
-          held.ref.stub = stub
-          held.ref.toolsCall = toolsCall
-        }
-
+      return serialized(sessionKey, async () => {
+        active.set(sessionKey, (active.get(sessionKey) ?? 0) + 1)
         try {
-          const result = await driveTurn(held.entry.runtime, {
-            prompt,
-            requestId,
-            scope,
-          })
-          held.entry.lastUsedAt = Date.now()
-          held.entry.fresh ??= held.entry.runtime.memoryBytes
-          if (idleMs <= 0 || grown(held.entry, { retireBytes })) await evict(sessionKey)
-          return result
-        } catch (error) {
-          await evict(sessionKey)
-          if (attempt === 1) throw error
+          await sweepIdle()
+          for (let attempt = 0; attempt < 2; attempt++) {
+            let held = warm.get(sessionKey)
+            if (held) {
+              const usable =
+                held.entry.runtime.reusable &&
+                held.entry.configKey === configKey &&
+                !grown(held.entry, { retireBytes }) &&
+                (idleMs <= 0 || Date.now() - held.entry.lastUsedAt <= idleMs)
+              if (!usable) {
+                await evict(sessionKey)
+                held = undefined
+              } else if (
+                held.entry.epoch !== undefined &&
+                held.entry.sessionKeyHash !== undefined
+              ) {
+                const currentTip = await stub.tip({ id: sessionId, key: held.entry.sessionKeyHash })
+                if (
+                  currentTip !== null &&
+                  (currentTip.head.epoch !== held.entry.epoch ||
+                    currentTip.head.last !== held.entry.last)
+                ) {
+                  await evict(sessionKey)
+                  held = undefined
+                } else held.store.known(currentTip)
+              }
+            }
+
+            if (!held) {
+              await evictOldest()
+              await retiring
+              const ref: DispatchRef = {
+                dispatch,
+                live: live ?? (() => {}),
+                published: published ?? (() => {}),
+                stub,
+                toolsCall,
+              }
+              let trackedHead: Contracts.GateHead | undefined
+              let trackedKeyHash: bigint | undefined
+              const store = cached(() => ref.stub, {
+                onHead(head, keyHash) {
+                  trackedHead = head
+                  if (keyHash !== undefined) trackedKeyHash = keyHash
+                  const current = warm.get(sessionKey)
+                  if (current) {
+                    current.entry.epoch = head.epoch
+                    current.entry.last = head.last
+                    if (keyHash !== undefined) current.entry.sessionKeyHash = keyHash
+                  }
+                },
+              })
+              const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
+                gate_shard: GateStore.shardHost(store),
+                log_acknowledge_started: true,
+                live: (events) => ref.live?.(events),
+                log_restarts: 4,
+                log_retained_turns: options.retainedTurns,
+                memory_budget: memoryBudget,
+                published: (events, bytes) => ref.published?.(events, bytes),
+                resume: true,
+                wake() {},
+              })
+              try {
+                await runtime.open(
+                  {
+                    ...(options.autoCompactWindowTokens === undefined
+                      ? {}
+                      : { auto_compact_window_tokens: options.autoCompactWindowTokens }),
+                    ...(orchestration === undefined ? {} : { claude_orchestration: orchestration }),
+                    code_mode: options.codeMode ?? false,
+                    endpoint: defaultEndpoint(provider),
+                    ...(options.instructions === undefined
+                      ? {}
+                      : { instructions: options.instructions }),
+                    ...(options.logQuery ? { log_query: true } : {}),
+                    model,
+                    provider,
+                    scope,
+                    session_id: sessionId,
+                    subscription,
+                    tools: options.tools?.definitions ?? [],
+                  },
+                  {
+                    dispatch: (call, signal, flush) => ref.dispatch(call, signal, flush),
+                    ...(options.tools
+                      ? {
+                          tools: {
+                            call: (toolName, toolInput, signal, context) =>
+                              ref.toolsCall!(toolName, toolInput, signal, context),
+                          },
+                        }
+                      : {}),
+                  },
+                )
+              } catch (error) {
+                await runtime.dispose().catch(() => undefined)
+                throw error
+              }
+              held = {
+                entry: {
+                  configKey,
+                  epoch: trackedHead?.epoch,
+                  fresh: undefined,
+                  last: trackedHead?.last,
+                  lastUsedAt: Date.now(),
+                  live: ref.live,
+                  published: ref.published,
+                  runtime,
+                  sessionKeyHash: trackedKeyHash,
+                },
+                ref,
+                store,
+              }
+              const prior = warm.get(sessionKey)
+              if (prior && prior !== held) await evict(sessionKey)
+              warm.set(sessionKey, held)
+            } else {
+              held.ref.dispatch = dispatch
+              held.ref.live = live ?? (() => {})
+              held.ref.published = published ?? (() => {})
+              held.ref.stub = stub
+              held.ref.toolsCall = toolsCall
+            }
+
+            try {
+              const result = await driveTurn(held.entry.runtime, {
+                prompt,
+                requestId,
+                scope,
+              })
+              held.entry.lastUsedAt = Date.now()
+              held.entry.fresh ??= held.entry.runtime.memoryBytes
+              if (idleMs <= 0 || grown(held.entry, { retireBytes })) await evict(sessionKey)
+              return result
+            } catch (error) {
+              await evict(sessionKey)
+              if (attempt === 1) throw error
+            }
+          }
+          throw new Error('worker turn retries exhausted')
+        } finally {
+          const next = (active.get(sessionKey) ?? 1) - 1
+          if (next <= 0) active.delete(sessionKey)
+          else active.set(sessionKey, next)
         }
-      }
-      throw new Error('worker turn retries exhausted')
+      })
     }
 
     if (!request.headers.get('accept')?.includes('text/event-stream')) {

@@ -29,7 +29,8 @@ export class PlanVault<E extends Env = Env> extends DurableObject<E> implements 
 
   private plans(): Promise<Plans.Account> {
     this.opened ??= (async () => {
-      const sql = this.ctx.storage.sql
+      const storage = this.ctx.storage
+      const sql = storage.sql
       const store: Store.Store = {
         async load(key) {
           const row = sql
@@ -43,17 +44,19 @@ export class PlanVault<E extends Env = Env> extends DurableObject<E> implements 
             : { revision: 0, payload: undefined }
         },
         async compareAndSwap(key, options) {
-          const row = sql
-            .exec<{ revision: number }>('SELECT revision FROM plan_records WHERE key = ?', key)
-            .toArray()[0]
-          if ((row?.revision ?? 0) !== options.revision) return undefined
-          sql.exec(
-            'INSERT INTO plan_records (key, revision, payload) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET revision = excluded.revision, payload = excluded.payload',
-            key,
-            options.revision + 1,
-            options.payload,
-          )
-          return options.revision + 1
+          return storage.transactionSync(() => {
+            const row = sql
+              .exec<{ revision: number }>('SELECT revision FROM plan_records WHERE key = ?', key)
+              .toArray()[0]
+            if ((row?.revision ?? 0) !== options.revision) return undefined
+            sql.exec(
+              'INSERT INTO plan_records (key, revision, payload) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET revision = excluded.revision, payload = excluded.payload',
+              key,
+              options.revision + 1,
+              options.payload,
+            )
+            return options.revision + 1
+          })
         },
       }
       const id = this.env.ANTIGRAVITY_CLIENT_ID
@@ -62,7 +65,10 @@ export class PlanVault<E extends Env = Env> extends DurableObject<E> implements 
         account: 'owner',
         ...(id && secret ? { antigravity: { client_id: id, client_secret: secret } } : {}),
       })
-    })()
+    })().catch((error: unknown) => {
+      this.opened = undefined
+      throw error
+    })
     return this.opened
   }
 

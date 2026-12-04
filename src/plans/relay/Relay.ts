@@ -72,12 +72,19 @@ export function create(options: create.Options): http.Server {
   const server = http.createServer(async (request, response) => {
     const refused = admitted(request)
     if (refused || request.method !== 'POST') {
+      request.resume()
       response.writeHead(refused?.includes('secret') ? 401 : 403, {
         'content-type': 'application/json',
       })
       response.end(JSON.stringify({ error: refused ?? 'the relay forwards POST requests only' }))
       return
     }
+    const upstreamAbort = new AbortController()
+    const abortUpstream = () => {
+      if (!response.writableEnded) upstreamAbort.abort()
+    }
+    response.on('close', abortUpstream)
+
     try {
       const upstreamResponse = await undiciFetch(
         origin + new URL(request.url ?? '/', 'http://relay').pathname,
@@ -87,6 +94,7 @@ export function create(options: create.Options): http.Server {
           body: Readable.toWeb(request) as ReadableStream,
           duplex: 'half',
           redirect: 'manual',
+          signal: upstreamAbort.signal,
         },
       )
       const headers: Record<string, string> = {}
@@ -98,16 +106,62 @@ export function create(options: create.Options): http.Server {
         )
           headers[name] = value
       })
+      if (response.destroyed || upstreamAbort.signal.aborted) {
+        await upstreamResponse.body?.cancel().catch(() => undefined)
+        return
+      }
       response.writeHead(upstreamResponse.status, headers)
-      if (upstreamResponse.body) Readable.fromWeb(upstreamResponse.body as never).pipe(response)
-      else response.end()
+      if (upstreamResponse.body) {
+        const upstreamStream = Readable.fromWeb(upstreamResponse.body as never)
+        upstreamStream.on('error', () => {
+          if (!response.destroyed) response.destroy()
+        })
+        response.on('close', () => {
+          if (!upstreamStream.destroyed) upstreamStream.destroy()
+        })
+        response.on('error', () => {
+          if (!upstreamStream.destroyed) upstreamStream.destroy()
+        })
+        upstreamStream.pipe(response)
+      } else {
+        response.end()
+      }
     } catch (error) {
-      response.writeHead(502, { 'content-type': 'application/json' })
-      response.end(
-        JSON.stringify({ error: `the relay could not reach ${origin}: ${String(error)}` }),
-      )
+      if (response.destroyed || upstreamAbort.signal.aborted) {
+        if (!response.destroyed) response.destroy()
+        return
+      }
+      if (!response.headersSent) {
+        const cause = error instanceof Error && error.cause ? ` (${String(error.cause)})` : ''
+        response.writeHead(502, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: `the relay could not reach ${origin}: ${String(error)}${cause}`,
+          }),
+        )
+      } else {
+        response.destroy()
+      }
     }
   })
+
+  const closeUpstream = (
+    ws: InstanceType<typeof UpstreamSocket>,
+    code: number,
+    reason?: string,
+  ) => {
+    if (ws.readyState === UpstreamSocket.CLOSING || ws.readyState === UpstreamSocket.CLOSED) return
+    try {
+      ws.close(code >= 3000 && code < 5000 ? code : 1000, reason)
+    } catch {}
+  }
+
+  const closeClient = (ws: import('ws').WebSocket | undefined, code: number, reason?: string) => {
+    if (!ws || ws.readyState === ws.CLOSING || ws.readyState === ws.CLOSED) return
+    try {
+      ws.close(code >= 3000 && code < 5000 ? code : 1000, reason)
+    } catch {}
+  }
 
   server.on('upgrade', (request: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
     const refused = admitted(request)
@@ -122,35 +176,73 @@ export function create(options: create.Options): http.Server {
     const outbound = new UpstreamSocket(target, { headers: forwarded(request) })
     const pending: (string | Buffer)[] = []
     let client: import('ws').WebSocket | undefined
+    let socketClosed = false
+
+    const onSocketGone = () => {
+      socketClosed = true
+      pending.length = 0
+      closeUpstream(outbound, 1000)
+    }
+    socket.once('close', onSocketGone)
+    socket.once('error', onSocketGone)
 
     outbound.addEventListener('error', () => {
-      if (client) client.close(1011, 'chatgpt.com closed the relay')
-      else socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+      pending.length = 0
+      if (client) closeClient(client, 1011, 'chatgpt.com closed the relay')
+      else if (!socketClosed && !socket.destroyed)
+        socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
     })
     outbound.addEventListener('open', () => {
+      if (socketClosed || socket.destroyed) {
+        closeUpstream(outbound, 1000)
+        return
+      }
       sockets.handleUpgrade(request, socket, head, (accepted) => {
         client = accepted
         accepted.on('message', (data, binary) => {
           const message = binary ? (data as Buffer) : data.toString()
-          if (outbound.readyState === UpstreamSocket.OPEN) outbound.send(message)
-          else pending.push(message)
+          if (outbound.readyState === UpstreamSocket.OPEN) {
+            try {
+              outbound.send(message)
+            } catch {}
+          } else if (outbound.readyState === UpstreamSocket.CONNECTING) {
+            pending.push(message)
+          }
         })
-        accepted.on('close', (code, reason) =>
-          outbound.close(code >= 3000 && code < 5000 ? code : 1000, reason.toString()),
-        )
-        for (const message of pending.splice(0)) outbound.send(message)
+        accepted.on('error', () => {
+          pending.length = 0
+          closeUpstream(outbound, 1000)
+        })
+        accepted.on('close', (code, reason) => {
+          pending.length = 0
+          closeUpstream(outbound, code, reason.toString())
+        })
+        for (const message of pending.splice(0)) {
+          try {
+            outbound.send(message)
+          } catch {}
+        }
       })
     })
     outbound.addEventListener('message', (event) => {
-      client?.send(
-        typeof event.data === 'string' ? event.data : Buffer.from(event.data as ArrayBuffer),
-      )
+      if (client && client.readyState === client.OPEN) {
+        try {
+          client.send(
+            typeof event.data === 'string' ? event.data : Buffer.from(event.data as ArrayBuffer),
+          )
+        } catch {}
+      }
     })
     outbound.addEventListener('close', (event) => {
-      client?.close(event.code >= 3000 && event.code < 5000 ? event.code : 1000, event.reason)
+      pending.length = 0
+      if (client) closeClient(client, event.code, event.reason)
+      else if (!socketClosed && !socket.destroyed)
+        socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
     })
   })
 
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 66_000
   return server
 }
 

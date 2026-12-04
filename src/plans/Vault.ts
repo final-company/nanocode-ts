@@ -63,15 +63,21 @@ export async function create(secret: string): Promise<Vault> {
       return [version, Http.base64url(iv), Http.base64url(new Uint8Array(sealed))].join('.')
     },
     async open(envelope, options) {
-      const [tag, iv, body] = envelope.split('.')
+      const parts = envelope.split('.')
+      if (parts.length !== 3)
+        throw new InvalidEnvelopeError('the envelope is not a v1 vault envelope')
+      const [tag, iv, body] = parts
       if (tag !== version || !iv || !body)
         throw new InvalidEnvelopeError('the envelope is not a v1 vault envelope')
 
       try {
+        const ivBytes = Http.unbase64url(iv)
+        if (ivBytes.byteLength !== 12)
+          throw new InvalidEnvelopeError('the envelope has an invalid IV length')
         const opened = await crypto.subtle.decrypt(
           {
             name: 'AES-GCM',
-            iv: Http.unbase64url(iv),
+            iv: ivBytes,
             additionalData: encoder.encode(options.context),
           },
           key,

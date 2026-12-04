@@ -333,7 +333,14 @@ function create<S extends Contracts.MessageSocket>(
 
       const pending = queued
       queued = []
-      for (const item of pending) next.send(item)
+      for (let i = 0; i < pending.length; i++) {
+        try {
+          next.send(pending[i]!)
+        } catch {
+          queued = [...pending.slice(i), ...queued]
+          return false
+        }
+      }
       return true
     },
 

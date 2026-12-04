@@ -7,15 +7,14 @@ export function create(options: create.Options): App.PrivateBinding {
       if (pathname === '/model' && request.method === 'POST') {
         const dispatch = header<App.ModelDispatch>(request, 'x-nanocode-model')
         if (!dispatch) return refuse(400, 'invalid model dispatch')
-        return options.fetch(
-          new Request(dispatch.endpoint, {
-            method: 'POST',
-            headers: dispatch.headers,
-            body: request.body,
-            signal: request.signal,
-          }),
-          dispatch,
-        )
+        const init: RequestInit & { duplex?: 'half' } = {
+          method: 'POST',
+          headers: dispatch.headers,
+          body: request.body,
+          signal: request.signal,
+          ...(request.body ? { duplex: 'half' as const } : {}),
+        }
+        return options.fetch(new Request(dispatch.endpoint, init), dispatch)
       }
       if (pathname === '/socket') {
         const dispatch = header<App.SocketDispatch>(request, 'x-nanocode-socket')

@@ -47,6 +47,8 @@ jobs:
 
       - run: npx vp check
 
+      - run: npm run dst
+
       - if: steps.wasm.outputs.ready == 'true'
         run: npm run check:types
 

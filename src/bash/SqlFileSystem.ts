@@ -147,7 +147,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         [[filesSchema], [parentIndex], [linksIndex], [chunksSchema], [sourcesSchema]],
         'schema',
       ),
-    ).then(() => undefined)
+    )
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        ready = undefined
+        throw error
+      })
     await ready
     const read = reads.has(operation)
     if (!read) {
@@ -248,7 +253,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     const normal = normalize(path)
     linked ??= run('links', [
       [`SELECT 1 FROM ${filesTable} WHERE scope = ? AND kind = 'link' LIMIT 1`, scope],
-    ]).then(([rows]) => Boolean(rows?.length))
+    ])
+      .then(([rows]) => Boolean(rows?.length))
+      .catch((error: unknown) => {
+        linked = undefined
+        throw error
+      })
     if (!(await linked)) return normal
     let parts = normal.split('/').filter(Boolean)
     for (let hops = 0; ; hops++) {
@@ -414,11 +424,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         const content = joined([current, data], current.length + data.length)
         if (content.length <= chunkBytes)
           await run('write', [insert(target, 'file', content, mode)])
-        else
+        else if (content.length <= stagedBytes)
           await run('append', [
             insert(target, 'file', null, mode),
             ...chunkStatements(target, content, 0),
           ])
+        else await staged(target, content, mode)
         return
       }
       const [last] = await run('tail', [
@@ -449,7 +460,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async writeMany(dirs: string[], files: NewFile[]): Promise<string[]> {
       linked ??= run('links', [
         [`SELECT 1 FROM ${filesTable} WHERE scope = ? AND kind = 'link' LIMIT 1`, scope],
-      ]).then(([rows]) => Boolean(rows?.length))
+      ])
+        .then(([rows]) => Boolean(rows?.length))
+        .catch((error: unknown) => {
+          linked = undefined
+          throw error
+        })
       if (await linked) return writeEach(fs, dirs, files)
       const refused: string[] = []
       let batch: Contracts.Statement[] = dirs
@@ -641,6 +657,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       await directory(parentOf(target))
       const existing = await metaOf(target)
       if (existing?.kind === 'directory') throw new FsError('EISDIR', to)
+      if (node.kind === 'directory' && existing) throw new FsError('ENOTDIR', to)
       const within = '(path = ? OR substr(path, 1, ?) = ?)'
       const subtree = [source, source.length + 1, source + '/']
       const tail = source.length + 1

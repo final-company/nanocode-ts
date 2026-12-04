@@ -144,10 +144,9 @@ type State =
 
 type Envelope = { version: 1; binding: string; state: State }
 
-const resolving = Http.singleFlight<Authorization>()
-
 /** Returns the Claude plan stored under `options.key`. */
 export function create(store: Store.Store, options: create.Options): Subscription {
+  const resolving = Http.singleFlight<Authorization>()
   const key = options.key
   const settings = options.config ?? config
   const fetcher = options.fetch ?? ((input, init) => fetch(input, init))

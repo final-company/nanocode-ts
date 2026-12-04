@@ -147,6 +147,10 @@ export async function send(
     void responding.catch(() => undefined)
     await inject().catch((error: unknown) => {
       checked.abort(error)
+      void responding.then(
+        (response) => response.body?.cancel().catch(() => undefined),
+        () => undefined,
+      )
       throw error
     })
     return { response: await responding, injection: known }
