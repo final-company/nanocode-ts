@@ -211,7 +211,7 @@ impl Log {
 
     pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
         match self {
-            Self::Gates(_) => Err(Gates::refused("event pages")),
+            Self::Gates(gates) => gates.turns()?.page(after, limit).await,
             #[cfg(feature = "full")]
             Self::One(log) => log.page(after, limit).await,
         }
@@ -224,7 +224,7 @@ impl Log {
         max_bytes: usize,
     ) -> Result<LogPage, StoreError> {
         match self {
-            Self::Gates(_) => Err(Gates::refused("event pages")),
+            Self::Gates(gates) => gates.turns()?.page_bounded(after, limit, max_bytes).await,
             #[cfg(feature = "full")]
             Self::One(log) => log.page_bounded(after, limit, max_bytes).await,
         }
@@ -237,7 +237,7 @@ impl Log {
         limit: usize,
     ) -> Result<LogPage, StoreError> {
         match self {
-            Self::Gates(_) => Err(Gates::refused("event pages")),
+            Self::Gates(gates) => gates.turns()?.turn_page(request_id, after, limit).await,
             #[cfg(feature = "full")]
             Self::One(log) => log.turn_page(request_id, after, limit).await,
         }
@@ -251,7 +251,12 @@ impl Log {
         max_bytes: usize,
     ) -> Result<LogPage, StoreError> {
         match self {
-            Self::Gates(_) => Err(Gates::refused("event pages")),
+            Self::Gates(gates) => {
+                gates
+                    .turns()?
+                    .turn_page_bounded(request_id, after, limit, max_bytes)
+                    .await
+            }
             #[cfg(feature = "full")]
             Self::One(log) => {
                 log.turn_page_bounded(request_id, after, limit, max_bytes)
