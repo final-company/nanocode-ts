@@ -1487,6 +1487,32 @@ async function create(
       const resend = hostOptions.log_retained_turns
       if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
       if (input.instruction_revision !== undefined) return
+      if (state.sql.sole_writer) {
+        const pending = await state.sql.transaction(
+          'log',
+          'speculate_migrate_check',
+          [
+            ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
+            [
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'",
+            ],
+          ],
+          'read',
+        )
+        if (pending[0]?.length) {
+          const migrated = pending[1]?.length
+            ? (
+                await state.sql.transaction(
+                  'log',
+                  'speculate_migrated_row',
+                  [['SELECT 1 FROM nanocode_gatelog_migrated LIMIT 1']],
+                  'read',
+                )
+              )[0]?.length
+            : 0
+          if (!migrated) return
+        }
+      }
       const started = performance.now()
       const rendered = (() => {
         try {
@@ -1623,87 +1649,162 @@ async function create(
         try {
           await configure(internal, sql, hostOptions)
           if ((hostOptions.gate_log ?? true) && sql.sole_writer) {
-            const checked = await sql.transaction(
-              'log',
-              'migrate_check',
-              [
-                ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_log'"],
-                [
-                  "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'",
-                ],
-              ],
-              'read',
-            )
-            const held =
-              checked[0]?.length && !checked[1]?.length
-                ? (
-                    await sql.transaction(
-                      'log',
-                      'migrate_rows',
-                      [['SELECT 1 FROM nanocode_log LIMIT 1']],
-                      'read',
-                    )
-                  )[0]?.length
-                : 0
-            if (held) {
-              // Repair: check for the split-brain case where nanocode_log has data AND
-              // mws_gate already has data from a bce3756-era gate_log session whose
-              // unscoped migration found "no facts". In this case skip migrate_one_log
-              // (which would PK-conflict with existing mws_gate rows) and preserve
-              // both datasets: the gate log keeps the bce3756-era turns, and
-              // nanocode_log rows are backed up to nanocode_log_repair.
-              const gateExists = (
-                await sql.transaction(
-                  'log',
-                  'repair_check',
-                  [
-                    ["SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate'"],
-                  ],
-                  'read',
-                )
-              )[0]?.length
-              const gateHeld = gateExists
-                ? (
-                    await sql.transaction(
-                      'log',
-                      'repair_gate_rows',
-                      [['SELECT 1 FROM mws_gate LIMIT 1']],
-                      'read',
-                    )
-                  )[0]?.length
-                : 0
-
-              if (gateHeld) {
-                // Split-brain: nanocode_log has unmigrated data AND mws_gate already
-                // has rows from a bce3756-era session whose unscoped migration found
-                // "no facts". The gate log holds only post-switch turns; opening from
-                // it alone would silently drop the pre-switch turns that exist only in
-                // nanocode_log. Back up the gate data for a later merge repair, then
-                // keep this session on the turn log so every turn stays in context.
-                await sql.transaction(
-                  'log',
-                  'repair_backup',
-                  [
+            const sessionId = cold?.config?.session_id ?? opening?.session_id ?? ''
+            const scope = cold?.config?.scope ?? opening?.scope
+            const provider = cold?.config?.provider ?? opening?.provider
+            const placement =
+              opening?.placement ??
+              (cold ? Boolean(cold.config.hands || cold.config.remote) : false)
+            const workspace =
+              opening?.workspace ??
+              (typeof cold?.config?.workspace === 'string' ? cold.config.workspace : undefined)
+            if (sessionId) {
+              const tables = new Set(
+                (
+                  await sql.transaction(
+                    'log',
+                    'migrate_check',
                     [
-                      'CREATE TABLE IF NOT EXISTS mws_gate_bce3756 AS SELECT * FROM mws_gate WHERE 0',
+                      [
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nanocode_log', 'nanocode_gatelog_migrated', 'mws_gate', 'mws_gate_bce3756', 'mws_root', 'mws_root_bce3756', 'mws_spill', 'mws_spill_bce3756')",
+                      ],
                     ],
-                    ['INSERT OR IGNORE INTO mws_gate_bce3756 SELECT * FROM mws_gate'],
-                  ],
-                  'write',
-                )
-                // Reconfigure the WASM to open on the turn log instead of the gate log.
-                // No migrated marker is written — the turn log stays the source of truth.
-                hostOptions.gate_log = false
-                await configure(internal, sql, hostOptions)
-              } else {
-                // Normal migration: no existing gate data, safe to run migrate_one_log.
+                    'read',
+                  )
+                )[0]?.map((row) => String(row[0])) ?? [],
+              )
+              const migrated = tables.has('nanocode_gatelog_migrated')
+                ? (
+                    await sql.transaction(
+                      'log',
+                      'migrate_marker_check',
+                      [['SELECT 1 FROM nanocode_gatelog_migrated LIMIT 1']],
+                      'read',
+                    )
+                  )[0]?.length
+                : 0
+              const held =
+                tables.has('nanocode_log') && !migrated
+                  ? (
+                      await sql.transaction(
+                        'log',
+                        'migrate_rows',
+                        [['SELECT 1 FROM nanocode_log LIMIT 1']],
+                        'read',
+                      )
+                    )[0]?.length
+                  : 0
+              if (held) {
+                const probes: Contracts.Statement[] = []
+                const probeIdx = {
+                  backup: -1,
+                  gate: -1,
+                  root: -1,
+                  rootBackup: -1,
+                }
+                if (tables.has('mws_gate')) {
+                  probeIdx.gate = probes.length
+                  probes.push(['SELECT 1 FROM mws_gate LIMIT 1'])
+                }
+                if (tables.has('mws_gate_bce3756')) {
+                  probeIdx.backup = probes.length
+                  probes.push(['SELECT 1 FROM mws_gate_bce3756 LIMIT 1'])
+                }
+                if (tables.has('mws_root')) {
+                  probeIdx.root = probes.length
+                  probes.push(['SELECT 1 FROM mws_root LIMIT 1'])
+                }
+                if (tables.has('mws_root_bce3756')) {
+                  probeIdx.rootBackup = probes.length
+                  probes.push(['SELECT 1 FROM mws_root_bce3756 LIMIT 1'])
+                }
+                const probed = probes.length
+                  ? await sql.transaction('log', 'repair_probe', probes, 'read')
+                  : []
+                const gateHeld =
+                  probeIdx.gate >= 0 ? (probed[probeIdx.gate]?.length ?? 0) > 0 : false
+                const backupHeld =
+                  probeIdx.backup >= 0 ? (probed[probeIdx.backup]?.length ?? 0) > 0 : false
+                const rootHeld =
+                  probeIdx.root >= 0 ? (probed[probeIdx.root]?.length ?? 0) > 0 : false
+                const rootBackupHeld =
+                  probeIdx.rootBackup >= 0 ? (probed[probeIdx.rootBackup]?.length ?? 0) > 0 : false
+                const spillBackupExists = tables.has('mws_spill_bce3756')
+                const merging = gateHeld || backupHeld
+
+                if (merging) {
+                  const backupStatements: Contracts.Statement[] = []
+                  if (!backupHeld && gateHeld) {
+                    backupStatements.push(
+                      [
+                        'CREATE TABLE IF NOT EXISTS mws_gate_bce3756 (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)',
+                      ],
+                      [
+                        'INSERT OR IGNORE INTO mws_gate_bce3756 (id, body, chunks) SELECT id, body, chunks FROM mws_gate',
+                      ],
+                    )
+                  }
+                  if (!rootBackupHeld && rootHeld) {
+                    backupStatements.push(
+                      [
+                        'CREATE TABLE IF NOT EXISTS mws_root_bce3756 (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)',
+                      ],
+                      [
+                        'INSERT OR IGNORE INTO mws_root_bce3756 (session, slot, root, id) SELECT session, slot, root, id FROM mws_root',
+                      ],
+                    )
+                  }
+                  if (!spillBackupExists && tables.has('mws_spill')) {
+                    backupStatements.push(
+                      [
+                        'CREATE TABLE IF NOT EXISTS mws_spill_bce3756 (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece))',
+                      ],
+                      [
+                        'INSERT OR IGNORE INTO mws_spill_bce3756 (gate, piece, body) SELECT gate, piece, body FROM mws_spill',
+                      ],
+                    )
+                  }
+                  if (backupStatements.length)
+                    await sql.transaction('log', 'repair_backup', backupStatements, 'write')
+
+                  const restoreStatements: Contracts.Statement[] = [
+                    [
+                      'CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)',
+                    ],
+                    [
+                      'CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)',
+                    ],
+                    [
+                      'CREATE TABLE IF NOT EXISTS mws_spill (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID',
+                    ],
+                    ['DELETE FROM mws_gate'],
+                    [
+                      'INSERT OR IGNORE INTO mws_gate (id, body, chunks) SELECT id, body, chunks FROM mws_gate_bce3756',
+                    ],
+                    ['DELETE FROM mws_root'],
+                  ]
+                  if (rootBackupHeld || rootHeld) {
+                    restoreStatements.push([
+                      'INSERT OR IGNORE INTO mws_root (session, slot, root, id) SELECT session, slot, root, id FROM mws_root_bce3756',
+                    ])
+                  }
+                  restoreStatements.push(['DELETE FROM mws_spill'])
+                  if (spillBackupExists || tables.has('mws_spill')) {
+                    restoreStatements.push([
+                      'INSERT OR IGNORE INTO mws_spill (gate, piece, body) SELECT gate, piece, body FROM mws_spill_bce3756',
+                    ])
+                  }
+                  await sql.transaction('log', 'repair_restore', restoreStatements, 'write')
+                }
+
                 const result = (await internal.send('migrate_one_log', {
-                  scope: cold?.config?.scope ?? opening?.scope,
-                  session_id: cold?.config?.session_id ?? opening?.session_id ?? '',
-                  provider: cold?.config?.provider ?? opening?.provider,
-                  placement: opening?.placement ?? false,
-                  workspace: opening?.workspace,
-                  unfinished: hostOptions.log_migrate_unfinished === true,
+                  merge: merging,
+                  placement,
+                  provider,
+                  scope,
+                  session_id: sessionId,
+                  unfinished: merging || hostOptions.log_migrate_unfinished === true,
+                  workspace,
                 })) as Record<string, unknown>
                 if (result.verified) {
                   await sql.transaction(
@@ -1714,10 +1815,16 @@ async function create(
                         'CREATE TABLE IF NOT EXISTS nanocode_gatelog_migrated (migrated_at TEXT NOT NULL)',
                       ],
                       [
-                        "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
+                        merging
+                          ? "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES ('merged:' || datetime('now'))"
+                          : "INSERT INTO nanocode_gatelog_migrated (migrated_at) VALUES (datetime('now'))",
                       ],
                     ],
                     'write',
+                  )
+                } else if (merging) {
+                  throw new Error(
+                    'split-brain merge repair failed verification: ' + JSON.stringify(result),
                   )
                 }
               }
@@ -2524,7 +2631,7 @@ async function create(
     throw new Error('gate_shard.shards must be a positive integer')
 
   await internal.instantiate()
-  if (!options.resume || !(options.gate_log ?? true)) await internal.warm()
+  if (!(options.gate_log ?? true) || (!options.resume && !sql.sole_writer)) await internal.warm()
 
   return self
 }

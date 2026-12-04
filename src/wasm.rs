@@ -679,6 +679,8 @@ enum Command {
     #[cfg(not(nanocode_gates_only))]
     MigrateOneLog {
         #[serde(default)]
+        merge: bool,
+        #[serde(default)]
         scope: Option<String>,
         session_id: String,
         #[serde(default)]
@@ -2358,6 +2360,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
 
 #[cfg(not(nanocode_gates_only))]
 struct Migrating {
+    merge: bool,
     provider: Provider,
     placement: bool,
     unfinished: bool,
@@ -2507,6 +2510,500 @@ fn harnessed(
 }
 
 #[cfg(feature = "full")]
+fn inline_blobs(
+    facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
+    blobs: &std::collections::BTreeMap<nanocode_durability_core::Digest, Box<RawValue>>,
+) -> Result<Vec<(u64, nanocode_durability_core::StoredFact)>, String> {
+    use nanocode_durability_core::{Digest, Fact, Marker, Value};
+
+    let mut known: Vec<Digest> = Vec::new();
+    let mut out = Vec::with_capacity(facts.len());
+    for (seq, fact) in facts {
+        if let Fact::Marker(Marker::Blob { digest, .. }) = &fact {
+            known.push(*digest);
+            continue;
+        }
+        let mapped = fact.try_map::<_, _, String>(
+            |value| match value {
+                Value::Inline(raw) => Ok(Value::Inline(raw.clone())),
+                Value::Blob(blob) => {
+                    let digest = known
+                        .get(blob.index() as usize)
+                        .ok_or_else(|| format!("blob ref {} out of bounds", blob.index()))?;
+                    let raw = blobs
+                        .get(digest)
+                        .ok_or_else(|| format!("blob {} missing", blob.index()))?;
+                    Ok(Value::Inline(raw.clone()))
+                }
+            },
+            |decision| Ok(decision.clone()),
+        )?;
+        out.push((seq, mapped));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "full")]
+fn uuidv7_millis(id: &str) -> Option<u64> {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+        || bytes[14] != b'7'
+        || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+    {
+        return None;
+    }
+    let hi = u64::from_str_radix(&id[0..8], 16).ok()?;
+    let lo = u64::from_str_radix(&id[9..13], 16).ok()?;
+    Some((hi << 16) | lo)
+}
+
+#[cfg(feature = "full")]
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let a_start = i;
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            let b_start = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_trim = a[a_start..i]
+                .iter()
+                .position(|byte| *byte != b'0')
+                .map_or(&a[i..i], |pos| &a[a_start + pos..i]);
+            let b_trim = b[b_start..j]
+                .iter()
+                .position(|byte| *byte != b'0')
+                .map_or(&b[j..j], |pos| &b[b_start + pos..j]);
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim))
+                .then_with(|| (i - a_start).cmp(&(j - b_start)));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = a[i].cmp(&b[j]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[cfg(feature = "full")]
+struct TurnChunk {
+    turn: String,
+    at: Option<u64>,
+    facts: Vec<nanocode_durability_core::StoredFact>,
+    messages: u64,
+}
+
+#[cfg(feature = "full")]
+fn is_template_fact(fact: &nanocode_durability_core::StoredFact) -> bool {
+    use nanocode_durability_core::{Decision, Fact};
+
+    let Fact::Decision(Decision::Backend(body)) = fact else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.get()) else {
+        return false;
+    };
+    let tag = match &value {
+        serde_json::Value::String(tag) => tag.as_str(),
+        serde_json::Value::Object(tagged) => tagged.keys().next().map_or("", String::as_str),
+        _ => "",
+    };
+    matches!(tag, "template" | "rendering" | "render")
+}
+
+#[cfg(feature = "full")]
+fn count_turn_messages(facts: &[nanocode_durability_core::StoredFact]) -> u64 {
+    use nanocode_durability_core::{Fact, Input, InputKind, Value};
+
+    let mut count = 0u64;
+    let mut in_results = false;
+    for fact in facts {
+        let is_result = matches!(fact, Fact::EffectResult(_));
+        if in_results && !is_result {
+            count += 1;
+            in_results = false;
+        }
+        match fact {
+            Fact::EffectResult(_) => in_results = true,
+            Fact::ModelOut(_) => count += 1,
+            Fact::Input(Input {
+                kind: InputKind::Harness,
+                value: Value::Inline(raw),
+                ..
+            }) => {
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(raw.get())
+                {
+                    if map.contains_key("admitted")
+                        || map.contains_key("admit")
+                        || map.contains_key("message")
+                    {
+                        count += 1;
+                    } else if let Some(splice) = map.get("splice") {
+                        let from = splice["from"].as_u64().unwrap_or(0);
+                        let to = splice["to"].as_u64().unwrap_or(from);
+                        let added = splice["messages"]
+                            .as_array()
+                            .map_or(0, |items| items.len() as u64);
+                        count = count.saturating_sub(to.saturating_sub(from)).saturating_add(added);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_results {
+        count += 1;
+    }
+    count
+}
+
+#[cfg(feature = "full")]
+fn shift_splice(
+    fact: nanocode_durability_core::StoredFact,
+    min_from: u64,
+    delta: u64,
+) -> Result<nanocode_durability_core::StoredFact, String> {
+    use nanocode_durability_core::{Fact, InputKind, Value};
+
+    if delta == 0 {
+        return Ok(fact);
+    }
+    let Fact::Input(mut input) = fact else {
+        return Ok(fact);
+    };
+    if input.kind != InputKind::Harness {
+        return Ok(Fact::Input(input));
+    }
+    let Value::Inline(raw) = &input.value else {
+        return Ok(Fact::Input(input));
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
+        return Ok(Fact::Input(input));
+    };
+    let Some(splice) = value.get_mut("splice").and_then(serde_json::Value::as_object_mut) else {
+        return Ok(Fact::Input(input));
+    };
+    let Some(from) = splice.get("from").and_then(serde_json::Value::as_u64) else {
+        return Ok(Fact::Input(input));
+    };
+    let Some(to) = splice.get("to").and_then(serde_json::Value::as_u64) else {
+        return Ok(Fact::Input(input));
+    };
+    if from >= min_from {
+        splice.insert("from".to_owned(), json!(from + delta));
+        splice.insert("to".to_owned(), json!(to + delta));
+        input.value = Value::Inline(serde_json::value::to_raw_value(&value).map_err(text)?);
+    }
+    Ok(Fact::Input(input))
+}
+
+#[cfg(feature = "full")]
+fn group_turns(
+    facts: Vec<(u64, nanocode_durability_core::StoredFact)>,
+    turn_times: &std::collections::BTreeMap<String, u64>,
+) -> (Vec<nanocode_durability_core::StoredFact>, Vec<TurnChunk>) {
+    use nanocode_durability_core::{Decision, Fact, Marker, TurnStatus};
+
+    let mut preamble = Vec::new();
+    let mut pending = Vec::new();
+    let mut turns: Vec<TurnChunk> = Vec::new();
+    let mut current: Option<usize> = None;
+
+    for (_, mut fact) in facts {
+        if let Fact::Input(input) = &mut fact {
+            input.first = None;
+        }
+        let named = match &fact {
+            Fact::Input(input) => Some(input.turn.as_str()),
+            Fact::ModelOut(out) => Some(out.turn.as_str()),
+            Fact::Intent(intent) => intent.turn.as_deref(),
+            Fact::Marker(Marker::Status { turn, .. } | Marker::Recovery { turn, .. }) => {
+                Some(turn.as_str())
+            }
+            _ => None,
+        };
+        if let Some(turn_id) = named {
+            let index = match current {
+                Some(idx) if turns[idx].turn == turn_id => idx,
+                _ => match turns.iter().position(|chunk| chunk.turn == turn_id) {
+                    Some(idx) => idx,
+                    None => {
+                        let at = turn_times.get(turn_id).copied().or_else(|| uuidv7_millis(turn_id));
+                        let mut chunk_facts = Vec::new();
+                        if turns.is_empty() {
+                            preamble.append(&mut pending);
+                        } else {
+                            chunk_facts.append(&mut pending);
+                        }
+                        turns.push(TurnChunk {
+                            turn: turn_id.to_owned(),
+                            at,
+                            facts: chunk_facts,
+                            messages: 0,
+                        });
+                        turns.len() - 1
+                    }
+                },
+            };
+            current = Some(index);
+            let finished = matches!(
+                &fact,
+                Fact::Marker(Marker::Status {
+                    status: TurnStatus::Finished { .. },
+                    ..
+                })
+            );
+            turns[index].facts.push(fact);
+            if finished {
+                current = None;
+            }
+        } else if let Some(idx) = current {
+            if let Fact::Decision(Decision::Time { unix_millis }) = &fact {
+                turns[idx].at = Some(turns[idx].at.map_or(*unix_millis, |cur| cur.min(*unix_millis)));
+            }
+            turns[idx].facts.push(fact);
+        } else {
+            pending.push(fact);
+        }
+    }
+    if !pending.is_empty() {
+        if let Some(last) = turns.last_mut() {
+            last.facts.append(&mut pending);
+        } else {
+            preamble.append(&mut pending);
+        }
+    }
+    for chunk in &mut turns {
+        chunk.messages = count_turn_messages(&chunk.facts);
+    }
+    (preamble, turns)
+}
+
+#[cfg(feature = "full")]
+fn split_index(
+    log_turns: &[TurnChunk],
+    gate_only: &[TurnChunk],
+    last_overlap_in_log: Option<usize>,
+    gate_window: Option<(u64, u64)>,
+) -> usize {
+    use std::cmp::Ordering;
+
+    if let Some(idx) = last_overlap_in_log {
+        return idx + 1;
+    }
+    let first_gate = &gate_only[0];
+    let last_gate = &gate_only[gate_only.len() - 1];
+    let gate_start = first_gate.at.or_else(|| gate_window.map(|(created, _)| created));
+    let gate_end = last_gate.at.or_else(|| gate_window.map(|(_, updated)| updated));
+
+    let resolve_ids = |lo: usize, hi: usize| -> Option<usize> {
+        let slice = &log_turns[lo..hi];
+        let monotonic = slice
+            .windows(2)
+            .all(|pair| natural_cmp(&pair[0].turn, &pair[1].turn) == Ordering::Less);
+        if !monotonic {
+            return None;
+        }
+        Some(
+            lo + slice
+                .iter()
+                .position(|chunk| natural_cmp(&chunk.turn, &first_gate.turn) == Ordering::Greater)
+                .unwrap_or(slice.len()),
+        )
+    };
+
+    if let (Some(start), Some(end)) = (gate_start, gate_end)
+        && log_turns.iter().all(|chunk| chunk.at.is_some())
+    {
+        let pre_end = log_turns
+            .iter()
+            .take_while(|chunk| chunk.at.unwrap_or(0) < start)
+            .count();
+        let post_start = pre_end
+            + log_turns[pre_end..]
+                .iter()
+                .position(|chunk| chunk.at.unwrap_or(0) > end)
+                .unwrap_or(log_turns.len() - pre_end);
+        if pre_end == post_start {
+            return pre_end;
+        }
+        if let Some(at) = resolve_ids(pre_end, post_start) {
+            return at;
+        }
+        if start < end {
+            let boundary = pre_end
+                + log_turns[pre_end..post_start]
+                    .iter()
+                    .take_while(|chunk| chunk.at.unwrap_or(0) <= start)
+                    .count();
+            return boundary;
+        }
+        return post_start;
+    }
+
+    resolve_ids(0, log_turns.len()).unwrap_or(log_turns.len())
+}
+
+#[cfg(feature = "full")]
+fn merge_turns(
+    mut log_preamble: Vec<nanocode_durability_core::StoredFact>,
+    mut log_turns: Vec<TurnChunk>,
+    gate_preamble: Vec<nanocode_durability_core::StoredFact>,
+    gate_turns: Vec<TurnChunk>,
+    gate_window: Option<(u64, u64)>,
+) -> Result<Vec<(u64, nanocode_durability_core::StoredFact)>, String> {
+    use std::collections::HashSet;
+
+    let log_ids: HashSet<String> = log_turns.iter().map(|chunk| chunk.turn.clone()).collect();
+    let mut last_overlap_in_log: Option<usize> = None;
+    let mut gate_overlap_before = 0u64;
+    let mut seen_gate_only = false;
+    let mut gate_only = Vec::new();
+
+    for chunk in gate_turns {
+        if log_ids.contains(&chunk.turn) {
+            if !seen_gate_only {
+                if let Some(idx) = log_turns.iter().position(|held| held.turn == chunk.turn) {
+                    last_overlap_in_log = Some(last_overlap_in_log.map_or(idx, |prev| prev.max(idx)));
+                }
+                gate_overlap_before += chunk.messages;
+            }
+        } else {
+            seen_gate_only = true;
+            gate_only.push(chunk);
+        }
+    }
+
+    let earliest_template = log_preamble
+        .iter()
+        .chain(gate_preamble.iter())
+        .chain(log_turns.iter().flat_map(|chunk| chunk.facts.iter()))
+        .chain(gate_only.iter().flat_map(|chunk| chunk.facts.iter()))
+        .find(|fact| is_template_fact(fact))
+        .cloned();
+
+    let mut ordered: Vec<TurnChunk> = Vec::with_capacity(log_turns.len() + gate_only.len());
+    if gate_only.is_empty() {
+        ordered = log_turns;
+    } else if log_turns.is_empty() {
+        log_preamble = gate_preamble;
+        ordered = gate_only;
+    } else {
+        let at = split_index(&log_turns, &gate_only, last_overlap_in_log, gate_window);
+        let post_turns = log_turns.split_off(at);
+        let pre_messages: u64 = log_turns.iter().map(|chunk| chunk.messages).sum();
+        let gate_messages: u64 = gate_only.iter().map(|chunk| chunk.messages).sum();
+        let gate_shift = pre_messages.saturating_sub(gate_overlap_before);
+
+        ordered.extend(log_turns);
+        for mut chunk in gate_only {
+            if gate_shift > 0 {
+                chunk.facts = chunk
+                    .facts
+                    .into_iter()
+                    .map(|fact| shift_splice(fact, 0, gate_shift))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            ordered.push(chunk);
+        }
+        for mut chunk in post_turns {
+            if gate_messages > 0 {
+                chunk.facts = chunk
+                    .facts
+                    .into_iter()
+                    .map(|fact| shift_splice(fact, pre_messages, gate_messages))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            ordered.push(chunk);
+        }
+    }
+
+    let has_initial_template = log_preamble.iter().any(is_template_fact)
+        || ordered
+            .first()
+            .is_some_and(|chunk| chunk.facts.iter().any(is_template_fact));
+    if !has_initial_template
+        && let Some(template) = earliest_template
+    {
+        log_preamble.insert(0, template);
+    }
+
+    let mut merged = Vec::new();
+    let mut seq = 1u64;
+    for fact in log_preamble {
+        merged.push((seq, fact));
+        seq += 1;
+    }
+    for chunk in ordered {
+        for fact in chunk.facts {
+            merged.push((seq, fact));
+            seq += 1;
+        }
+    }
+    Ok(merged)
+}
+
+#[cfg(feature = "full")]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(feature = "full")]
+fn template_tool_names(body: &[u8]) -> Vec<String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let tools = value
+        .get("rendering")
+        .and_then(|v| v.get("request"))
+        .and_then(|v| v.get("tools"))
+        .or_else(|| value.get("template").and_then(|v| v.get("request")).and_then(|v| v.get("tools")))
+        .or_else(|| value.get("render").and_then(|v| v.get("tools")))
+        .or_else(|| value.get("template").and_then(|v| v.get("tools")));
+    let Some(items) = tools.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for item in items {
+        if let Some(name) = item.get("name").and_then(serde_json::Value::as_str)
+            && !names.iter().any(|known: &String| known == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+#[cfg(feature = "full")]
 async fn migrate_onelog(
     scope: Option<String>,
     session_id: String,
@@ -2514,60 +3011,44 @@ async fn migrate_onelog(
 ) -> Result<Value, String> {
     use nanocode::gates::{
         CodexExtract, Extract, GateConfig, GateFacts, Messages, Policy, Window,
-        log::{AtRisk, Codec, ThinkingRetention},
+        log::{AtRisk, Codec, GateStore, Session, SqlGates, ThinkingRetention},
         migrate,
     };
-    use nanocode_durability_core::{Fact, Marker};
+    use nanocode_durability_core::{
+        Fact, Marker, Sql, SqlAccess, SqlStatement, StateSummary, StoredFact,
+    };
     use nanocode_turnlog::legacy_read;
+    use std::collections::BTreeMap;
 
     let migrated = store::log_migrated().await.map_err(text)?;
     let host: Arc<dyn legacy_read::LogHost> = Arc::new(legacy_read::SqlLog::new(
         Arc::new(store::WorkerStore::log()),
         &migrated,
     ));
-    let (facts, blobs) =
-        legacy_read::migration_facts(host, scope.as_deref().unwrap_or(&session_id))
+    let log_scope = scope.as_deref().unwrap_or(&session_id);
+    let (raw_facts, raw_blobs) =
+        legacy_read::migration_facts(Arc::clone(&host), log_scope)
             .await
             .map_err(text)?;
-    let source_statuses = facts
-        .iter()
-        .filter(|(_, fact)| matches!(fact, Fact::Marker(Marker::Status { .. })))
-        .count() as u64;
-    if facts.is_empty() {
+    if raw_facts.is_empty() && !migrating.merge {
         return Ok(json!({"migrated": false, "reason": "no facts"}));
     }
-    let facts = match migrating.provider {
-        Provider::Codex => harnessed(
-            facts,
-            &["template", "render"],
-            Some(migrating.workspace.as_deref().unwrap_or("/")),
-        )?,
-        _ => harnessed(facts, &["template", "rendering", "compacted"], None)?,
-    };
-    let source_inputs = facts
-        .iter()
-        .filter(|(_, fact)| matches!(fact, Fact::Input(_)))
-        .count() as u64;
-    let source_count = facts.len() as u64;
-    let source_turns: Vec<String> = {
-        let mut turns = Vec::new();
-        for (_, fact) in &facts {
-            if let Fact::Input(input) = fact {
-                if !turns.iter().any(|t: &String| *t == input.turn) {
-                    turns.push(input.turn.clone());
-                }
-            }
-        }
-        turns
-    };
-    let tools_list = migrate::tool_names(&facts);
-    if let Some(digest) = nanocode_durability_core::referenced(facts.iter().map(|(_, fact)| fact))
-        .into_iter()
-        .find(|digest| !blobs.contains_key(digest))
+    if let Some(digest) =
+        nanocode_durability_core::referenced(raw_facts.iter().map(|(_, fact)| fact))
+            .into_iter()
+            .find(|digest| !raw_blobs.contains_key(digest))
     {
         return Err(nanocode_durability_core::FoldError::MissingBlob { digest }.to_string());
     }
-    let gate_store = gates::store().await.map_err(text)?;
+    let extract = |names: Vec<String>| -> Result<Arc<dyn Extract>, String> {
+        match migrating.provider {
+            Provider::Claude => Ok(Arc::new(Messages::new(names))),
+            Provider::Codex => Ok(Arc::new(CodexExtract::new(false, names))),
+            _ => Err(format!(
+                "session {session_id} runs a model whose turn log has no gate log migration"
+            )),
+        }
+    };
     let effects = gates::CODE_MODE_TOOLS
         .iter()
         .fold(nanocode_turnlog::Effects::builtin(), |e, name| {
@@ -2586,6 +3067,182 @@ async fn migrate_onelog(
             self.0.of(tool)
         }
     }
+    let harness_facts = |items: Vec<(u64, StoredFact)>| -> Result<Vec<(u64, StoredFact)>, String> {
+        match migrating.provider {
+            Provider::Codex => harnessed(
+                items,
+                &["template", "render"],
+                Some(migrating.workspace.as_deref().unwrap_or("/")),
+            ),
+            _ => harnessed(items, &["template", "rendering", "compacted"], None),
+        }
+    };
+    let (facts, blobs) = if migrating.merge {
+        let stored = host
+            .scan(log_scope, 0, nanocode_turnlog::SCAN_END)
+            .await
+            .map_err(text)?;
+        let decoded = legacy_read::rows(&stored).map_err(text)?;
+        let mut log_turn_times: BTreeMap<String, u64> = BTreeMap::new();
+        for row in &decoded {
+            for record in row.records().map_err(text)? {
+                if let nanocode_turnlog::Record::Event {
+                    at,
+                    turn: Some(turn),
+                    ..
+                } = record
+                {
+                    log_turn_times.entry(turn).or_insert(at);
+                }
+            }
+        }
+        let log_facts = harness_facts(inline_blobs(raw_facts, &raw_blobs)?)?;
+
+        let sql = store::WorkerStore::log();
+        let has_root = sql
+            .run(
+                SqlAccess::Read,
+                "merge_root_check",
+                &[SqlStatement {
+                    sql: "SELECT id FROM mws_root WHERE id = ?1 LIMIT 1",
+                    params: vec![&session_id],
+                }],
+            )
+            .await
+            .map_err(text)?;
+        if has_root.first().is_none_or(Vec::is_empty) {
+            let min_rows = sql
+                .run(
+                    SqlAccess::Read,
+                    "merge_gate_slot",
+                    &[SqlStatement {
+                        sql: "SELECT CAST(min(id) AS TEXT) FROM mws_gate",
+                        params: vec![],
+                    }],
+                )
+                .await
+                .map_err(text)?;
+            if let Some(Some(min_text)) = min_rows
+                .first()
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.first())
+                && let Ok(min_id) = min_text.parse::<i64>()
+            {
+                let slot = min_id / (1_i64 << 32);
+                let key = i64::from_ne_bytes(Session::new(&session_id).key().to_ne_bytes());
+                let key_s = key.to_string();
+                let slot_s = slot.to_string();
+                sql.transaction(
+                    "merge_root_synth",
+                    &[SqlStatement {
+                        sql: "INSERT OR IGNORE INTO mws_root (session, slot, root, id) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), 0, ?3)",
+                        params: vec![&key_s, &slot_s, &session_id],
+                    }],
+                )
+                .await
+                .map_err(text)?;
+            }
+        }
+
+        let read_store: Arc<dyn GateStore + Send + Sync> =
+            Arc::new(SqlGates::sole(Arc::new(store::GateWorker::log())).await.map_err(text)?);
+        let gate_session = Session::new(&session_id);
+        let mut gate_tool_names: Vec<String> = Vec::new();
+        {
+            let mut resume = nanocode::gates::log::Resume::new(gate_session.key());
+            if let Ok(head) = read_store.live(&gate_session, &mut resume).await
+                && let Ok(live) = resume.finish(head)
+            {
+                if let Some(names) = live.tools() {
+                    gate_tool_names = names.to_vec();
+                } else {
+                    let mut seen_digests = Vec::new();
+                    for entry in live.entries() {
+                        if let nanocode::gates::log::Entry::Template(digest) = &entry.entry
+                            && !seen_digests.contains(digest)
+                        {
+                            seen_digests.push(*digest);
+                            if let Ok(Some(body)) = read_store.template(digest).await {
+                                for name in template_tool_names(&body) {
+                                    if !gate_tool_names.contains(&name) {
+                                        gate_tool_names.push(name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let gate_window = read_store
+            .records()
+            .await
+            .ok()
+            .and_then(|records| {
+                records.into_iter().find(|(id, _)| id == &session_id).and_then(|(_, body)| {
+                    let summary: Option<StateSummary> = serde_json::from_slice(&body).ok()?;
+                    let summary = summary?;
+                    let created = serde_json::from_str::<serde_json::Value>(&summary.value)
+                        .ok()
+                        .and_then(|value| value.get("created_at_ms")?.as_u64())
+                        .unwrap_or(summary.updated_at_ms);
+                    Some((created, summary.updated_at_ms))
+                })
+            });
+        let read_facts = Arc::new(GateFacts::new(GateConfig {
+            store: Arc::clone(&read_store),
+            policy: Policy {
+                codec: Codec::Plain,
+                seen: Window::Turns(8),
+                at_risk: AtRisk { max: None },
+                thinking: ThinkingRetention::default(),
+            },
+            extract: extract(gate_tool_names)?,
+            tools: Arc::new(MigrationTools(effects.clone())),
+            workspace: None,
+        }));
+        let raw_gate_facts: Vec<(u64, StoredFact)> = read_facts
+            .log(&session_id)
+            .visit(|iter| {
+                iter.cloned()
+                    .enumerate()
+                    .map(|(index, fact)| (index as u64 + 1, fact))
+                    .collect()
+            })
+            .await
+            .map_err(text)?;
+        let gate_facts = harness_facts(raw_gate_facts)?;
+        let (log_preamble, log_turns) = group_turns(log_facts, &log_turn_times);
+        let (gate_preamble, gate_turns) = group_turns(gate_facts, &BTreeMap::new());
+        let merged = merge_turns(log_preamble, log_turns, gate_preamble, gate_turns, gate_window)?;
+        if merged.is_empty() {
+            return Ok(json!({"migrated": false, "reason": "no facts"}));
+        }
+        (merged, BTreeMap::new())
+    } else {
+        (harness_facts(raw_facts)?, raw_blobs)
+    };
+    let source_statuses = facts
+        .iter()
+        .filter(|(_, fact)| matches!(fact, Fact::Marker(Marker::Status { .. })))
+        .count() as u64;
+    let source_inputs = facts
+        .iter()
+        .filter(|(_, fact)| matches!(fact, Fact::Input(_)))
+        .count() as u64;
+    let source_count = facts.len() as u64;
+    let source_turns: Vec<String> = {
+        let mut turns = Vec::new();
+        for (_, fact) in &facts {
+            if let Fact::Input(input) = fact {
+                if !turns.iter().any(|t: &String| *t == input.turn) {
+                    turns.push(input.turn.clone());
+                }
+            }
+        }
+        turns
+    };
+    let tools_list = migrate::tool_names(&facts);
     let source_input_hashes: Vec<u64> = facts
         .iter()
         .filter_map(|(_, fact)| match fact {
@@ -2621,15 +3278,30 @@ async fn migrate_onelog(
     } else {
         Vec::new()
     };
-    let extract = |names: Vec<String>| -> Result<Arc<dyn Extract>, String> {
-        match migrating.provider {
-            Provider::Claude => Ok(Arc::new(Messages::new(names))),
-            Provider::Codex => Ok(Arc::new(CodexExtract::new(false, names))),
-            _ => Err(format!(
-                "session {session_id} runs a model whose turn log has no gate log migration"
-            )),
-        }
-    };
+    let verify_extract = extract(listed.clone())?;
+    if migrating.merge {
+        let sql = store::WorkerStore::log();
+        let mut snap_key = Vec::with_capacity(19 + session_id.len());
+        snap_key.extend_from_slice(b"\0nanocode-snapshot\0");
+        snap_key.extend_from_slice(session_id.as_bytes());
+        let snap_hex = hex_encode(&snap_key);
+        sql.transaction(
+            "merge_clear_gates",
+            &[
+                SqlStatement { sql: "DELETE FROM mws_gate", params: vec![] },
+                SqlStatement { sql: "DELETE FROM mws_root", params: vec![] },
+                SqlStatement { sql: "DELETE FROM mws_spill", params: vec![] },
+                SqlStatement {
+                    sql: "DELETE FROM mws_template WHERE digest = unhex(?1)",
+                    params: vec![&snap_hex],
+                },
+            ],
+        )
+        .await
+        .map_err(text)?;
+        gates::reset_store();
+    }
+    let gate_store = gates::store().await.map_err(text)?;
     let result = match migrating.provider {
         Provider::Claude => {
             migrate::migrate_facts(facts, blobs, Arc::clone(&gate_store), &session_id, tools).await
@@ -2662,7 +3334,6 @@ async fn migrate_onelog(
             result.facts
         ));
     }
-    let verify_extract = extract(listed)?;
     let verify_tools: Arc<dyn nanocode::gates::Tools> =
         Arc::new(MigrationTools(effects));
     let verify_facts = Arc::new(GateFacts::new(GateConfig {
@@ -2744,8 +3415,12 @@ async fn migrate_onelog(
         .or((source_history.len() != replay_history.len())
             .then(|| source_history.len().min(replay_history.len())));
     let verified = verified_inputs == source_inputs && inputs_match && mismatch.is_none();
+    if migrating.merge {
+        gates::reset_store();
+    }
     Ok(json!({
         "migrated": true,
+        "merged": migrating.merge,
         "verified": verified,
         "inputs_match": inputs_match,
         "history": {
@@ -3332,6 +4007,7 @@ fn execute(command: Command) -> Executed {
         Command::HandClosed {} => executed(hand::closed()),
         #[cfg(not(nanocode_gates_only))]
         Command::MigrateOneLog {
+            merge,
             scope,
             session_id,
             provider,
@@ -3342,6 +4018,7 @@ fn execute(command: Command) -> Executed {
             scope,
             session_id,
             Migrating {
+                merge,
                 provider: provider.unwrap_or(Provider::Claude),
                 placement,
                 unfinished,
