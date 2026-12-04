@@ -322,7 +322,7 @@ impl Gates {
     pub async fn log_query(&self, session_id: &str) -> Result<Arc<dyn nanocode::tool_contract::Tool>, StoreError> {
         let sessions: Arc<dyn nanocode::log_query::GateSessions> = Arc::new(vec![session_id.to_owned()]);
         let index = nanocode::log_query::GateLogIndex::new(store().await?, sessions)
-            .with_extracts(Arc::clone(&self.facts) as Arc<dyn nanocode::log_query::GateExtracts>);
+            .with_extracts(Arc::new(Arc::clone(&self.extract) as Arc<dyn Extract>));
         Ok(Arc::new(nanocode::log_query::LogQueryTools::allow_all(Arc::new(index)).into_tool()))
     }
 
