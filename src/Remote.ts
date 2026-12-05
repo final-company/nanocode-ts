@@ -15,7 +15,7 @@ export type Executor<S extends Contracts.MessageSocket = Contracts.MessageSocket
   cancel(id: number): void
   claim(owner: object): void
   disconnected(reason?: string): void
-  dispose(): Promise<void>
+  dispose(reason?: string, told?: string): Promise<void>
   execute(request: Contracts.RemoteRequest, id: number): Promise<unknown>
   host(): NonNullable<Contracts.RuntimeOptions['remote']>
   owns(owner: object): boolean
@@ -219,8 +219,8 @@ function create<S extends Contracts.MessageSocket>(
       fail(reason, reason === 'runner disconnected' ? 1000 : 1011)
     },
 
-    async dispose() {
-      fail('remote executor disposed', 1000)
+    async dispose(reason = 'remote executor disposed', told?: string) {
+      fail(reason, 1000, told)
     },
 
     async execute(request, id) {

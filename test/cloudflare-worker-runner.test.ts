@@ -1235,6 +1235,123 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('deleteSession during an in-flight hand remote_poll closes sockets cleanly without deadlocking other sessions', async () => {
+    const session = 'hand-delete-inflight'
+    const wsBase = running.base.replace(/^http:/, 'ws:')
+    const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(mintRes.status, 200)
+    const minted = (await mintRes.json()) as { token: string }
+
+    let gotRequestResolve: (() => void) | undefined
+    const gotRequest = new Promise<void>((resolve) => {
+      gotRequestResolve = resolve
+    })
+    const activeHand = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
+      'bearer',
+      minted.token,
+    ])
+    const activeClosed = new Promise<[number, string]>((resolve) => {
+      activeHand.addEventListener('close', (event) => resolve([event.code, event.reason]), {
+        once: true,
+      })
+    })
+    await new Promise<void>((resolve, reject) => {
+      activeHand.addEventListener('open', () => resolve(), { once: true })
+      activeHand.addEventListener('error', (event) => reject(event), { once: true })
+    })
+    activeHand.addEventListener('message', (event) => {
+      if (typeof event.data !== 'string') return
+      const frame = JSON.parse(event.data) as { type?: string }
+      if (frame.type === 'request') gotRequestResolve?.()
+    })
+    activeHand.send(
+      JSON.stringify({
+        capabilities: [],
+        definitions: [],
+        name: 'devbox',
+        tools_only: false,
+        type: 'catalog',
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    const lateHand = new WebSocket(wsBase + '/sessions/' + session + '/hands/late', [
+      'bearer',
+      minted.token,
+    ])
+    await new Promise<void>((resolve, reject) => {
+      lateHand.addEventListener('open', () => resolve(), { once: true })
+      lateHand.addEventListener('error', (event) => reject(event), { once: true })
+    })
+
+    try {
+      const queued = await postTurn(
+        running.base,
+        session,
+        {
+          claude_orchestration: 'code_mode',
+          hand: 'devbox',
+          prompt: 'USE_EXEC text("hang")',
+          request_id: 'hd1',
+        },
+        false,
+      )
+      Assert.equal(queued.status, 202, queued.body)
+      await Promise.race([
+        gotRequest,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('timed out waiting for hand request')), 10_000),
+        ),
+      ])
+
+      const started = Date.now()
+      const delRes = await fetch(running.base + '/test/delete-session', {
+        body: JSON.stringify({ session }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(delRes.status, 200, await delRes.text())
+      const elapsed = Date.now() - started
+      Assert.ok(elapsed < 5_000, 'deleteSession took too long: ' + elapsed + 'ms')
+
+      const [activeCode, activeReason] = await Promise.race([
+        activeClosed,
+        new Promise<[number, string]>((_, reject) =>
+          setTimeout(() => reject(new Error('active hand did not close')), 5_000),
+        ),
+      ])
+      Assert.equal(activeCode, 1000)
+      Assert.equal(activeReason, 'session deleted')
+      // An uncataloged hand also receives the server Close frame (bare workerd holds the
+      // client socket in CLOSING until the client sends a frame or closes its TCP side).
+      const deadline = Date.now() + 2_000
+      while (lateHand.readyState < WebSocket.CLOSING && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      Assert.ok(
+        lateHand.readyState >= WebSocket.CLOSING,
+        'expected late hand to enter CLOSING/CLOSED, got readyState=' + lateHand.readyState,
+      )
+
+      const nextTurn = await postTurn(running.base, 'hand-delete-next', {
+        prompt: 'hello after delete',
+        request_id: 'hd-next-1',
+      })
+      Assert.equal(nextTurn.status, 200, nextTurn.body)
+      Assert.ok(!nextTurn.body.includes('event: error'), nextTurn.body)
+      Assert.ok(
+        !running.log().includes('different request context'),
+        'unexpected cross-request IoContext warning: ' + running.log(),
+      )
+    } finally {
+      activeHand.close()
+      lateHand.close()
+    }
+  })
+
   test('Cold workerd restart resumes an interrupted hand turn by waiting for the persisted hand to reconnect', async () => {
     const session = 'hand-cold-recover'
     const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {

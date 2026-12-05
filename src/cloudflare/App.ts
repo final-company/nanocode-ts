@@ -1799,9 +1799,21 @@ export function compose<E extends Env>(
 
     private async destroy(): Promise<Response> {
       this.deleted = true
-      for (const socket of this.ctx.getWebSockets()) {
+      const sockets = this.ctx.getWebSockets()
+      const executors = new Set<HandExecutor>()
+      for (const executor of this.handSockets.values()) executors.add(executor)
+      for (const entry of this.connections.values()) executors.add(entry.executor)
+      const closedSockets = new Set<WebSocket>()
+      for (const executor of executors) {
+        closedSockets.add(executor.socket)
         try {
-          socket.close(1001, 'session deleted')
+          await executor.dispose('session deleted', 'session deleted')
+        } catch {}
+      }
+      for (const socket of sockets) {
+        if (closedSockets.has(socket)) continue
+        try {
+          socket.close(1000, 'session deleted')
         } catch {}
       }
       this.handSockets.clear()
@@ -2789,7 +2801,6 @@ export function compose<E extends Env>(
     env: E,
     target: { account: string; name: string },
   ): Promise<boolean> {
-    await runner.evict(target.account, target.name)
     const stub = await sessionObject(env, {
       account: target.account,
       bound,
@@ -2802,10 +2813,14 @@ export function compose<E extends Env>(
         new Request('https://session.internal/internal/delete', { method: 'POST' }),
       )
     } catch (error) {
-      if (resetAfterDelete(error)) return true
+      if (resetAfterDelete(error)) {
+        await runner.evict(target.account, target.name, { deferActive: true })
+        return true
+      }
       throw error
     }
     await response.body?.cancel()
+    await runner.evict(target.account, target.name, { deferActive: true })
     return response.ok || response.status === 410
   }
 

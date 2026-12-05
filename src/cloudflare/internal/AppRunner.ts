@@ -200,7 +200,9 @@ const workspaceMemoryBytes = 48 * 1024 * 1024
 type ActiveDrive = {
   abort: AbortController
   cancelled: Set<string>
+  cancelRequested: Set<string>
   done: Promise<void>
+  evicting: boolean
   requestId: string
   runtime: AgentRuntime.AgentRuntime
   steer: (steer: Lease.PendingSteer) => Promise<void>
@@ -1169,6 +1171,36 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     )
   }
 
+  const retiredRuntimes = new WeakMap<AgentRuntime.AgentRuntime, Promise<void>>()
+
+  async function retireRuntime(
+    ref: RunnerRef<E>,
+    runtime: AgentRuntime.AgentRuntime,
+  ): Promise<void> {
+    const existing = retiredRuntimes.get(runtime)
+    if (existing) {
+      await existing
+      return
+    }
+    const work = (async () => {
+      const reads = readingPromises.get(runtime)
+      if (reads && reads.size > 0) await Promise.allSettled(reads)
+      const previous = retiring
+      const next = previous
+        .catch(() => undefined)
+        .then(async () => {
+          ref.releaseHands()
+          await runtime.dispose().catch(() => undefined)
+        })
+      retiring = next
+      await next
+      const pending = [...ref.handCancels, ...ref.handPending]
+      if (pending.length > 0) await Promise.allSettled(pending)
+    })()
+    retiredRuntimes.set(runtime, work)
+    await work
+  }
+
   async function evict(key: string, expected?: WarmSession<E>): Promise<void> {
     const held = warm.get(key)
     if (!held) return
@@ -1179,19 +1211,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       active.abort.abort()
       await active.done.catch(() => undefined)
     }
-    const reads = readingPromises.get(held.runtime)
-    if (reads && reads.size > 0) await Promise.allSettled(reads)
-    const previous = retiring
-    const next = previous
-      .catch(() => undefined)
-      .then(async () => {
-        held.ref.releaseHands()
-        await held.runtime.dispose().catch(() => undefined)
-        const pending = [...held.ref.handCancels, ...held.ref.handPending]
-        if (pending.length > 0) await Promise.allSettled(pending)
-      })
-    retiring = next
-    await next
+    await retireRuntime(held.ref, held.runtime)
   }
 
   // With gate snapshots and GATE_SNAPSHOT_GATES set, a runner writes the fold snapshot at the end
@@ -1221,11 +1241,30 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return true
   }
 
-  async function evictAccountSession(account: string, name: string): Promise<void> {
+  async function evictAccountSession(
+    account: string,
+    name: string,
+    options?: { deferActive?: boolean },
+  ): Promise<void> {
     const prefix = `${account}\0${name}\0`
     const matches: string[] = []
     for (const key of warm.keys()) if (key.startsWith(prefix)) matches.push(key)
-    for (const key of matches) await evict(key)
+    for (const key of matches) {
+      const held = warm.get(key)
+      if (!held) continue
+      const active = driving.get(key)
+      if (options?.deferActive && active && active.runtime === held.runtime) {
+        warm.delete(key)
+        active.evicting = true
+        continue
+      }
+      await evict(key)
+    }
+    if (options?.deferActive) {
+      for (const [key, active] of driving) {
+        if (key.startsWith(prefix)) active.evicting = true
+      }
+    }
   }
 
   async function withWarmRead<T>(
@@ -1962,7 +2001,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const driveEntry: ActiveDrive = {
       abort: ref.abort,
       cancelled: ref.cancelled,
+      cancelRequested: new Set<string>(),
       done: Promise.resolve(),
+      evicting: false,
       requestId,
       runtime,
       steer: (steer) => steerRunning(runtime, ref, driveEntry, steer),
@@ -1979,6 +2020,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     // A cancel for the running turn reaches this drive through the heartbeat, so the runtime's own
     // cancel, which ends a model call still streaming, runs in the request context that drives it.
     const cancelling = new Set<string>()
+    const cancelNow = async (id: string) => {
+      if (cancelling.has(id)) return
+      cancelling.add(id)
+      ref.cancelled.add(id)
+      await runtime.cancel(scope, id, {}).catch(() => undefined)
+    }
+    const cancelPoll = setInterval(() => {
+      if (driveEntry.evicting) {
+        if (!ref.abort.signal.aborted) ref.abort.abort(new Error('session evicted'))
+        return
+      }
+      const id = driveEntry.requestId
+      if (driveEntry.cancelRequested.has(id) && !cancelling.has(id)) void cancelNow(id)
+    }, 15)
+    if (typeof (cancelPoll as unknown as { unref?: () => void }).unref === 'function') {
+      ;(cancelPoll as unknown as { unref: () => void }).unref()
+    }
     const heartbeat = ref.stub.heartbeat
       ? setInterval(() => {
           void ref.stub
@@ -1990,11 +2048,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }
               const id = driveEntry.requestId
               if (!res.cancelled?.includes(id) || cancelling.has(id)) return
-              cancelling.add(id)
-              ref.cancelled.add(id)
-              await runtime.cancel(scope, id, {})
+              await cancelNow(id)
             })
-            .catch(() => undefined)
+            .catch((error) => {
+              if (/session deleted/i.test(String(error))) {
+                driveEntry.evicting = true
+                if (!ref.abort.signal.aborted) ref.abort.abort(new Error('session deleted'))
+              }
+            })
         }, heartbeatMs)
       : undefined
     if (heartbeat && typeof (heartbeat as unknown as { unref?: () => void }).unref === 'function') {
@@ -2003,6 +2064,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     try {
       for (;;) {
+        if (driveEntry.evicting) throw new Error('session evicted')
         const pending = await runtime.pending(scope)
         const next = pending[0]
         if (!next) break
@@ -2076,6 +2138,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await ref.stub.ackSteers({ epoch: ref.epoch, ids: acked }).catch(() => undefined)
       }
 
+      if (driveEntry.evicting) throw new Error('session evicted')
       const due = turnEndSnapshot(ref.env)
       if (due) await runtime.snapshot(due).catch(() => undefined)
       await releaseChildAlarm(ref)
@@ -2084,10 +2147,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void remoteSql
       return found.report
     } finally {
+      clearInterval(cancelPoll)
       if (heartbeat !== undefined) clearInterval(heartbeat)
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
       ref.current = undefined
       resolveDone()
+      if (driveEntry.evicting) {
+        await retireRuntime(ref, runtime)
+      }
       if (warm.size > defaultMaxWarmSessions) {
         void evictOldest(
           policy(ref.env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES') * 4,
@@ -3740,8 +3807,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const key = warmKey(account, name, scope)
     const active = driving.get(key)
     const result = await stub.cancelTurn({ request_id: requestId, scope })
-    if (active && active.requestId === requestId)
+    if (active && active.requestId === requestId) {
+      active.cancelRequested.add(requestId)
       return json({ request_id: requestId, status: 'cancelling' }, 202)
+    }
     if (result.running) return json({ request_id: requestId, status: 'cancelling' }, 202)
 
     const held = warm.get(key)
@@ -4188,7 +4257,7 @@ export declare namespace create {
   }
 
   type ReturnType<E extends App.Env> = {
-    evict(account: string, name: string): Promise<void>
+    evict(account: string, name: string, options?: { deferActive?: boolean }): Promise<void>
     snapshotWarm(account: string, name: string, env: E): Promise<boolean>
     handleCancel(requestId: string, env: E, params: SessionParams): Promise<Response>
     handleEvents(request: Request, env: E, params: SessionParams): Promise<Response>

@@ -922,6 +922,12 @@ export default {
       return Response.json({ killed, next, retried })
     }
 
+    if (url.pathname === '/test/delete-session' && request.method === 'POST') {
+      const body = (await request.json()) as { session: string }
+      const deleted = await nanocode.deleteSession(env, { account: 'acct', name: body.session })
+      return Response.json({ deleted })
+    }
+
     if (env.REMOTE_CHILDREN === '1') return children.fetch(request, env, ctx)
     return nanocode.fetch(request, env, ctx)
   },
