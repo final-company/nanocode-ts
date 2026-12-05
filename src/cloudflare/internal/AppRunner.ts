@@ -27,6 +27,7 @@ export type ReadMeta = {
   attached_hands: Lease.AttachedHand[]
   has_gates: boolean
   has_legacy_log: boolean
+  has_subagent_events?: boolean | undefined
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   migrated: boolean
@@ -108,6 +109,20 @@ export type AgentSessionStub = RemoteSql.Stub & {
   markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta>
   readOpen(request: { request_id?: string | undefined; scope: string }): Promise<ReadMeta>
+  appendSubagentEvents?(request: {
+    epoch: number
+    events: ReadonlyArray<{ created_at: number; event: string; request_id: string }>
+    scope: string
+  }): Promise<Lease.Stale | { kind: 'appended' }>
+  readSubagentEvents?(request: {
+    after_id: number
+    limit: number
+    scope: string
+  }): Promise<{ events: Contracts.LoggedEvent[]; has_more: boolean }>
+  saveMetadata?(request: {
+    entries: Record<string, string>
+    epoch: number
+  }): Promise<Lease.Stale | { kind: 'saved' }>
   saveSubagentDirectory(request: {
     body: string
     epoch: number
@@ -230,6 +245,7 @@ type RunnerRef<E extends App.Env> = {
   handCancels: Set<Promise<unknown>>
   handPending: Set<Promise<unknown>>
   handVersion: number
+  hasSubagentEvents?: boolean | undefined
   live: (events: Contracts.LoggedEvent[]) => void
   metadata: Record<string, string>
   pendingSteers: Lease.PendingSteer[]
@@ -261,6 +277,8 @@ type WarmSession<E extends App.Env> = {
   watched: boolean
 }
 
+const subagentSeqBase = 4_398_046_511_104
+
 const runConfigKeys = [
   'effort',
   'model',
@@ -269,6 +287,230 @@ const runConfigKeys = [
   'transport',
   'websocket_url',
 ] as const
+
+type RecordedCodexCall = {
+  duration_ns?: number | undefined
+  model?: string | undefined
+  status?: string | undefined
+  time_to_first_event_ns?: number | undefined
+  usage?: Record<string, unknown> | undefined
+}
+
+function hasNonZeroUsage(usage: unknown): usage is Record<string, unknown> {
+  if (!usage || typeof usage !== 'object') return false
+  const record = usage as Record<string, unknown>
+  for (const value of Object.values(record)) {
+    if (typeof value === 'number' && value > 0) return true
+    if (value && typeof value === 'object' && hasNonZeroUsage(value)) return true
+  }
+  return false
+}
+
+function parseCodexCallsMap(raw: string | undefined): Record<string, RecordedCodexCall[]> {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return parsed as Record<string, RecordedCodexCall[]>
+  } catch {
+    return {}
+  }
+}
+
+function isReplayedModelCall(payload: Record<string, unknown>): boolean {
+  const timing = payload.timing
+  return Boolean(
+    timing && typeof timing === 'object' && (timing as Record<string, unknown>).replayed === true,
+  )
+}
+
+function captureCodexCalls<E extends App.Env>(
+  ref: RunnerRef<E>,
+  events: readonly Contracts.LoggedEvent[],
+): string | undefined {
+  if (ref.descriptor.provider !== 'codex') return undefined
+  let map: Record<string, RecordedCodexCall[]> | undefined
+  let changed = false
+  for (const entry of events) {
+    const outer = parseEventObject(entry.event)
+    if (!outer) continue
+    const inner =
+      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+        ? (outer.event as Record<string, unknown>)
+        : outer
+    if (inner.type !== 'model.call.completed') continue
+    const payload =
+      inner.payload && typeof inner.payload === 'object'
+        ? (inner.payload as Record<string, unknown>)
+        : undefined
+    if (!payload || isReplayedModelCall(payload)) continue
+    const usage = hasNonZeroUsage(payload.usage) ? payload.usage : undefined
+    const model =
+      typeof payload.model === 'string' && payload.model.length > 0 ? payload.model : undefined
+    const status =
+      typeof payload.status === 'string' && payload.status.length > 0 ? payload.status : undefined
+    if (!usage && !model && !status) continue
+    const requestId = entry.request_id || ''
+    if (!requestId) continue
+    map ??= parseCodexCallsMap(ref.metadata.codex_calls)
+    const list = map[requestId] ?? []
+    const duration_ns = typeof payload.duration_ns === 'number' ? payload.duration_ns : undefined
+    const time_to_first_event_ns =
+      typeof payload.time_to_first_event_ns === 'number'
+        ? payload.time_to_first_event_ns
+        : undefined
+    const last = list[list.length - 1]
+    if (
+      last &&
+      duration_ns !== undefined &&
+      last.duration_ns === duration_ns &&
+      last.time_to_first_event_ns === time_to_first_event_ns &&
+      JSON.stringify(last.usage) === JSON.stringify(usage)
+    )
+      continue
+    list.push({
+      ...(duration_ns === undefined ? {} : { duration_ns }),
+      ...(model === undefined ? {} : { model }),
+      ...(status === undefined ? {} : { status }),
+      ...(time_to_first_event_ns === undefined ? {} : { time_to_first_event_ns }),
+      ...(usage === undefined ? {} : { usage }),
+    })
+    map[requestId] = list
+    changed = true
+  }
+  if (!changed || !map) return undefined
+  const serialized = JSON.stringify(map)
+  if (ref.metadata.codex_calls === serialized) return undefined
+  ref.metadata.codex_calls = serialized
+  return serialized
+}
+
+function hasZeroUsageModelCall(events: readonly Contracts.LoggedEvent[]): boolean {
+  for (const entry of events) {
+    const outer = parseEventObject(entry.event)
+    if (!outer) continue
+    const inner =
+      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+        ? (outer.event as Record<string, unknown>)
+        : outer
+    if (inner.type !== 'model.call.completed') continue
+    const payload =
+      inner.payload && typeof inner.payload === 'object'
+        ? (inner.payload as Record<string, unknown>)
+        : undefined
+    if (!payload || isReplayedModelCall(payload)) continue
+    if (!hasNonZeroUsage(payload.usage)) return true
+  }
+  return false
+}
+
+function enrichCodexCalls(
+  events: readonly Contracts.LoggedEvent[],
+  codexCallsJson: string | undefined,
+  seenByRequest: Map<string, number> = new Map(),
+): Contracts.LoggedEvent[] {
+  if (!codexCallsJson || events.length === 0) return [...events]
+  const map = parseCodexCallsMap(codexCallsJson)
+  if (Object.keys(map).length === 0) return [...events]
+  return events.map((entry) => {
+    const wasString = typeof entry.event === 'string'
+    const outer = parseEventObject(entry.event)
+    if (!outer) return entry
+    const isWrapped =
+      outer.source === 'agent' && outer.event !== null && typeof outer.event === 'object'
+    const inner = isWrapped ? (outer.event as Record<string, unknown>) : outer
+    if (inner.type !== 'model.call.completed') return entry
+    const payload =
+      inner.payload && typeof inner.payload === 'object'
+        ? (inner.payload as Record<string, unknown>)
+        : undefined
+    if (!payload || isReplayedModelCall(payload)) return entry
+    const requestId = entry.request_id ?? ''
+    if (!requestId) return entry
+    const list = map[requestId]
+    if (!list || list.length === 0) return entry
+    const index = seenByRequest.get(requestId) ?? 0
+    seenByRequest.set(requestId, index + 1)
+    const recorded =
+      list[index] ??
+      (typeof payload.duration_ns === 'number'
+        ? list.find((candidate: RecordedCodexCall) => candidate.duration_ns === payload.duration_ns)
+        : undefined)
+    if (!recorded) return entry
+    let changed = false
+    const nextPayload: Record<string, unknown> = { ...payload }
+    if (!hasNonZeroUsage(nextPayload.usage) && recorded.usage) {
+      nextPayload.usage = recorded.usage
+      changed = true
+    }
+    if (
+      (typeof nextPayload.model !== 'string' || nextPayload.model.length === 0) &&
+      recorded.model
+    ) {
+      nextPayload.model = recorded.model
+      changed = true
+    }
+    if (
+      (typeof nextPayload.status !== 'string' || nextPayload.status.length === 0) &&
+      recorded.status
+    ) {
+      nextPayload.status = recorded.status
+      changed = true
+    }
+    if (!changed) return entry
+    const nextInner = { ...inner, payload: nextPayload }
+    const nextOuter = isWrapped ? { ...outer, event: nextInner } : nextInner
+    return { ...entry, event: wasString ? JSON.stringify(nextOuter) : nextOuter }
+  })
+}
+
+async function countPriorModelCalls(
+  runtime: AgentRuntime.AgentRuntime,
+  scope: string,
+  after: number,
+  pageSize: number,
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>()
+  let cursor = 0
+  for (;;) {
+    const page = await runtime.page(scope, cursor, pageSize)
+    for (const entry of page.events) {
+      if (entry.seq > after) return counts
+      const outer = parseEventObject(entry.event)
+      if (!outer) continue
+      const inner =
+        outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+          ? (outer.event as Record<string, unknown>)
+          : outer
+      if (inner.type !== 'model.call.completed') continue
+      const payload =
+        inner.payload && typeof inner.payload === 'object'
+          ? (inner.payload as Record<string, unknown>)
+          : undefined
+      if (!payload || isReplayedModelCall(payload)) continue
+      const requestId = entry.request_id ?? ''
+      if (requestId) counts.set(requestId, (counts.get(requestId) ?? 0) + 1)
+    }
+    if (!page.has_more || page.next_cursor <= cursor || page.next_cursor >= after) return counts
+    cursor = page.next_cursor
+  }
+}
+
+function extractSubagentEvents(
+  events: readonly Contracts.LoggedEvent[],
+): Array<{ created_at: number; event: string; request_id: string }> {
+  const out: Array<{ created_at: number; event: string; request_id: string }> = []
+  for (const entry of events) {
+    const outer = parseEventObject(entry.event)
+    if (outer?.source !== 'subagent') continue
+    out.push({
+      created_at: entry.created_at,
+      event: typeof entry.event === 'string' ? entry.event : JSON.stringify(entry.event),
+      request_id: entry.request_id ?? '',
+    })
+  }
+  return out
+}
 
 function parseEventObject(raw: unknown): Record<string, unknown> | undefined {
   if (typeof raw === 'string') {
@@ -2040,6 +2282,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const bufferedEvents: Contracts.LoggedEvent[] = []
     const bufferedBytes: number[] = []
     let deliverChain = Promise.resolve()
+    let sideChain = Promise.resolve()
 
     const enqueuePublished = (events: Contracts.LoggedEvent[], bytes: number[]) => {
       deliverChain = deliverChain
@@ -2059,6 +2302,32 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     ref.published = (events, bytes) => {
       captureRunConfig(ref, events)
+      const codexCalls = captureCodexCalls(ref, events)
+      if (codexCalls !== undefined && stub.saveMetadata) {
+        sideChain = sideChain
+          .then(() =>
+            stub.saveMetadata!({
+              entries: { ['codex_calls:' + scope]: codexCalls },
+              epoch: ref.epoch,
+            }),
+          )
+          .then(() => undefined)
+          .catch(() => undefined)
+      }
+      const subagentEvents = extractSubagentEvents(events)
+      if (subagentEvents.length > 0 && stub.appendSubagentEvents) {
+        ref.hasSubagentEvents = true
+        sideChain = sideChain
+          .then(() =>
+            stub.appendSubagentEvents!({
+              epoch: ref.epoch,
+              events: subagentEvents,
+              scope,
+            }),
+          )
+          .then(() => undefined)
+          .catch(() => undefined)
+      }
       extra?.onPublished?.(events, bytes)
       if (ref.watched) {
         if (bufferedEvents.length > 0) {
@@ -2099,7 +2368,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           bufferedEvents.length = 0
           bufferedBytes.length = 0
         }
-        await deliverChain
+        await Promise.all([deliverChain, sideChain])
       },
     }
   }
@@ -2320,6 +2589,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           scope,
           sessionId: existing.sessionId,
         })
+      if (begun.has_subagent_events) existing.ref.hasSubagentEvents = true
+      if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
+        existing.metadata.codex_calls = begun.metadata.codex_calls
       existing.lastUsedAt = Date.now()
       return { session: existing }
     }
@@ -2355,6 +2627,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       handCancels: new Set(),
       handPending: new Set(),
       handVersion: begun.sideband?.hand_version ?? 0,
+      hasSubagentEvents: begun.has_subagent_events ?? false,
       live: () => {},
       metadata: nextMeta,
       pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
@@ -3194,6 +3467,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     pageSize: number,
     turn: Contracts.TurnView,
     env: E,
+    codexCalls?: string | undefined,
   ): Promise<Contracts.TurnReport> {
     const report = turn.report
     if (report.status !== 'completed') return report
@@ -3214,9 +3488,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let message: string | undefined
     let model: unknown
     let after = 0
+    const seenCodex = new Map<string, number>()
     for (;;) {
       const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
-      for (const logged of page.events) {
+      const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
+      for (const logged of events) {
         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
         const payload = (inner?.payload ?? {}) as Record<string, unknown>
         if (inner?.type === 'assistant.message' && typeof payload.text === 'string')
@@ -3276,7 +3552,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       held.ref.stub = stub
       const found = await withWarmRead(key, held.runtime, async () => {
         const turn = await held.runtime.turn(scope, requestId).catch(() => null)
-        return turn && reported(held.runtime, scope, held.sessionId, pageSize, turn, env)
+        return (
+          turn &&
+          reported(
+            held.runtime,
+            scope,
+            held.sessionId,
+            pageSize,
+            turn,
+            env,
+            held.metadata.codex_calls,
+          )
+        )
       })
       if (found) return json(found)
     }
@@ -3306,7 +3593,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (found)
         found = {
           ...found,
-          report: await reported(runtime, scope, meta.session_id, pageSize, found, env),
+          report: await reported(
+            runtime,
+            scope,
+            meta.session_id,
+            pageSize,
+            found,
+            env,
+            meta.metadata.codex_calls,
+          ),
         }
     } finally {
       await runtime.dispose().catch(() => undefined)
@@ -3353,27 +3648,77 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const held = warm.get(key)
     let page: Contracts.LogPage
     let runConfig: string | undefined
-    if (held && held.runtime.reusable) {
-      held.ref.env = env
-      held.ref.stub = stub
-      runConfig = held.metadata.run_config
-      page = await withWarmRead(key, held.runtime, () => held.runtime.page(scope, after, limit))
+    let codexCalls: string | undefined
+    let priorModelCalls: Map<string, number> | undefined
+    let hasSubagentEvents = false
+    if (after >= subagentSeqBase) {
+      const sub = stub.readSubagentEvents
+        ? await stub.readSubagentEvents({ after_id: after - subagentSeqBase, limit, scope })
+        : { events: [], has_more: false }
+      const rebased = sub.events.map((event) => ({ ...event, seq: subagentSeqBase + event.seq }))
+      page = {
+        events: rebased,
+        has_more: sub.has_more,
+        next_cursor: rebased.length > 0 ? rebased[rebased.length - 1]!.seq : after,
+      }
     } else {
-      const meta = await stub.readOpen({ scope })
-      runConfig = meta.metadata.run_config
-      if (!meta.has_gates && !meta.has_legacy_log) {
-        page = { events: [], has_more: false, next_cursor: after }
+      if (held && held.runtime.reusable) {
+        held.ref.env = env
+        held.ref.stub = stub
+        runConfig = held.metadata.run_config
+        codexCalls = held.metadata.codex_calls
+        hasSubagentEvents = held.ref.hasSubagentEvents ?? false
+        page = await withWarmRead(key, held.runtime, async () => {
+          const next = await held.runtime.page(scope, after, limit)
+          if (after > 0 && codexCalls && hasZeroUsageModelCall(next.events)) {
+            priorModelCalls = await countPriorModelCalls(held.runtime, scope, after, maxPage)
+          }
+          return next
+        })
       } else {
-        const runtime = await openReadOnlyRuntime(meta, env, params)
-        try {
-          page = await runtime.page(scope, after, limit)
-        } finally {
-          await runtime.dispose().catch(() => undefined)
+        const meta = await stub.readOpen({ scope })
+        runConfig = meta.metadata.run_config
+        codexCalls = meta.metadata.codex_calls
+        hasSubagentEvents = meta.has_subagent_events ?? false
+        if (!meta.has_gates && !meta.has_legacy_log) {
+          page = { events: [], has_more: false, next_cursor: after }
+        } else {
+          const runtime = await openReadOnlyRuntime(meta, env, params)
+          try {
+            page = await runtime.page(scope, after, limit)
+            if (after > 0 && codexCalls && hasZeroUsageModelCall(page.events)) {
+              priorModelCalls = await countPriorModelCalls(runtime, scope, after, maxPage)
+            }
+          } finally {
+            await runtime.dispose().catch(() => undefined)
+          }
         }
       }
-    }
-    if (runConfig && page.events.length > 0) {
-      page = { ...page, events: enrichRunStarted(page.events, runConfig) }
+      if (codexCalls && page.events.length > 0) {
+        page = { ...page, events: enrichCodexCalls(page.events, codexCalls, priorModelCalls) }
+      }
+      if (runConfig && page.events.length > 0) {
+        page = { ...page, events: enrichRunStarted(page.events, runConfig) }
+      }
+      if (!page.has_more && hasSubagentEvents && stub.readSubagentEvents) {
+        const remaining = limit - page.events.length
+        if (remaining > 0) {
+          const sub = await stub.readSubagentEvents({ after_id: 0, limit: remaining, scope })
+          const rebased = sub.events.map((event) => ({
+            ...event,
+            seq: subagentSeqBase + event.seq,
+          }))
+          if (rebased.length > 0) {
+            page = {
+              events: [...page.events, ...rebased],
+              has_more: sub.has_more,
+              next_cursor: rebased[rebased.length - 1]!.seq,
+            }
+          }
+        } else {
+          page = { ...page, has_more: true }
+        }
+      }
     }
 
     if (!wantsStream) return json(page)
@@ -3651,6 +3996,38 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         reusable.ref.stub = stub
       }
       const meta = reusable ? undefined : await stub.readMeta({ scope })
+      const hasStoredSubagents = reusable
+        ? (reusable.ref.hasSubagentEvents ?? false)
+        : (meta?.has_subagent_events ?? false)
+      if (hasStoredSubagents && stub.readSubagentEvents) {
+        const members = new Set<number>([id])
+        const matched: Contracts.LoggedEvent[] = []
+        let afterId = after >= subagentSeqBase ? after - subagentSeqBase : after
+        let cursor = after
+        let hasMore = false
+        for (let scanned = 0; scanned < subagentScanPages; scanned++) {
+          const page = await stub.readSubagentEvents({ after_id: afterId, limit: maxPage, scope })
+          for (const rawEvent of page.events) {
+            const event = { ...rawEvent, seq: subagentSeqBase + rawEvent.seq }
+            afterId = rawEvent.seq
+            const updated = Subagents.update(event)
+            if (updated && Subagents.belongs(updated, { members, subtree })) {
+              matched.push(event)
+              if (matched.length >= limit) {
+                cursor = event.seq
+                hasMore = true
+                break
+              }
+            }
+            cursor = event.seq
+          }
+          if (matched.length >= limit || !page.has_more) {
+            hasMore = matched.length >= limit || page.has_more
+            break
+          }
+        }
+        return json({ events: matched, has_more: hasMore, next_cursor: cursor })
+      }
       if (!reusable && !meta?.has_gates && !meta?.has_legacy_log)
         return json({ events: [], has_more: false, next_cursor: after })
       const runtime = reusable ? reusable.runtime : await openReadOnlyRuntime(meta!, env, params)

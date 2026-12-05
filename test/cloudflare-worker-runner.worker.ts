@@ -490,6 +490,7 @@ const BaseSession = nanocode.AgentSession
 
 const trackedRpcs = [
   'ackSteers',
+  'appendSubagentEvents',
   'begin',
   'blobGet',
   'blobPut',
@@ -511,6 +512,8 @@ const trackedRpcs = [
   'markRecorded',
   'readMeta',
   'readOpen',
+  'readSubagentEvents',
+  'saveMetadata',
   'saveSubagentDirectory',
   'setAlarm',
   'setMigrating',

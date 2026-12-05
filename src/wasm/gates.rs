@@ -7,12 +7,16 @@ use nanocode::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
         log::{
-            AtRisk, Block, Codec, Dictionary, LEVEL_MIN, Level, SqlGates, Status, ThinkingRetention,
+            AtRisk, Block, Codec, Dictionary, Key, LEVEL_MIN, Level, SqlGates, Status,
+            ThinkingRetention,
         },
     },
     tool_contract::ToolOutput,
 };
-use nanocode_tool_host::effects::EffectGate;
+use nanocode_tool_host::{
+    effects::{EffectGate, Recovered},
+    embedded::HostFuture,
+};
 use nanocode_turnlog::{EffectClass, Effects};
 use nanocode_sync::Atom;
 use serde_json::value::RawValue;
@@ -123,6 +127,19 @@ pub struct HostTools(Atom<Effects>);
 impl Tools for HostTools {
     fn effect(&self, tool: &str) -> EffectClass {
         self.0.read(|effects| effects.of(tool))
+    }
+
+    fn recover<'a>(
+        &'a self,
+        tool: &'a str,
+        _key: &'a Key,
+    ) -> HostFuture<'a, Result<Recovered, String>> {
+        let recovered = if CODE_MODE_TOOLS.contains(&tool) {
+            Recovered::NotDispatched
+        } else {
+            Recovered::Unknown
+        };
+        Box::pin(async move { Ok(recovered) })
     }
 }
 

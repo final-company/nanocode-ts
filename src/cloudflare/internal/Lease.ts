@@ -23,6 +23,7 @@ export type Begun =
       epoch: number
       has_gates?: boolean | undefined
       has_legacy_log?: boolean | undefined
+      has_subagent_events?: boolean | undefined
       kind: 'leased'
       marked?: boolean | undefined
       metadata: Record<string, string>
@@ -137,6 +138,7 @@ export const pendingTurnsTable =
 
 const boundKeys = [
   'claude_orchestration',
+  'codex_calls',
   'codex_orchestration',
   'executor',
   'hand',

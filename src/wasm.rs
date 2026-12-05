@@ -1609,7 +1609,7 @@ fn codex_harness(
         .codesign(codesign);
     let harness = match orchestration {
         CodexOrchestration::CodeMode | CodexOrchestration::Jobs => harness,
-        CodexOrchestration::Direct => harness.direct_tools_for(|_| true),
+        CodexOrchestration::Direct => harness.direct_tools_for(|_| true).direct_subagents(true),
     };
     let compact_instructions = options.compact_instructions && endpoint.instructions.is_none();
     let harness = harness.configure(move |codex| {
@@ -2226,8 +2226,18 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .await
         .map_err(|error| Opening::Failed(error.to_string()))?;
     #[cfg(not(nanocode_gates_only))]
+    let direct_without_subagents = !CHILD.get()
+        && match config.provider {
+            Provider::Codex => false,
+            Provider::Claude => {
+                matches!(config.claude_orchestration, ClaudeOrchestration::Direct)
+                    && !(config.remote || local)
+            }
+            Provider::Antigravity => false,
+        };
+    #[cfg(not(nanocode_gates_only))]
     let reopen = match (config.subagent_facts, &subagents) {
-        (Some(mode), Some(subagents)) => {
+        (Some(mode), Some(subagents)) if !direct_without_subagents => {
             subagents.keep_facts(
                 &config.session_id,
                 nanocode::gates::gate_children(gates.facts()),

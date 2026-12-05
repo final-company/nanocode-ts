@@ -186,7 +186,9 @@ export function config<E extends App.Env>(
         ? {}
         : { subagents: descriptor.subagents ?? app.subagents }),
     ...(app.remoteSubagents && !child ? { remote_children: true } : {}),
-    ...((app.durableSubagents || app.remoteSubagents) && !child
+    ...((app.durableSubagents || app.remoteSubagents) &&
+    !child &&
+    (descriptor.subagents ?? app.subagents) !== false
       ? { subagent_facts: 'resume' as const }
       : {}),
     ...(app.rootRegion ? { root_region: true } : {}),

@@ -284,6 +284,10 @@ const optionalTables = {
   subagent_directories: [
     'CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID',
   ],
+  subagent_events: [
+    'CREATE TABLE IF NOT EXISTS subagent_events (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL, event TEXT NOT NULL)',
+    'CREATE INDEX IF NOT EXISTS subagent_events_scope ON subagent_events (scope, id)',
+  ],
   watch_sockets: [
     'CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID',
   ],
@@ -879,6 +883,7 @@ export function compose<E extends Env>(
         epoch: leased.epoch,
         has_gates: this.hasRows('mws_gate'),
         has_legacy_log: this.hasRows('nanocode_log'),
+        has_subagent_events: this.hasRows('subagent_events'),
         kind: 'leased',
         metadata: {
           ...Lease.bound(this.metadata, request),
@@ -1449,6 +1454,7 @@ export function compose<E extends Env>(
         attached_hands: this.attachedHands(request.scope),
         has_gates: this.hasRows('mws_gate'),
         has_legacy_log: this.hasRows('nanocode_log'),
+        has_subagent_events: this.hasRows('subagent_events'),
         lease_fresh: this.isLeaseActive(),
         metadata: {
           ...Lease.bound(this.metadata, request),
@@ -1463,6 +1469,79 @@ export function compose<E extends Env>(
         value_limit: valueLimit,
         watched: this.isWatched(),
       }
+    }
+
+    async appendSubagentEvents(request: {
+      epoch: number
+      events: ReadonlyArray<{ created_at: number; event: string; request_id: string }>
+      scope: string
+    }): Promise<Lease.Stale | { kind: 'appended' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.ctx.storage.transactionSync(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        if (request.events.length === 0) return { kind: 'appended' }
+        this.ensureTable('subagent_events')
+        for (const entry of request.events) {
+          this.ctx.storage.sql.exec(
+            'INSERT INTO subagent_events (scope, request_id, created_at, event) VALUES (?, ?, ?, ?)',
+            request.scope,
+            entry.request_id,
+            entry.created_at,
+            entry.event,
+          )
+        }
+        return { kind: 'appended' }
+      })
+    }
+
+    async readSubagentEvents(request: {
+      after_id: number
+      limit: number
+      scope: string
+    }): Promise<{ events: Contracts.LoggedEvent[]; has_more: boolean }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      if (!this.tables.has('subagent_events')) return { events: [], has_more: false }
+      const rows = this.ctx.storage.sql
+        .exec(
+          'SELECT id, request_id, created_at, event FROM subagent_events WHERE scope = ? AND id > ? ORDER BY id ASC LIMIT ?',
+          request.scope,
+          request.after_id,
+          request.limit + 1,
+        )
+        .toArray()
+      const hasMore = rows.length > request.limit
+      const slice = hasMore ? rows.slice(0, request.limit) : rows
+      const events: Contracts.LoggedEvent[] = slice.map((row) => {
+        const raw = String(row.event)
+        let parsed: unknown = raw
+        try {
+          parsed = JSON.parse(raw)
+        } catch {}
+        return {
+          created_at: Number(row.created_at),
+          event: parsed,
+          request_id: String(row.request_id),
+          seq: Number(row.id),
+        }
+      })
+      return { events, has_more: hasMore }
+    }
+
+    async saveMetadata(request: {
+      entries: Record<string, string>
+      epoch: number
+    }): Promise<Lease.Stale | { kind: 'saved' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.metadata.transaction(() => {
+        const epoch = Lease.current(this.metadata)
+        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        for (const [key, value] of Object.entries(request.entries)) this.metadata.set(key, value)
+        return { kind: 'saved' }
+      })
     }
 
     async saveSubagentDirectory(request: {
