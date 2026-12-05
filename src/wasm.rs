@@ -807,6 +807,12 @@ enum Command {
     },
     Settle {},
     Compact {},
+    Snapshot {
+        #[serde(default)]
+        gates: u64,
+        #[serde(default)]
+        bytes: u64,
+    },
     Flush {},
     Preconnect {},
     Settings {
@@ -4133,6 +4139,19 @@ impl Session {
         compacted
     }
 
+    async fn snapshot(&self, gates: u64, bytes: u64) -> Result<Value, String> {
+        if self.activity.get() != Activity::Idle {
+            return Ok(json!({"busy": true}));
+        }
+        let written = self
+            .inbox
+            .agent()
+            .snapshot(gates, bytes)
+            .await
+            .map_err(text)?;
+        Ok(json!({"snapshot": written}))
+    }
+
     async fn compacting(&self) -> Result<Value, String> {
         let admitted = !self.inbox.log().pending().await.map_err(text)?.is_empty();
         if admitted || !self.inbox.settle().await.map_err(text)? {
@@ -4638,6 +4657,9 @@ fn execute(command: Command) -> Executed {
         }),
         Command::Settle {} => executed(async move { ready()?.inbox.settle().await.map_err(text) }),
         Command::Compact {} => executed(async move { ready()?.compact().await }),
+        Command::Snapshot { gates, bytes } => {
+            executed(async move { ready()?.snapshot(gates, bytes).await })
+        }
         Command::Flush {} => executed(async move { Ok(Value::Null) }),
         Command::Models {} => executed(async move { Ok(models()) }),
         Command::Preconnect {} => executed(async move {

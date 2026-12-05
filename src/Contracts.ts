@@ -339,6 +339,8 @@ export type Driven = {
 
 export type Compacted = { compacted: true } | { busy: true }
 
+export type Snapshotted = { snapshot: boolean } | { busy: true }
+
 export type BranchPoint = 'latest' | { through: string } | { before: string }
 
 export type BranchBoundary = { source_session_id: string; through_turn?: string }

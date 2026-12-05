@@ -2926,6 +2926,15 @@ async function create(
       await internal.command('flush', {})
     },
 
+    async snapshot(
+      options: { gates?: number | undefined; bytes?: number | undefined } = {},
+    ): Promise<Contracts.Snapshotted> {
+      return (await internal.command('snapshot', {
+        gates: options.gates ?? 0,
+        bytes: options.bytes ?? 0,
+      })) as Contracts.Snapshotted
+    },
+
     async compact(): Promise<Contracts.Compacted> {
       const compacted = (await internal.command('compact', {})) as Contracts.Compacted
       await internal.recycleIfGrown(compactRecycleBytes)
