@@ -30,6 +30,8 @@ export type Env = {
   EVENT_STREAM_KEEPALIVE_MS: string
   EVENT_TAIL_BYTES: string
   GATE_SNAPSHOT_IDLE_MS?: string
+  GATE_SNAPSHOT_GATES?: string
+  GATE_SNAPSHOT_BYTES?: string
   GATE_STORE?: DurableObjectNamespace<GateStore.Store>
   MODEL_AUTH?: string
   MODEL_HANDOFF?: Handoff.Producer
@@ -627,7 +629,7 @@ export function compose<E extends Env>(
       this.leaseActiveAt = null
       this.inAlarm = true
       try {
-        await this.recover()
+        await this.recover(wasIdle)
       } finally {
         this.inAlarm = false
       }
@@ -708,13 +710,20 @@ export function compose<E extends Env>(
       }
     }
 
-    private async recover(): Promise<void> {
+    private async recover(idle = false): Promise<void> {
       const authorityRaw = this.metadata.get('authority')
       if (!authorityRaw) return
       let authority: { account_id: string; session_name: string }
       try {
         authority = JSON.parse(authorityRaw) as { account_id: string; session_name: string }
       } catch {
+        return
+      }
+      if (
+        idle &&
+        (await runner.snapshotWarm(authority.account_id, authority.session_name, this.env))
+      ) {
+        await runner.evict(authority.account_id, authority.session_name)
         return
       }
       const descriptor: SessionDescriptor = {

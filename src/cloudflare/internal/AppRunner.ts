@@ -842,6 +842,33 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     await next
   }
 
+  // With gate snapshots and GATE_SNAPSHOT_GATES set, a runner writes the fold snapshot at the end
+  // of each turn once that many gates (or GATE_SNAPSHOT_BYTES gate bytes) were appended since the
+  // last one, so a reopen reads the snapshot instead of folding every gate since the last compaction.
+  function turnEndSnapshot(env: E): { bytes: number; gates: number } | undefined {
+    if (!app.gateSnapshots || env.GATE_SNAPSHOT_GATES === undefined) return undefined
+    return {
+      bytes:
+        env.GATE_SNAPSHOT_BYTES === undefined
+          ? 0
+          : policy(env.GATE_SNAPSHOT_BYTES, 'GATE_SNAPSHOT_BYTES'),
+      gates: policy(env.GATE_SNAPSHOT_GATES, 'GATE_SNAPSHOT_GATES'),
+    }
+  }
+
+  // The idle alarm's snapshot when turns write their own: a session warm in this isolate writes one
+  // if it is due, and a cold one is not opened, since its last turn already wrote it.
+  async function snapshotWarm(account: string, name: string, env: E): Promise<boolean> {
+    const due = turnEndSnapshot(env)
+    if (!due) return false
+    const prefix = account + '\0' + name + '\0'
+    for (const [key, held] of warm) {
+      if (!key.startsWith(prefix) || driving.has(key)) continue
+      await held.runtime.snapshot(due).catch(() => undefined)
+    }
+    return true
+  }
+
   async function evictAccountSession(account: string, name: string): Promise<void> {
     const prefix = `${account}\0${name}\0`
     const matches: string[] = []
@@ -1669,6 +1696,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await ref.stub.ackSteers({ epoch: ref.epoch, ids: acked }).catch(() => undefined)
       }
 
+      const due = turnEndSnapshot(ref.env)
+      if (due) await runtime.snapshot(due).catch(() => undefined)
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
@@ -3462,6 +3491,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     migrateToGateStore,
     plans,
     resumeSession,
+    snapshotWarm,
     warmCount: () => warm.size,
   }
 }
@@ -3475,6 +3505,7 @@ export declare namespace create {
 
   type ReturnType<E extends App.Env> = {
     evict(account: string, name: string): Promise<void>
+    snapshotWarm(account: string, name: string, env: E): Promise<boolean>
     handleCancel(requestId: string, env: E, params: SessionParams): Promise<Response>
     handleEvents(request: Request, env: E, params: SessionParams): Promise<Response>
     handleFiles(request: Request, env: E, params: SessionParams, rest: string): Promise<Response>
