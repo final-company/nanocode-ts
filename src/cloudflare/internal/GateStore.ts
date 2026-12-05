@@ -62,7 +62,7 @@ const sqlText = {
   readGateSpill:
     'SELECT CAST(gate - CAST(?1 AS INTEGER) AS TEXT), body FROM mws_spill WHERE gate IN (SELECT CAST(?1 AS INTEGER) + value FROM json_each(?2)) AND piece < 0 ORDER BY gate, piece',
   readHead:
-    'SELECT CAST(h.epoch AS TEXT), CAST(coalesce((SELECT g.id - h.slot * 4294967296 FROM mws_gate g WHERE g.id > h.slot * 4294967296 AND g.id < (h.slot + 1) * 4294967296 ORDER BY g.id DESC LIMIT 1), 0) AS TEXT), CAST(h.root AS TEXT), (SELECT CASE WHEN length(g.body) >= 8 THEN substr(g.body, -8) ELSE NULL END FROM mws_gate g WHERE g.id > h.slot * 4294967296 AND g.id < (h.slot + 1) * 4294967296 ORDER BY g.id DESC LIMIT 1), h.id, CAST(h.slot AS TEXT), CAST(h.snapshot_seq AS TEXT) FROM mws_head h WHERE h.session = CAST(?1 AS INTEGER)',
+    'SELECT CAST(h.epoch AS TEXT), CAST(coalesce(g.id - h.slot * 4294967296, 0) AS TEXT), CAST(h.root AS TEXT), CASE WHEN length(g.body) >= 8 THEN substr(g.body, -8) ELSE NULL END, h.id, CAST(h.slot AS TEXT), CAST(h.snapshot_seq AS TEXT) FROM mws_head h LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id > h.slot * 4294967296 AND g2.id < (h.slot + 1) * 4294967296 ORDER BY g2.id DESC LIMIT 1) WHERE h.session = CAST(?1 AS INTEGER)',
   readLastGateSpillCheck:
     'SELECT substr(body, -8) FROM mws_spill WHERE gate = CAST(?1 AS INTEGER) AND piece < 0 ORDER BY piece DESC LIMIT 1',
   readHeadById: 'SELECT CAST(session AS TEXT) FROM mws_head WHERE id = ?1 LIMIT 1',
