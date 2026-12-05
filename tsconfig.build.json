@@ -17,6 +17,7 @@
     "src/cloudflare/Handoff.ts",
     "src/cloudflare/Limit.ts",
     "src/cloudflare/Listings.ts",
+    "src/cloudflare/Objects.ts",
     "src/cloudflare/Plans.ts",
     "src/cloudflare/Pool.ts",
     "src/cloudflare/Relay.ts",
