@@ -1051,6 +1051,58 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A streamed turn whose lease moves during its model call ends with a resumable error', async () => {
+    const movedDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-moved-'))
+    const worker = await startWorkerd(movedDir, { MODEL_DELAY_FIXED_MS: '400' })
+    try {
+      const session = 'lease-moved-mid-turn'
+      const first = await postTurn(worker.base, session, { prompt: 'before', request_id: 'lm1' })
+      Assert.equal(first.status, 200)
+
+      const turn = postTurn(worker.base, session, { prompt: 'moved mid turn', request_id: 'lm2' })
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      const taken = await fetch(worker.base + '/test/take-lease', {
+        body: JSON.stringify({ session }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.deepEqual(await taken.json(), { kind: 'leased' })
+      const moved = await turn
+
+      Assert.equal(moved.status, 200)
+      Assert.match(moved.body, /event: error\ndata: \{[^\n]*"code":"lease_moved"[^\n]*"status":409/)
+      Assert.equal(moved.body.split('"type":"queued"').length - 1, 1, moved.body)
+      const ids = [...moved.body.matchAll(/^id: (\d+)$/gm)].map((match) => Number(match[1]))
+      for (let index = 1; index < ids.length; index++)
+        Assert.ok(ids[index]! > ids[index - 1]!, 'event ids go backwards: ' + ids.join(' '))
+      const calls = async () =>
+        (
+          (await (
+            await fetch(worker.base + '/test/requests?session=' + session, { headers: authHeaders })
+          ).json()) as { requests: { messages: { content: unknown; role: string }[] }[] }
+        ).requests.filter((request) =>
+          JSON.stringify(request.messages.at(-1)?.content).includes('moved mid turn'),
+        ).length
+      Assert.equal(await calls(), 1)
+
+      const resumed = await postTurn(worker.base, session, {
+        prompt: 'moved mid turn',
+        request_id: 'lm2',
+      })
+      Assert.equal(resumed.status, 200)
+      Assert.ok(!resumed.body.includes('event: error'), resumed.body.slice(-600))
+      Assert.match(resumed.body, /"type":"result","request_id":"lm2","status":"completed"/)
+      const read = await fetch(worker.base + '/sessions/' + session + '/turns/lm2', {
+        headers: authHeaders,
+      })
+      Assert.equal(read.status, 200)
+      Assert.equal(((await read.json()) as { status: string }).status, 'completed')
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(movedDir, { force: true, recursive: true })
+    }
+  })
+
   test('Lease fencing rejects every stale RPC when two runners race', async () => {
     const fenced = (await (
       await fetch(running.base + '/test/fence', {

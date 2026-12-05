@@ -2181,7 +2181,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const runWithRetry = async (
       onPublished: (events: Contracts.LoggedEvent[], bytes: number[]) => void,
       onLive: (events: Contracts.LoggedEvent[]) => void,
-    ): Promise<{ error?: Response; report?: Contracts.TurnReport; status?: number }> => {
+    ): Promise<{
+      code?: string
+      error?: Response
+      report?: Contracts.TurnReport
+      status?: number
+    }> => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const acquired = await acquireSession({
           descriptor,
@@ -2199,8 +2204,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const bufferedEvents: Contracts.LoggedEvent[] = []
         const bufferedBytes: number[] = []
         const wasWatched = ref.watched
+        let streamed = false
 
         ref.published = (events, bytes) => {
+          streamed = true
           onPublished(events, bytes)
           if (ref.watched) {
             void stub
@@ -2222,6 +2229,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
         }
         ref.live = (events) => {
+          streamed = true
           onLive(events)
           if (ref.watched) {
             void stub
@@ -2348,12 +2356,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return { report, status: 200 }
         } catch (error) {
           await evict(key, session)
-          if (
-            attempt < 2 &&
-            (error instanceof RemoteSql.StaleLeaseError ||
-              (error instanceof Error && error.message === 'turn requires reopen'))
-          )
-            continue
+          const moved =
+            error instanceof RemoteSql.StaleLeaseError ||
+            (error instanceof Error && error.message === 'turn requires reopen')
+          if (moved && streamed)
+            return {
+              code: 'lease_moved',
+              error: json(
+                {
+                  code: 'lease_moved',
+                  error:
+                    'another runner took the session while this turn ran; submit it again with the same request_id to resume it',
+                  request_id: requestId,
+                },
+                409,
+              ),
+            }
+          if (moved && attempt < 2) continue
           throw error
         }
       }
@@ -2551,7 +2570,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (outcome.error) {
           const text = await outcome.error.text()
           await write(
-            `event: error\ndata: ${JSON.stringify({ body: text, status: outcome.error.status })}\n\n`,
+            `event: error\ndata: ${JSON.stringify({ body: text, ...(outcome.code ? { code: outcome.code } : {}), status: outcome.error.status })}\n\n`,
           )
         }
         closed = true
