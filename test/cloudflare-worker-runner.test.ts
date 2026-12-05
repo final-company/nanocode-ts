@@ -296,6 +296,27 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A workspace with only a Python service runs python3 on it', async () => {
+    const sciDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-sci-'))
+    const worker = await startWorkerd(sciDir, { MODEL_DELAY_FIXED_MS: '0', PYTHON_SCI: '1' })
+    try {
+      const session = 'python-service'
+      const ran = await postTurn(worker.base, session, {
+        prompt: 'USE_BASH python3 -c "print(1)"',
+        request_id: 'py1',
+      })
+      Assert.equal(ran.status, 200)
+      Assert.match(ran.body, /"type":"result","request_id":"py1","status":"completed"/)
+      const requests = (await (
+        await fetch(worker.base + '/test/requests?session=' + session, { headers: authHeaders })
+      ).json()) as { requests: { messages: unknown[] }[] }
+      Assert.match(JSON.stringify(requests.requests.at(-1)!.messages), /sci ran -c print\(1\)/)
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(sciDir, { force: true, recursive: true })
+    }
+  })
+
   test('A turn older than the retained window reads from the gate log after a restart', async () => {
     const oldDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-old-'))
     let worker = await startWorkerd(oldDir, { MODEL_DELAY_FIXED_MS: '0' })

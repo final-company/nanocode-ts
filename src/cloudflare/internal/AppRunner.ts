@@ -910,8 +910,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       workspace?.pythonModule && workspace.pythonModule !== false
         ? workspace.pythonModule
         : undefined
+    const sci = workspace?.pythonSci?.(env)
     const python =
-      pythonModule || workspace?.pythonUnavailable
+      pythonModule || sci || workspace?.pythonUnavailable
         ? {
             cpuMs:
               workspace?.pythonCpuMs ??
@@ -920,7 +921,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 : policy(env.PYTHON_CPU_MS, 'PYTHON_CPU_MS')),
             data: workspace?.pythonData ? () => workspace.pythonData!(env) : () => assetData(env),
             module: pythonModule,
-            ...sciOption(workspace?.pythonSci?.(env)),
+            ...sciOption(sci),
             stepsPerMs: pythonStepsPerMs,
             unavailable: workspace?.pythonUnavailable,
           }

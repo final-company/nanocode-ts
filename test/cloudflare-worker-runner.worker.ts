@@ -17,6 +17,7 @@ type Env = App.Env & {
   GATE_STORE: DurableObjectNamespace<GateStore.Store>
   LOG_URL?: string
   MODEL_DELAY_FIXED_MS?: string
+  PYTHON_SCI?: string
   REMOTE_CHILDREN?: string
   SUBSCRIBED?: string
   SUBSCRIPTION_DELAY_MS?: string
@@ -93,18 +94,24 @@ async function fakeModel(
   modelSeq++
   const id = 'msg_' + modelSeq
   const useTool = !toolResult && promptText.includes('USE_TOOL')
-  const block: [unknown, unknown] = useTool
+  const bash = !toolResult && /USE_BASH (.+)$/.exec(promptText)?.[1]
+  const block: [unknown, unknown] = bash
     ? [
-        { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
-        {
-          partial_json: JSON.stringify({ key: 'alpha' }),
-          type: 'input_json_delta',
-        },
+        { id: 'toolu_' + modelSeq, input: {}, name: 'Bash', type: 'tool_use' },
+        { partial_json: JSON.stringify({ command: bash }), type: 'input_json_delta' },
       ]
-    : [
-        { text: '', type: 'text' },
-        { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
-      ]
+    : useTool
+      ? [
+          { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
+          {
+            partial_json: JSON.stringify({ key: 'alpha' }),
+            type: 'input_json_delta',
+          },
+        ]
+      : [
+          { text: '', type: 'text' },
+          { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
+        ]
 
   return sse([
     [
@@ -129,7 +136,7 @@ async function fakeModel(
     [
       'message_delta',
       {
-        delta: { stop_reason: useTool ? 'tool_use' : 'end_turn', stop_sequence: null },
+        delta: { stop_reason: useTool || bash ? 'tool_use' : 'end_turn', stop_sequence: null },
         type: 'message_delta',
         usage: { output_tokens: 4 },
       },
@@ -385,7 +392,21 @@ export const nanocode = App.create<Env>({
       },
     ],
   },
-  workspace: {},
+  workspace: {
+    pythonSci: (env) =>
+      env.PYTHON_SCI === '1'
+        ? {
+            mode: 'all',
+            run: async (request) => ({
+              files: [],
+              kind: 'exited',
+              status: 0,
+              stderr: '',
+              stdout: 'sci ran ' + request.argv.join(' ') + '\n',
+            }),
+          }
+        : undefined,
+  },
 })
 
 const gateStoreFactory = GateStore.create()

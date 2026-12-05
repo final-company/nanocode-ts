@@ -196,6 +196,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
   if (
     !options.python?.unavailable &&
     !options.python?.module &&
+    !(options.python?.sci?.run && options.python.sci.mode === 'all') &&
     !(options.webassembly ?? compiles())
   )
     for (const name of ['python', 'python3', 'pip', 'pip3', 'uv', 'uvx', 'pytest'])
