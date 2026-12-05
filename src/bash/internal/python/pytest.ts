@@ -10,6 +10,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -424,7 +425,12 @@ def _resolve_fixture(name, fixtures, scoped_cache, cleanups, mp, tmp, label, fin
 
 
 def main(args=None):
-    argv = list(sys.argv[1:] if args is None else args)
+    _cwd = os.getcwd()
+    for _p in (os.path.join(_cwd, "src"), _cwd):
+        if os.path.isdir(_p) and _p not in sys.path:
+            sys.path.insert(0, _p)
+    _addopts = shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
+    argv = _addopts + list(sys.argv[1:] if args is None else args)
     targets = []
     ctrf_path = None
     junit_path = None

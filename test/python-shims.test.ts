@@ -99,4 +99,13 @@ cd /app && pytest --junitxml=/tmp/junit.xml tests/test_calc.py && cat /tmp/junit
     assert.match(result.stdout, /classname="tests\.test_calc" name="test_param\[0\]"/)
     assert.match(result.stdout, /classname="tests\.test_calc\.TestMath" name="test_mul"/)
   })
+
+  test('pytest reads PYTEST_ADDOPTS and sitecustomize loads .pth entries', async () => {
+    const shell = await makeShell()
+    const result = await shell.exec(
+      'mkdir -p /repo/mypkg /repo/tests /usr/local/lib/python3.14/site-packages && printf "VALUE = 7\\n" > /repo/mypkg/__init__.py && printf "/repo\\n" > /usr/local/lib/python3.14/site-packages/_editable.pth && printf "import mypkg\\ndef test_val():\\n    assert mypkg.VALUE == 7\\n" > /repo/tests/test_pth.py && cd /repo && PYTEST_ADDOPTS="--junitxml=/tmp/addopts.xml" pytest tests/test_pth.py && cat /tmp/addopts.xml',
+    )
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.match(result.stdout, /classname="tests\.test_pth" name="test_val"/)
+  })
 })
