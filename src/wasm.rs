@@ -4414,7 +4414,11 @@ fn models() -> Value {
                 Model::Glm53 => "glm-5.3",
                 _ => model.as_str(),
             };
-            let window = CONTEXT_WINDOW_TOKENS.min(model.max_context_window_tokens());
+            let default_window = match model {
+                Model::Sol62 | Model::Sol | Model::Terra => 500_000,
+                _ => CONTEXT_WINDOW_TOKENS,
+            };
+            let window = default_window.min(model.max_context_window_tokens());
             entry(
                 id,
                 ModelSelection::Codex(model),

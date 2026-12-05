@@ -129,6 +129,24 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
       contractsSrc.includes('git_status?: string'),
     'AgentEnvironment/HandEnvironment git_status must propagate into ClaudeEnvironment in src/wasm.rs',
   )
+  const gatewaySrc = Fs.readFileSync(Path.join(repoRoot, 'src', 'cloudflare', 'Gateway.ts'), 'utf8')
+  assert.ok(
+    gatewaySrc.includes('x-codex-exclude|x-codex-exclude-stream-fields') &&
+      !gatewaySrc.includes('x-openai-exclude') &&
+      gatewaySrc.includes('retry-after-ms'),
+    'Cloudflare Gateway.ts must allow x-codex-exclude, x-codex-exclude-stream-fields, and retry-after-ms',
+  )
+  const transportSrc = Fs.readFileSync(Path.join(repoRoot, 'src', 'wasm', 'transport.rs'), 'utf8')
+  assert.ok(
+    transportSrc.includes('network connection lost') &&
+      transportSrc.includes('.retryable(transient)') &&
+      transportSrc.includes('.with_reconnectable(transient)'),
+    'WorkerTransport must mark transient host network/DO/container errors retryable and reconnectable',
+  )
+  assert.ok(
+    wasmSrc.includes('Model::Sol62 | Model::Sol | Model::Terra => 500_000'),
+    'WASM model catalog must expose 500_000 default context window for Sol models',
+  )
 
   return {
     invariants: [
@@ -136,6 +154,7 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
       'ServerEvents.parse handles CRLF, multi-line data, leading whitespace, chunk splits, and EOF flush',
       'Vercel plan egress maps DestinationError to 403 and NotSignedInError to 401',
       'WASM codex_harness enables per_session_prompt_cache_key and forwards git_status into ClaudeEnvironment',
+      'Cloudflare Gateway allows x-codex-exclude headers and retry-after-ms; WorkerTransport retries transient network/DO drops; Sol models expose 500k context window',
     ],
     ops,
   }

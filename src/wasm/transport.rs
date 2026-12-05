@@ -41,6 +41,32 @@ fn layer_error(value: impl std::fmt::Display) -> Error {
     Error::new(value.to_string())
 }
 
+fn is_transient_host_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("network connection lost")
+        || lower.contains("connection closed")
+        || lower.contains("no longer active")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("timed out")
+        || lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("fetch failed")
+}
+
+fn transport_layer_error(value: impl std::fmt::Display) -> Error {
+    let detail = value.to_string();
+    let transient = is_transient_host_error(&detail);
+    Error::new(detail).retryable(transient)
+}
+
+fn transport_host_error(value: impl std::fmt::Display) -> HostError {
+    let detail = value.to_string();
+    let transient = is_transient_host_error(&detail);
+    HostError::new(detail).with_reconnectable(transient)
+}
+
 fn status(value: &Value) -> Result<StatusCode, String> {
     let status = serde_json::from_value::<u16>(value["status"].clone()).map_err(text)?;
     StatusCode::from_u16(status).map_err(text)
@@ -209,12 +235,12 @@ impl Sender for WorkerTransport {
                     }
                 },
             }
-            .map_err(layer_error)?;
+            .map_err(transport_layer_error)?;
             let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
             let body = nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
                 let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.id))
                     .await
-                    .map_err(layer_error)?;
+                    .map_err(transport_layer_error)?;
                 match chunk {
                     Some(bytes) => Ok(Some((bytes, body))),
                     None => {
@@ -256,7 +282,7 @@ impl HostConnection for Socket {
                     HostError::new(closed["closed"].as_str().unwrap_or_default())
                         .with_reconnectable(true),
                 ),
-                Err(error) => Err(host_error(error)),
+                Err(error) => Err(transport_host_error(error)),
             }
         })
     }
@@ -312,7 +338,7 @@ impl HostTransport for WorkerTransport {
             let subagent = subagent().await;
             let opened = call(json!({"op": "socket_open", "provider": self.0, "headers": header_pairs(&headers).map_err(host_error)?, "origin": origin.as_deref(), "subagent": subagent}))
                 .await
-                .map_err(host_error)?;
+                .map_err(transport_host_error)?;
             let status = status(&opened).map_err(host_error)?;
             let headers = header_map(&opened).map_err(host_error)?;
             if status != StatusCode::SWITCHING_PROTOCOLS {

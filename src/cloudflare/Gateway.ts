@@ -5,11 +5,11 @@ const requestHeaders: Record<Contracts.ModelProvider, RegExp> = {
   antigravity: /^(accept|content-type|x-goog-api-client|x-goog-user-project)$/,
   claude: /^(accept|content-type|anthropic-version|anthropic-beta|x-nanocode-hedge)$/,
   codex:
-    /^(accept|content-type|openai-beta|session-id|thread-id|x-client-request-id|x-codex-beta-features|x-codex-turn-metadata|x-codex-turn-state|x-codex-window-id|x-nanocode-hedge|x-openai-exclude|x-openai-exclude-stream-fields|x-openai-internal-codex-responses-lite|x-session-affinity)$/,
+    /^(accept|content-type|openai-beta|session-id|thread-id|x-client-request-id|x-codex-beta-features|x-codex-exclude|x-codex-exclude-stream-fields|x-codex-turn-metadata|x-codex-turn-state|x-codex-window-id|x-nanocode-hedge|x-openai-internal-codex-responses-lite|x-session-affinity)$/,
 }
 
 const responseHeader =
-  /^(content-type|request-id|x-request-id|retry-after|x-should-retry|x-codex-turn-state|x-codex-websocket-max-message-bytes|x-reasoning-included|anthropic-ratelimit-[a-z0-9-]+|x-ratelimit-[a-z0-9-]+|openai-model|openai-processing-ms|cf-aig-[a-z0-9-]+)$/
+  /^(content-type|request-id|x-request-id|retry-after|retry-after-ms|x-should-retry|x-codex-turn-state|x-codex-websocket-max-message-bytes|x-reasoning-included|anthropic-ratelimit-[a-z0-9-]+|x-ratelimit-[a-z0-9-]+|openai-model|openai-processing-ms|cf-aig-[a-z0-9-]+)$/
 
 function json(value: unknown, status = 200): Response {
   return Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
