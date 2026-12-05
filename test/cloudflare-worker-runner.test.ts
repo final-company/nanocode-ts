@@ -913,6 +913,40 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A streamed warm turn whose lease another runner took is recorded on a fresh lease', async () => {
+    // This isolate keeps a warm runtime after its request ends; another runner then leases the
+    // session, so the next turn here meets a stale epoch when it writes. That turn must still
+    // be recorded and reported, not end with an error after its reply streamed and be lost.
+    const session = 'warm-lease-taken'
+    const first = await postTurn(running.base, session, { prompt: 'before', request_id: 'wl1' })
+    Assert.equal(first.status, 200)
+    Assert.ok(first.body.includes('"type":"result"'), first.body)
+
+    for (const requestId of ['wl2', 'wl3']) {
+      const taken = await fetch(running.base + '/test/take-lease', {
+        body: JSON.stringify({ session }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.deepEqual(await taken.json(), { kind: 'leased' })
+
+      const turn = await postTurn(running.base, session, {
+        prompt: 'after ' + requestId,
+        request_id: requestId,
+      })
+      Assert.equal(turn.status, 200)
+      Assert.ok(!turn.body.includes('event: error'), turn.body.slice(-600))
+      Assert.match(turn.body, /"type":"result","request_id":"[^"]+","status":"completed"/)
+
+      const read = await fetch(running.base + '/sessions/' + session + '/turns/' + requestId, {
+        headers: authHeaders,
+      })
+      const report = (await read.json()) as { ok?: unknown; status?: string }
+      Assert.equal(read.status, 200, JSON.stringify(report))
+      Assert.ok(report.status === 'completed' || report.ok !== undefined, JSON.stringify(report))
+    }
+  })
+
   test('Lease fencing rejects every stale RPC when two runners race', async () => {
     const fenced = (await (
       await fetch(running.base + '/test/fence', {

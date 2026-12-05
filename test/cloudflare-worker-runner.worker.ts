@@ -588,6 +588,13 @@ export default {
       return Response.json(result)
     }
 
+    if (url.pathname === '/test/take-lease' && request.method === 'POST') {
+      // Another runner (a second isolate or the object's alarm) leasing the session.
+      const body = (await request.json()) as { session: string }
+      const begun = await stubFor(env, body.session).begin({ scope: 'owner' })
+      return Response.json({ kind: begun.kind })
+    }
+
     if (url.pathname === '/test/fence' && request.method === 'POST') {
       const body = (await request.json()) as { session: string }
       const stub = stubFor(env, body.session)
