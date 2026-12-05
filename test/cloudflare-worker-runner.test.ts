@@ -420,6 +420,10 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         !bodies.some((text) => text.includes('third turn')),
         'the cancelled queued turn ran',
       )
+      const inspect = (await (
+        await fetch(slow.base + '/test/inspect?session=' + session, { headers: authHeaders })
+      ).json()) as { tables: Record<string, number> }
+      Assert.equal(inspect.tables.pending_turns ?? 0, 0, 'a turn stayed in pending_turns')
     } finally {
       await stopWorkerd(slow)
       Fs.rmSync(queueDir, { force: true, recursive: true })

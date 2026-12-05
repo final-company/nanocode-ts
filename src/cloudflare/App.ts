@@ -954,6 +954,13 @@ export function compose<E extends Env>(
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       this.cancelled.delete(request.request_id)
+      // A cancelled turn never runs again, so it leaves the queue too: one cancelled while queued
+      // wrote no gate that would clear its row.
+      if (this.tables.has('pending_turns'))
+        this.ctx.storage.sql.exec(
+          'DELETE FROM pending_turns WHERE request_id = ?',
+          request.request_id,
+        )
       return { kind: 'cleared' }
     }
 
