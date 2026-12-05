@@ -125,7 +125,6 @@ function writeCapnp(
       '  modules = [' + modules.join(', ') + '],',
       '  compatibilityDate = "2026-10-16",',
       '  bindings = [',
-      '    (name = "SELF", service = "main"),',
       '    (name = "SESSIONS", durableObjectNamespace = ' + JSON.stringify(sessionClass) + '),',
       '    (name = "GATE_STORE", durableObjectNamespace = "GateStoreObject"),',
       ...Object.entries(vars).map(
@@ -267,6 +266,55 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     } finally {
       await stopWorkerd(delayed)
       Fs.rmSync(delayDir, { force: true, recursive: true })
+    }
+  })
+
+  test('A turn whose model call the provider rejects with 400 fails after one call, streamed or not', async () => {
+    const requests = async (session: string) =>
+      (
+        (await (
+          await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+        ).json()) as { requests: unknown[] }
+      ).requests.length
+    const read = async (session: string) =>
+      (await (
+        await fetch(running.base + '/sessions/' + session + '/turns/rj1', { headers: authHeaders })
+      ).json()) as { error?: string; status?: string }
+
+    const queued = await postTurn(
+      running.base,
+      'reject-queued',
+      { prompt: 'REJECT_400 q', request_id: 'rj1' },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    let report = await read('reject-queued')
+    for (let poll = 0; poll < 100 && report.status !== 'failed'; poll++) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      report = await read('reject-queued')
+    }
+    Assert.equal(report.status, 'failed', JSON.stringify(report))
+    Assert.match(report.error ?? '', /HTTP 400/)
+
+    const streamed = await postTurn(running.base, 'reject-streamed', {
+      prompt: 'REJECT_400 s',
+      request_id: 'rj1',
+    })
+    Assert.equal(streamed.status, 200)
+    Assert.match(streamed.body, /"type":"result","request_id":"rj1","status":"failed"/)
+    Assert.equal((await read('reject-streamed')).status, 'failed')
+
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    for (const session of ['reject-queued', 'reject-streamed']) {
+      Assert.equal((await read(session)).status, 'failed')
+      const again = await postTurn(
+        running.base,
+        session,
+        { prompt: 'REJECT_400 ' + (session === 'reject-queued' ? 'q' : 's'), request_id: 'rj1' },
+        false,
+      )
+      Assert.equal(again.status, 200, again.body)
+      Assert.equal(await requests(session), 1, session + ' called the model again')
     }
   })
 

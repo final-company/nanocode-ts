@@ -91,6 +91,12 @@ async function fakeModel(
       .map((message) => (message.role === 'user' ? textOf(message.content) : ''))
       .find((value) => value.length > 0) ?? ''
 
+  if (!toolResult && promptText.includes('REJECT_400'))
+    return Response.json(
+      { error: { message: 'prompt is too long', type: 'invalid_request_error' }, type: 'error' },
+      { status: 400 },
+    )
+
   modelSeq++
   const id = 'msg_' + modelSeq
   const useTool = !toolResult && promptText.includes('USE_TOOL')
