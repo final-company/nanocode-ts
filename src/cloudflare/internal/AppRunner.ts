@@ -97,7 +97,9 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     session_id?: unknown
   }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }>
-  heartbeat?(request: { epoch: number }): Promise<Lease.Stale | { kind: 'ok' }>
+  heartbeat?(request: {
+    epoch: number
+  }): Promise<Lease.Stale | { cancelled?: string[]; kind: 'ok' }>
   markGateStoreMigrated(request: {
     epoch: number
     session_id: string
@@ -1725,12 +1727,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const recoveryMs = policy(ref.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
     const heartbeatMs = Math.max(25, Math.floor(recoveryMs / 2))
+    // A cancel for the running turn reaches this drive through the heartbeat, so the runtime's own
+    // cancel, which ends a model call still streaming, runs in the request context that drives it.
+    const cancelling = new Set<string>()
     const heartbeat = ref.stub.heartbeat
       ? setInterval(() => {
           void ref.stub
             .heartbeat?.({ epoch: ref.epoch })
-            .then((res) => {
-              if (res.kind === 'stale') ref.abort.abort(new Error('runner lease moved'))
+            .then(async (res) => {
+              if (res.kind === 'stale') {
+                ref.abort.abort(new Error('runner lease moved'))
+                return
+              }
+              const id = driveEntry.requestId
+              if (!res.cancelled?.includes(id) || cancelling.has(id)) return
+              cancelling.add(id)
+              ref.cancelled.add(id)
+              await runtime.cancel(scope, id, {})
             })
             .catch(() => undefined)
         }, heartbeatMs)
@@ -1762,6 +1775,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
         if (driven.finished) await ackFinished(ref, activeId)
+        if (driven.finished && ref.cancelled.has(activeId)) {
+          ref.cancelled.delete(activeId)
+          await ref.stub
+            .clearCancelled({ epoch: ref.epoch, request_id: activeId })
+            .catch(() => undefined)
+        }
 
         if (driven.retry) throw new Error('turn requires reopen')
         if (driven.finished) {
@@ -3335,10 +3354,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
     const key = warmKey(account, name, scope)
     const active = driving.get(key)
-    if (active && active.requestId === requestId) {
-      active.cancelled.add(requestId)
-      active.abort.abort(new Error('turn cancelled'))
-    }
     const result = await stub.cancelTurn({ request_id: requestId, scope })
     if (active && active.requestId === requestId)
       return json({ request_id: requestId, status: 'cancelling' }, 202)

@@ -1048,13 +1048,17 @@ export function compose<E extends Env>(
       return stored
     }
 
-    async heartbeat(request: { epoch: number }): Promise<Lease.Stale | { kind: 'ok' }> {
+    async heartbeat(request: {
+      epoch: number
+    }): Promise<Lease.Stale | { cancelled?: string[]; kind: 'ok' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       this.touchLease(epoch)
-      return { kind: 'ok' }
+      return this.cancelled.size > 0
+        ? { cancelled: [...this.cancelled], kind: 'ok' }
+        : { kind: 'ok' }
     }
 
     async exportGateLog(request: {

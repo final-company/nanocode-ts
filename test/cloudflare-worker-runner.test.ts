@@ -426,6 +426,75 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('Cancelling a running turn whose model stream hangs ends it cancelled', async () => {
+    const hangDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-hang-'))
+    const hung = await startWorkerd(hangDir, { RECOVERY_DELAY_MS: '1000' })
+    try {
+      const session = 'hung-cancel'
+      const requests = async () =>
+        (
+          (await (
+            await fetch(hung.base + '/test/requests?session=' + session, { headers: authHeaders })
+          ).json()) as { requests: unknown[] }
+        ).requests.length
+      const read = async (id: string) =>
+        (
+          (await (
+            await fetch(hung.base + '/sessions/' + session + '/turns/' + id, {
+              headers: authHeaders,
+            })
+          ).json()) as { status?: string }
+        ).status
+
+      const queued = await postTurn(
+        hung.base,
+        session,
+        { prompt: 'HANG_STREAM now', request_id: 'hc1' },
+        false,
+      )
+      Assert.equal(queued.status, 202, queued.body)
+      for (let poll = 0; poll < 100 && (await requests()) === 0; poll++)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      Assert.equal(await requests(), 1)
+
+      const started = performance.now()
+      const cancel = await fetch(hung.base + '/sessions/' + session + '/turns/hc1/cancel', {
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(cancel.status, 202, await cancel.text())
+      let status = await read('hc1')
+      for (let poll = 0; poll < 100 && status !== 'cancelled'; poll++) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        status = await read('hc1')
+      }
+      Assert.equal(
+        status,
+        'cancelled',
+        'the hung turn read ' +
+          status +
+          ' after ' +
+          Math.round(performance.now() - started) +
+          ' ms',
+      )
+      Assert.equal(await requests(), 1, 'the cancelled turn called the model again')
+
+      const next = await postTurn(
+        hung.base,
+        session,
+        { prompt: 'after the cancel', request_id: 'hc2' },
+        false,
+      )
+      Assert.equal(next.status, 202, next.body)
+      for (let poll = 0; poll < 100 && (await read('hc2')) !== 'completed'; poll++)
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      Assert.equal(await read('hc2'), 'completed')
+    } finally {
+      await stopWorkerd(hung)
+      Fs.rmSync(hangDir, { force: true, recursive: true })
+    }
+  })
+
   test('A reopened turn looks up the subscription while its lease is taken', async () => {
     const overlapDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-overlap-'))
     const delays = {
