@@ -57,6 +57,14 @@
       "types": "./dist/cloudflare/GateShard.d.ts",
       "default": "./dist/cloudflare/GateShard.js"
     },
+    "./cloudflare/limit": {
+      "types": "./dist/cloudflare/Limit.d.ts",
+      "default": "./dist/cloudflare/Limit.js"
+    },
+    "./cloudflare/pool": {
+      "types": "./dist/cloudflare/Pool.d.ts",
+      "default": "./dist/cloudflare/Pool.js"
+    },
     "./cloudflare/transport": {
       "types": "./dist/cloudflare/Transport.d.ts",
       "default": "./dist/cloudflare/Transport.js"
@@ -104,6 +112,10 @@
     "./machines/cloudflare": {
       "types": "./dist/machines/cloudflare/index.d.ts",
       "default": "./dist/machines/cloudflare/index.js"
+    },
+    "./machines/cloudflare/wallets": {
+      "types": "./dist/machines/cloudflare/Wallets.d.ts",
+      "default": "./dist/machines/cloudflare/Wallets.js"
     },
     "./machines/vercel": {
       "types": "./dist/machines/vercel.d.ts",
