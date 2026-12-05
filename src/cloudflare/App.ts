@@ -508,6 +508,7 @@ export function compose<E extends Env>(
     private readonly eventHub: EventHub.EventHub
     private readonly handAuthority = new Map<string, SessionDescriptor>()
     private readonly handChecks = new Map<string, { allowed: boolean; at: number }>()
+    private readonly handReplies = new Map<string, Set<(frame: string) => void>>()
     private readonly handRequested = new Map<string, number>()
     private handRequestsPruned = 0
     private readonly handSockets = new Map<WebSocket, HandExecutor>()
@@ -574,6 +575,7 @@ export function compose<E extends Env>(
       )
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
       this.restoreHands()
+      this.restoreHandRequests()
       this.restoreWatchers()
     }
 
@@ -1259,38 +1261,112 @@ export function compose<E extends Env>(
     async handRecover(request: {
       call_id?: unknown
       epoch: number
+      scope?: string | undefined
       session_id?: unknown
     }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      this.touchLease(request.epoch)
       if (
         !this.tables.has('hand_requests') ||
         typeof request.session_id !== 'string' ||
         typeof request.call_id !== 'string'
       )
         return { frame: null, kind: 'recovered' }
-      const row = this.ctx.storage.sql
-        .exec<{ hand: string; id: number; reply: string | null; runtime: string }>(
-          'SELECT hand, runtime, id, reply FROM hand_requests WHERE session_id = ? AND call_id = ? LIMIT 1',
-          request.session_id,
-          request.call_id,
-        )
-        .toArray()[0]
-      if (!row?.reply) return { frame: null, kind: 'recovered' }
-      const updates = this.tables.has('hand_updates')
-        ? this.ctx.storage.sql
-            .exec<{ frame: string }>(
-              'SELECT frame FROM hand_updates WHERE hand = ? AND runtime = ? AND id = ? ORDER BY seq',
-              row.hand,
-              row.runtime,
-              row.id,
+      const row = (
+        request.scope !== undefined
+          ? this.ctx.storage.sql.exec<{
+              deadline: number
+              hand: string
+              id: number
+              reply: string | null
+              runtime: string
+              scope: string
+            }>(
+              'SELECT hand, runtime, id, scope, deadline, reply FROM hand_requests WHERE scope = ? AND session_id = ? AND call_id = ? ORDER BY deadline DESC LIMIT 1',
+              request.scope,
+              request.session_id,
+              request.call_id,
             )
-            .toArray()
-            .map((entry) => entry.frame)
-        : []
-      return { frame: Replies.complete(row.reply, updates), kind: 'recovered' }
+          : this.ctx.storage.sql.exec<{
+              deadline: number
+              hand: string
+              id: number
+              reply: string | null
+              runtime: string
+              scope: string
+            }>(
+              'SELECT hand, runtime, id, scope, deadline, reply FROM hand_requests WHERE session_id = ? AND call_id = ? ORDER BY deadline DESC LIMIT 1',
+              request.session_id,
+              request.call_id,
+            )
+      ).toArray()[0]
+      if (!row) return { frame: null, kind: 'recovered' }
+      if (row.reply !== null) {
+        const updates = this.tables.has('hand_updates')
+          ? this.ctx.storage.sql
+              .exec<{ frame: string }>(
+                'SELECT frame FROM hand_updates WHERE hand = ? AND runtime = ? AND id = ? ORDER BY seq',
+                row.hand,
+                row.runtime,
+                row.id,
+              )
+              .toArray()
+              .map((entry) => entry.frame)
+          : []
+        return { frame: Replies.complete(row.reply, updates), kind: 'recovered' }
+      }
+      const connectedNow = this.hands.get(row.scope)?.get(row.hand)
+      if (connectedNow !== undefined && runtimeOf(connectedNow.executor.catalog) !== row.runtime)
+        return { frame: null, kind: 'recovered' }
+      const key = handRequestKey(row.hand, row.runtime, row.id)
+      const deadline = Math.max(
+        row.deadline,
+        Date.now() + policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
+      )
+      const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+      const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryMs / 2)))
+      return new Promise((resolve) => {
+        const waiters = this.handReplies.get(key) ?? new Set()
+        this.handReplies.set(key, waiters)
+        let settled = false
+        const finish = (result: Lease.Stale | { frame: string | null; kind: 'recovered' }) => {
+          if (settled) return
+          settled = true
+          clearInterval(watch)
+          waiters.delete(onReply)
+          if (waiters.size === 0 && this.handReplies.get(key) === waiters)
+            this.handReplies.delete(key)
+          resolve(result)
+        }
+        const onReply = (frame: string) => {
+          const current = Lease.current(this.metadata)
+          if (current !== request.epoch) finish({ epoch: current, kind: 'stale' })
+          else {
+            this.touchLease(request.epoch)
+            finish({ frame, kind: 'recovered' })
+          }
+        }
+        waiters.add(onReply)
+        const watch = setInterval(() => {
+          if (this.deleted) {
+            finish({ frame: null, kind: 'recovered' })
+            return
+          }
+          const current = Lease.current(this.metadata)
+          if (current !== request.epoch) {
+            finish({ epoch: current, kind: 'stale' })
+            return
+          }
+          this.touchLease(request.epoch)
+          const connected = this.hands.get(row.scope)?.get(row.hand)
+          const restarted =
+            connected !== undefined && runtimeOf(connected.executor.catalog) !== row.runtime
+          if (restarted || Date.now() > deadline) finish({ frame: null, kind: 'recovered' })
+        }, tickMs)
+      })
     }
 
     async handoffBody(_dispatch: string): Promise<Uint8Array | null> {
@@ -1650,6 +1726,9 @@ export function compose<E extends Env>(
         } catch {}
       }
       this.handSockets.clear()
+      this.handReplies.clear()
+      this.handRequested.clear()
+      this.handUpdates.clear()
       this.watchSockets.clear()
       this.hands.clear()
       this.connections.clear()
@@ -1693,8 +1772,8 @@ export function compose<E extends Env>(
       const executor = this.handSockets.get(socket)
       if (!executor) return
       const text = typeof message === 'string' ? message : decoder.decode(message)
-      executor.receive(text)
       this.recordHandReply(socket, text)
+      executor.receive(text)
     }
 
     private handLimits() {
@@ -1804,6 +1883,7 @@ export function compose<E extends Env>(
 
     private recordHandReply(socket: WebSocket, text: string): void {
       if (!this.tables.has('hand_requests')) return
+      if (!text.startsWith('{"type":"update"') && !text.includes('"type":"reply"')) return
       const attachment = socket.deserializeAttachment() as { connection?: string } | null
       const identity = attachment?.connection
         ? this.connections.get(attachment.connection)
@@ -1818,41 +1898,54 @@ export function compose<E extends Env>(
       if (typeof parsed.id !== 'number') return
       const key = handRequestKey(identity.hand, identity.runtime, parsed.id)
       if (parsed.type === 'update') {
-        const entry = this.handUpdates.get(key) ?? { bytes: 0, frames: [] }
+        const entry = this.handUpdates.get(key)
+        if (!entry) return
         const max = this.handLimits().max_frame_bytes
-        if (entry.bytes + text.length <= max) {
+        if (entry.bytes + text.length > max) {
+          this.handUpdates.delete(key)
+        } else {
           entry.bytes += text.length
           entry.frames.push(text)
-          this.handUpdates.set(key, entry)
         }
         return
       }
       if (parsed.type === 'reply') {
         const updates = this.handUpdates.get(key)?.frames ?? []
         this.handUpdates.delete(key)
-        this.ctx.storage.transactionSync(() => {
-          this.ctx.storage.sql.exec(
-            'UPDATE hand_requests SET reply = ?, replied = ? WHERE hand = ? AND runtime = ? AND id = ?',
-            text,
-            Date.now(),
-            identity.hand,
-            identity.runtime!,
-            parsed.id as number,
-          )
-          if (updates.length > 0 && text.includes('"delivered":true')) {
-            this.ensureTable('hand_updates')
-            for (let seq = 0; seq < updates.length; seq++) {
-              this.ctx.storage.sql.exec(
-                'INSERT OR REPLACE INTO hand_updates (hand, runtime, id, seq, frame) VALUES (?, ?, ?, ?, ?)',
-                identity.hand,
-                identity.runtime!,
-                parsed.id as number,
-                seq,
-                updates[seq]!,
-              )
+        if (this.handRequested.delete(key)) {
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              'UPDATE hand_requests SET reply = ?, replied = ? WHERE hand = ? AND runtime = ? AND id = ?',
+              text,
+              Date.now(),
+              identity.hand,
+              identity.runtime!,
+              parsed.id as number,
+            )
+            if (updates.length > 0 && text.includes('"delivered":true')) {
+              this.ensureTable('hand_updates')
+              for (let seq = 0; seq < updates.length; seq++) {
+                this.ctx.storage.sql.exec(
+                  'INSERT OR REPLACE INTO hand_updates (hand, runtime, id, seq, frame) VALUES (?, ?, ?, ?, ?)',
+                  identity.hand,
+                  identity.runtime!,
+                  parsed.id as number,
+                  seq,
+                  updates[seq]!,
+                )
+              }
             }
-          }
-        })
+          })
+        }
+        const completed =
+          updates.length > 0 && text.includes('"delivered":true')
+            ? Replies.complete(text, updates)
+            : text
+        const waiters = this.handReplies.get(key)
+        if (waiters) {
+          this.handReplies.delete(key)
+          for (const waiter of waiters) waiter(completed)
+        }
       }
     }
 
@@ -1973,6 +2066,7 @@ export function compose<E extends Env>(
               earlier.close(1000, 'the hand reconnected')
             } catch {}
           }
+          this.resumeHandRequests(scope, hand, resumed.executor)
           return
         }
       }
@@ -1990,12 +2084,51 @@ export function compose<E extends Env>(
       executor.socket.serializeAttachment({ connection })
       const previous = this.hands.get(scope)?.get(hand)
       this.indexHand(scope, hand, connection, executor, true)
+      this.resumeHandRequests(scope, hand, executor)
       if (previous) {
         const previousRuntime = runtimeOf(previous.executor.catalog)
         if (previousRuntime && runtimeId && previousRuntime !== runtimeId)
           previous.executor.refuse(handReplaced)
         else await previous.executor.dispose()
       }
+    }
+
+    private restoreHandRequests(): void {
+      if (!this.tables.has('hand_requests')) return
+      for (const row of this.ctx.storage.sql
+        .exec<{ deadline: number; hand: string; id: number; runtime: string }>(
+          'SELECT hand, runtime, id, deadline FROM hand_requests WHERE reply IS NULL',
+        )
+        .toArray()) {
+        const key = handRequestKey(row.hand, row.runtime, row.id)
+        this.handRequested.set(key, row.deadline)
+        this.handUpdates.set(key, { bytes: 0, frames: [] })
+      }
+    }
+
+    private resumeHandRequests(scope: string, hand: string, executor: HandExecutor): void {
+      if (!this.tables.has('hand_requests')) return
+      const runtime = runtimeOf(executor.catalog)
+      this.ctx.storage.sql.exec(
+        'DELETE FROM hand_requests WHERE scope = ? AND hand = ? AND runtime != ?',
+        scope,
+        hand,
+        runtime ?? '',
+      )
+      if (!runtime) return
+      const pending = this.ctx.storage.sql
+        .exec<{ id: number }>(
+          'SELECT id FROM hand_requests WHERE scope = ? AND hand = ? AND runtime = ? AND reply IS NULL',
+          scope,
+          hand,
+          runtime,
+        )
+        .toArray()
+        .map((row) => row.id)
+      if (!pending.length) return
+      try {
+        executor.socket.send(JSON.stringify({ pending, type: 'resume' }))
+      } catch {}
     }
 
     private restoreHands(): void {

@@ -95,6 +95,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   handRecover(request: {
     call_id?: unknown
     epoch: number
+    scope?: string | undefined
     session_id?: unknown
   }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }>
   heartbeat?(request: {
@@ -1459,15 +1460,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           const attached = ref.attachedHands.some((entry) => entry.connection === connection)
           return attached ? remoteHandExecutor(connection) : undefined
         },
-        record(connection: string, request: Contracts.RemoteRequest) {
-          void ref.stub
-            .handRecord({ connection, epoch: ref.epoch, request, scope: ref.scope })
-            .catch(() => undefined)
+        async record(connection: string, request: Contracts.RemoteRequest) {
+          const recorded = await ref.stub.handRecord({
+            connection,
+            epoch: ref.epoch,
+            request,
+            scope: ref.scope,
+          })
+          if (recorded.kind === 'stale')
+            throw new RemoteSql.StaleLeaseError({ current: recorded.epoch, epoch: ref.epoch })
         },
         async recover(request: { call_id?: unknown; session_id?: unknown }) {
           const recovered = await ref.stub.handRecover({
             call_id: request.call_id,
             epoch: ref.epoch,
+            scope: ref.scope,
             session_id: request.session_id,
           })
           if (recovered.kind === 'stale')
@@ -2271,7 +2278,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             {
               epoch: begun.epoch,
               heartbeatMs: Math.max(
-                500,
+                25,
                 Math.floor(policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS') / 2),
               ),
             },

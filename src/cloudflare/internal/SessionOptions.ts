@@ -42,7 +42,7 @@ export type Host = {
     allowed(connection: string): Promise<boolean>
     cancel(id: number): void
     executor(connection: string): HandExecutor | undefined
-    record(connection: string, request: Contracts.RemoteRequest): void
+    record(connection: string, request: Contracts.RemoteRequest): Promise<void> | void
     recover(request: { call_id?: unknown; session_id?: unknown }): Promise<{ frame: string } | null>
   }
   headed(
@@ -425,7 +425,7 @@ export function runtime<E extends App.Env>(
       execute: async (request: any, id: number) => {
         if (request.op === 'remote_recover') return host.hand.recover(request)
         if (request.op === 'remote_record') {
-          if (request.connection != null) host.hand.record(request.connection, request)
+          if (request.connection != null) await host.hand.record(request.connection, request)
           return null
         }
         const executor =

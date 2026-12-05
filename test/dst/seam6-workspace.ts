@@ -275,6 +275,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       handRecover(r: {
         call_id: string
         epoch: number
+        scope?: string
         session_id: string
       }): Promise<{ kind: string; frame?: string | null }>
       webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void>
@@ -405,6 +406,52 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       'handRecover lost reply across DO restart',
     )
     ops += 2
+
+    // Verify in-flight (unreplied) hand request across DO restart:
+    // 1) hand reconnect triggers { type: 'resume', pending: [43] }
+    // 2) handRecover awaits the delayed reply instead of returning null immediately
+    const delayedReqFrame = JSON.stringify({
+      type: 'request',
+      id: 43,
+      operation: { exec: { context: { session_id: 's-hand', call_id: 'call-delayed-' + seed } } },
+    })
+    await session.handRecord({
+      connection: listAfterRestart.hands[0]!.connection,
+      epoch,
+      request: { op: 'remote_send', frames: [delayedReqFrame] },
+      scope: 'owner',
+    })
+    // Simulate hard DO restart (e.g. workerd crash) with no reply persisted yet
+    session = new AgentDO(doState, env)
+    const delayedRecoverPromise = session.handRecover({
+      call_id: 'call-delayed-' + seed,
+      epoch,
+      scope: 'owner',
+      session_id: 's-hand',
+    })
+    await yieldTicks(2)
+    const { serverWs: s3 } = await attachHand('box-1', 'rt-1')
+    assert.ok(
+      s3.sent.some((frame) => {
+        const parsed = JSON.parse(frame) as { pending?: number[]; type?: string }
+        return parsed.type === 'resume' && parsed.pending?.includes(43)
+      }),
+      'registerHand did not send resume frame for pending hand request across DO restart',
+    )
+    const delayedReplyFrame = JSON.stringify({
+      type: 'reply',
+      id: 43,
+      delivered: true,
+      output: 'recovered-cell-yield',
+    })
+    await session.webSocketMessage(s3 as unknown as WebSocket, delayedReplyFrame)
+    const delayedRecovered = await delayedRecoverPromise
+    assert.equal(delayedRecovered.kind, 'recovered')
+    assert.ok(
+      delayedRecovered.frame && delayedRecovered.frame.includes('recovered-cell-yield'),
+      'handRecover did not await and return delayed reply across DO restart',
+    )
+    ops += 4
 
     const liveWs = doState.getWebSockets('hand')[0]!
     await session.webSocketClose(liveWs as unknown as WebSocket, Remote.handLeft, 'shutdown')
