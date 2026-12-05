@@ -499,6 +499,27 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A stored Codex turn reads back with its model', async () => {
+    const session = 'codex-report'
+    const queued = await postTurn(
+      running.base,
+      session,
+      { model: 'gpt-6.1-sol', prompt: 'hello codex', provider: 'codex', request_id: 'cx1' },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    let report: { ok?: { message?: string; model?: string }; status?: string } = {}
+    for (let poll = 0; poll < 100 && report.status !== 'completed'; poll++) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      report = (await (
+        await fetch(running.base + '/sessions/' + session + '/turns/cx1', { headers: authHeaders })
+      ).json()) as typeof report
+    }
+    Assert.equal(report.status, 'completed', JSON.stringify(report))
+    Assert.equal(report.ok?.message, 'codex reply')
+    Assert.equal(report.ok?.model, 'gpt-6.1-sol', JSON.stringify(report))
+  })
+
   test('A reopened turn looks up the subscription while its lease is taken', async () => {
     const overlapDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-overlap-'))
     const delays = {

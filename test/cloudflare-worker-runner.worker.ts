@@ -51,6 +51,48 @@ function textOf(content: unknown): string {
 
 let modelSeq = 0
 
+// A Codex (Responses API) reply: one assistant message.
+function responsesReply(model: string | undefined): Response {
+  modelSeq++
+  const id = 'resp_' + modelSeq
+  const item = {
+    content: [{ text: 'codex reply', type: 'output_text' }],
+    id: 'msg_' + modelSeq,
+    role: 'assistant',
+    status: 'completed',
+    type: 'message',
+  }
+  const events = [
+    { response: { id, status: 'in_progress' }, type: 'response.created' },
+    {
+      item: { ...item, content: [], status: 'in_progress' },
+      output_index: 0,
+      type: 'response.output_item.added',
+    },
+    {
+      content_index: 0,
+      delta: 'codex reply',
+      item_id: item.id,
+      output_index: 0,
+      type: 'response.output_text.delta',
+    },
+    { item, output_index: 0, type: 'response.output_item.done' },
+    {
+      response: {
+        id,
+        model: model ?? 'gpt-6.1-sol',
+        output: [item],
+        status: 'completed',
+        usage: { input_tokens: 8, output_tokens: 4, total_tokens: 12 },
+      },
+      type: 'response.completed',
+    },
+  ]
+  return new Response(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+    headers: { 'content-type': 'text/event-stream', 'x-request-id': 'req_' + id },
+  })
+}
+
 async function fakeModel(
   request: Request,
   env: Env,
@@ -72,6 +114,7 @@ async function fakeModel(
     messages?: { content: unknown; role: string }[]
     model?: string
   }
+  if (Array.isArray((body as { input?: unknown }).input)) return responsesReply(body.model)
   const messages = body.messages ?? []
   const list = recordedRequests.get(sessionName) ?? []
   list.push({ messages, subscription: dispatch.subscription === true })

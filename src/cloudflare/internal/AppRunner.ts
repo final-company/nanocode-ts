@@ -3162,9 +3162,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     scope: string,
     sessionId: string | undefined,
     pageSize: number,
-    report: Contracts.TurnReport,
+    turn: Contracts.TurnView,
+    env: E,
   ): Promise<Contracts.TurnReport> {
+    const report = turn.report
     if (report.status !== 'completed') return report
+    const metadata = (turn.metadata ?? {}) as { model?: unknown; provider?: unknown }
+    const provider = (
+      typeof metadata.provider === 'string' ? metadata.provider : 'claude'
+    ) as Contracts.ModelProvider
+    const submittedModel =
+      typeof metadata.model === 'string' ? metadata.model : defaultModel(env, provider)
     const usage = {
       input_tokens: 0,
       cached_input_tokens: 0,
@@ -3207,7 +3215,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return {
       ok: {
         session_id: sessionId,
-        model,
+        // A Codex turn's logged model calls carry no model (its gate log keeps only the response's
+        // id and output), so the model the turn was submitted with stands in.
+        model: model ?? submittedModel,
         message,
         usage,
       },
@@ -3236,7 +3246,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       held.ref.stub = stub
       const found = await withWarmRead(key, held.runtime, async () => {
         const turn = await held.runtime.turn(scope, requestId).catch(() => null)
-        return turn && reported(held.runtime, scope, held.sessionId, pageSize, turn.report)
+        return turn && reported(held.runtime, scope, held.sessionId, pageSize, turn, env)
       })
       if (found) return json(found)
     }
@@ -3266,7 +3276,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (found)
         found = {
           ...found,
-          report: await reported(runtime, scope, meta.session_id, pageSize, found.report),
+          report: await reported(runtime, scope, meta.session_id, pageSize, found, env),
         }
     } finally {
       await runtime.dispose().catch(() => undefined)
