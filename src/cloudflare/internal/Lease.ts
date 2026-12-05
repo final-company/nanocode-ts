@@ -10,6 +10,7 @@ export type AttachedHand = {
 
 export type BeginRequest = {
   child?: { info: string; turn: string } | undefined
+  if_idle?: boolean | undefined
   reuse_epoch?: number | undefined
   scope: string
 }

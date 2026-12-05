@@ -495,8 +495,10 @@ export function compose<E extends Env>(
     private handVersion = 0
     private inAlarm = false
     private lastActivity: number | null = null
+    private leaseActiveAt: number | null = null
     private leaseEpoch = 0
     private leaseHeartbeatAt: number | null = null
+    private readonly observesPublished: boolean
     private readonly hands = new Map<
       string,
       Map<string, { connection: string; executor: HandExecutor; ready: boolean }>
@@ -544,6 +546,7 @@ export function compose<E extends Env>(
         })
       }
       this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
+      this.observesPublished = this.published !== AgentSession.prototype.published
       this.eventHub = EventHub.create(
         () => policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
         () => policy(env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
@@ -602,6 +605,7 @@ export function compose<E extends Env>(
         }
       }
       this.leaseHeartbeatAt = null
+      this.leaseActiveAt = null
       this.inAlarm = true
       try {
         await this.recover()
@@ -669,6 +673,7 @@ export function compose<E extends Env>(
     // idle alarm instead, which costs the same one row as deleting it.
     private async releaseAlarm(): Promise<void> {
       this.leaseHeartbeatAt = null
+      this.leaseActiveAt = null
       const idleMs = this.idleMs()
       if (idleMs !== null && !this.inAlarm) {
         if (this.alarmIdle) return
@@ -689,22 +694,39 @@ export function compose<E extends Env>(
       await this.ctx.storage.setAlarm(at)
     }
 
+    private isLeaseActive(): boolean {
+      if (this.leaseActiveAt === null) return false
+      const currentEpoch = Lease.current(this.metadata)
+      if (currentEpoch <= 0 || currentEpoch !== this.leaseEpoch) return false
+      const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+      return this.leaseActiveAt + recoveryMs > Date.now()
+    }
+
     private touchLease(epoch: number): void {
+      const now = Date.now()
       this.leaseEpoch = epoch
-      this.leaseHeartbeatAt = Date.now()
+      this.leaseHeartbeatAt = now
+      this.leaseActiveAt = now
     }
 
     async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
+      if (
+        request.if_idle &&
+        (request.reuse_epoch === undefined ||
+          request.reuse_epoch !== Lease.current(this.metadata)) &&
+        this.isLeaseActive()
+      ) {
+        return { kind: 'busy' }
+      }
       const leased = this.metadata.transaction(() => {
         const currentEpoch = Lease.current(this.metadata)
-        const epoch =
+        const reused =
           request.reuse_epoch !== undefined &&
           request.reuse_epoch === currentEpoch &&
           currentEpoch > 0
-            ? currentEpoch
-            : Lease.take(this.metadata)
+        const epoch = reused ? currentEpoch : Lease.take(this.metadata)
         const sessionId = this.sessionId(request.scope)
         if (request.child) {
           this.metadata.insert('child', request.child.info)
@@ -712,10 +734,13 @@ export function compose<E extends Env>(
         }
         const notices = this.metadata.get('child_notices')
         if (notices !== undefined) this.metadata.delete('child_notices')
-        return { epoch, notices, session_id: sessionId }
+        return { epoch, notices, reused, session_id: sessionId }
       })
       this.leaseEpoch = leased.epoch
-      this.leaseHeartbeatAt = null
+      if (!leased.reused) {
+        this.leaseHeartbeatAt = null
+        this.leaseActiveAt = null
+      }
       const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
       return {
@@ -892,6 +917,7 @@ export function compose<E extends Env>(
       if (stored.kind === 'queued') {
         this.leaseEpoch = request.epoch
         this.leaseHeartbeatAt = null
+        this.leaseActiveAt = Date.now()
         await this.writeAlarm(Date.now() + request.alarm_ms)
       }
       return stored
@@ -1196,6 +1222,7 @@ export function compose<E extends Env>(
         attached_hands: this.attachedHands(request.scope),
         has_gates: this.hasRows('mws_gate'),
         has_legacy_log: this.hasRows('nanocode_log'),
+        lease_fresh: this.isLeaseActive(),
         metadata: {
           ...Lease.bound(this.metadata, request),
           ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
@@ -1293,6 +1320,13 @@ export function compose<E extends Env>(
               'DELETE FROM pending_turns WHERE request_id = ?',
               request.clear_pending_turn,
             )
+            if (!this.hasRows('pending_turns')) this.leaseActiveAt = null
+          } else if (
+            request.epoch !== undefined &&
+            request.epoch === this.leaseEpoch &&
+            this.leaseActiveAt !== null
+          ) {
+            this.leaseActiveAt = Date.now()
           }
           if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
           else if (request.alarm_ms !== undefined)
@@ -1542,7 +1576,7 @@ export function compose<E extends Env>(
     }
 
     private isWatched(): boolean {
-      return this.watchSockets.size > 0 || this.sseWatchers > 0
+      return this.observesPublished || this.watchSockets.size > 0 || this.sseWatchers > 0
     }
 
     private lived(scope: string, events: Contracts.LoggedEvent[]): void {
@@ -1961,7 +1995,8 @@ export function compose<E extends Env>(
         const response = this.eventHub.stream(
           after,
           keepalive,
-          async () => ({ events: [], has_more: false, next_cursor: after }),
+          async (cursor) =>
+            this.eventHub.recent(cursor) ?? { events: [], has_more: false, next_cursor: cursor },
           undefined,
           { live },
         )

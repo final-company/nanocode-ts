@@ -107,6 +107,7 @@ export function create(retained: () => number, retainedBytes: () => number) {
     listeners: Set<() => void>
     revision: number
     highest: number
+    trimmed: boolean
     tail: Contracts.LoggedEvent[]
     streams: Map<string, Stream>
     sizes: number[]
@@ -118,6 +119,7 @@ export function create(retained: () => number, retainedBytes: () => number) {
     listeners: new Set<() => void>(),
     revision: 0,
     highest: -1,
+    trimmed: false,
     tail: [],
     streams: new Map<string, Stream>(),
     sizes: [],
@@ -181,7 +183,7 @@ export function create(retained: () => number, retainedBytes: () => number) {
         const added = kept.map((index) => bytes[index])
         const first = stored[0].seq
         const last = stored[stored.length - 1].seq
-        if (state.highest < 0 || first === state.highest + 1) {
+        if (state.highest < 0 || first > state.highest) {
           const tail = [...state.tail, ...stored]
           const sizes = [...state.sizes, ...added]
           let total = state.bytes + added.reduce((sum, size) => sum + size, 0)
@@ -189,6 +191,7 @@ export function create(retained: () => number, retainedBytes: () => number) {
           for (let index = 0; index < start; index++) total -= sizes[index]
           const budget = state.retainedBytes()
           while (start < tail.length && total > budget) total -= sizes[start++]
+          if (start > 0) state.trimmed = true
           state.tail = tail.slice(start)
           state.sizes = sizes.slice(start)
           state.bytes = total
@@ -196,6 +199,7 @@ export function create(retained: () => number, retainedBytes: () => number) {
           state.tail = []
           state.sizes = []
           state.bytes = 0
+          state.trimmed = true
         }
         state.highest = Math.max(state.highest, last)
         state.frames = new WeakMap()
@@ -262,7 +266,8 @@ export function create(retained: () => number, retainedBytes: () => number) {
     },
 
     recent(after: number, requestId?: string): Contracts.LogPage | undefined {
-      if (!state.tail.length || after < state.tail[0].seq - 1) return undefined
+      if (!state.tail.length) return undefined
+      if (state.trimmed && after < state.tail[0].seq - 1) return undefined
       let low = 0
       let high = state.tail.length
       while (low < high) {

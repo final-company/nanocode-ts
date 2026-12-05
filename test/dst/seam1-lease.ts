@@ -570,6 +570,112 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       await appA.deleteSession(longEnv, { account: 'acct-1', name: longName })
       ops += 2
     }
+
+    // Subclass overriding published() observes events automatically (isWatched === true) and
+    // cross-isolate POST /warm + GET /turns/:id must not steal an active background turn's lease.
+    if (seed % 25 === 1) {
+      const obsName = 'obs-idle-' + seed
+      const obsKey = JSON.stringify(['acct-1', obsName])
+      const observedEvents: Array<{ seq: number; event: unknown }> = []
+      const BaseSession = appA.AgentSession as unknown as new (
+        ctx: unknown,
+        env: unknown,
+      ) => {
+        published(scope: string, events: unknown[], bytes: number[]): void
+      }
+      class ObservedAgentSession extends BaseSession {
+        override published(
+          _scope: string,
+          events: Array<{ seq: number; event: unknown }>,
+          _bytes: number[],
+        ) {
+          observedEvents.push(...events)
+        }
+      }
+      const obsDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
+      const obsEnvA = baseEnv(obsDoMap, ObservedAgentSession, { RECOVERY_DELAY_MS: '500' })
+      const obsEnvB = { ...obsEnvA, SESSIONS: obsEnvA.SESSIONS } as App.Env
+      const origHook = runtimeRegistry.faults.onBeforeTurnComplete
+      let releaseTurn!: () => void
+      const turnGate = new Promise<void>((resolve) => {
+        releaseTurn = resolve
+      })
+      let turnEntered!: () => void
+      const turnStarted = new Promise<void>((resolve) => {
+        turnEntered = resolve
+      })
+      runtimeRegistry.faults.onBeforeTurnComplete = async () => {
+        turnEntered()
+        await turnGate
+      }
+      const bgCtx = createExecutionContext(false)
+      try {
+        const reqId = 'obs-' + seed
+        const postRes = await appA.fetch(
+          new Request('https://app.local/sessions/' + obsName + '/turns', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: 'observed background turn', request_id: reqId }),
+          }),
+          obsEnvA,
+          bgCtx,
+        )
+        assert.equal(postRes.status, 202)
+        await turnStarted
+
+        const obsEntry = obsDoMap.get(obsKey)!
+        assert.ok(obsEntry, 'observed session DO must exist')
+        const epochBefore = Number(
+          obsEntry.state.storage.sql
+            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .toArray()[0]?.value ?? 0,
+        )
+
+        // Cross-isolate POST /warm and GET /turns/:id must NOT steal the active lease.
+        const warmRes = await appB.fetch(
+          new Request('https://app.local/sessions/' + obsName + '/warm', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          }),
+          obsEnvB,
+        )
+        assert.equal(warmRes.status, 204, 'warm during active turn must return 204')
+
+        const pollRes = await appB.fetch(
+          new Request('https://app.local/sessions/' + obsName + '/turns/' + reqId),
+          obsEnvB,
+        )
+        assert.equal(pollRes.status, 200)
+        const pollBody = (await pollRes.json()) as { status: string }
+        assert.equal(pollBody.status, 'queued')
+
+        const epochDuring = Number(
+          obsEntry.state.storage.sql
+            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .toArray()[0]?.value ?? 0,
+        )
+        assert.equal(
+          epochDuring,
+          epochBefore,
+          'cross-isolate warm/poll stole active lease: ' + epochBefore + ' -> ' + epochDuring,
+        )
+
+        releaseTurn()
+        await bgCtx.flush()
+        assert.ok(
+          observedEvents.length > 0,
+          'subclass overriding published() must receive delivered events before turn finishes',
+        )
+      } finally {
+        releaseTurn()
+        await bgCtx.flush()
+        runtimeRegistry.faults.onBeforeTurnComplete = origHook
+        await appA.deleteSession(obsEnvA, { account: 'acct-1', name: obsName })
+        for (const e of obsDoMap.values()) e.state.close()
+      }
+      ops += 4
+    }
     for (const e of gateMap.values()) e.state.close()
     gateState.close()
 

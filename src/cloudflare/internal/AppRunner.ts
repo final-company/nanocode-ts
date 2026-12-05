@@ -27,6 +27,7 @@ export type ReadMeta = {
   attached_hands: Lease.AttachedHand[]
   has_gates: boolean
   has_legacy_log: boolean
+  lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   migrated: boolean
   migrating: boolean
@@ -682,26 +683,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const session = acquired.session!
     const child = session.ref
     let forwarding = Promise.resolve()
-    child.published = (events, bytes) => {
-      if (child.watched)
-        void stub
-          .deliverEvents({ epoch: session.epoch, published: events, published_bytes: bytes, scope })
-          .catch(() => undefined)
-      const forwarded = childEvents(events)
-      if (forwarded.length === 0) return
-      forwarding = forwarding
-        .then(() => warm.get(rootKey)?.runtime.children.events(start.id, forwarded))
-        .then(
-          () => undefined,
-          () => undefined,
-        )
-    }
-    child.live = (events) => {
-      if (child.watched)
-        void stub
-          .deliverEvents({ epoch: session.epoch, live: events, scope })
-          .catch(() => undefined)
-    }
+    const delivery = attachEventDelivery(child, stub, scope, {
+      onPublished: (events) => {
+        const forwarded = childEvents(events)
+        if (forwarded.length === 0) return
+        forwarding = forwarding
+          .then(() => warm.get(rootKey)?.runtime.children.events(start.id, forwarded))
+          .then(
+            () => undefined,
+            () => undefined,
+          )
+      },
+    })
 
     const rejected = await session.runtime.admit(
       start.requestId,
@@ -735,6 +728,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       sessionId: session.sessionId,
     }).then(
       async (report) => {
+        await delivery.flush()
         await forwarding
         const turn = childTurn(report)
         // A root drive that was reset or cancelled still waits on this turn and keeps the request
@@ -1799,16 +1793,91 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return hands
   }
 
+  function attachEventDelivery(
+    ref: RunnerRef<E>,
+    stub: AgentSessionStub,
+    scope: string,
+    extra?: {
+      onLive?: (events: Contracts.LoggedEvent[]) => void
+      onPublished?: (events: Contracts.LoggedEvent[], bytes: number[]) => void
+    },
+  ): { flush: () => Promise<void> } {
+    const bufferedEvents: Contracts.LoggedEvent[] = []
+    const bufferedBytes: number[] = []
+    let deliverChain = Promise.resolve()
+
+    const enqueuePublished = (events: Contracts.LoggedEvent[], bytes: number[]) => {
+      deliverChain = deliverChain
+        .then(() =>
+          stub.deliverEvents({
+            epoch: ref.epoch,
+            published: events,
+            published_bytes: bytes,
+            scope,
+          }),
+        )
+        .then((res) => {
+          if (res.kind === 'delivered') ref.watched = res.watched
+        })
+        .catch(() => undefined)
+    }
+
+    ref.published = (events, bytes) => {
+      extra?.onPublished?.(events, bytes)
+      if (ref.watched) {
+        if (bufferedEvents.length > 0) {
+          const pendingEvents = bufferedEvents.splice(0)
+          const pendingBytes = bufferedBytes.splice(0)
+          enqueuePublished([...pendingEvents, ...events], [...pendingBytes, ...bytes])
+        } else {
+          enqueuePublished(events, bytes)
+        }
+      } else {
+        for (let index = 0; index < events.length; index++) {
+          bufferedEvents.push(events[index]!)
+          bufferedBytes.push(bytes[index] ?? 0)
+        }
+      }
+    }
+
+    ref.live = (events) => {
+      extra?.onLive?.(events)
+      if (ref.watched) {
+        void stub
+          .deliverEvents({ epoch: ref.epoch, live: events, scope })
+          .then((res) => {
+            if (res.kind === 'delivered') ref.watched = res.watched
+          })
+          .catch(() => undefined)
+      }
+    }
+
+    return {
+      flush: async () => {
+        if (ref.watched && bufferedEvents.length > 0) {
+          const pendingEvents = bufferedEvents.splice(0)
+          const pendingBytes = bufferedBytes.splice(0)
+          enqueuePublished(pendingEvents, pendingBytes)
+        } else {
+          bufferedEvents.length = 0
+          bufferedBytes.length = 0
+        }
+        await deliverChain
+      },
+    }
+  }
+
   async function acquireSession(acquireOptions: {
     child?: Lease.BeginRequest['child']
     descriptor: App.SessionDescriptor
     env: E
     forceBegin?: boolean | undefined
+    ifIdle?: boolean | undefined
     input: Record<string, unknown>
     key: string
     scope: string
     stub: AgentSessionStub
-  }): Promise<{ error?: Response; session?: WarmSession<E> }> {
+  }): Promise<{ busy?: boolean; error?: Response; session?: WarmSession<E> }> {
     const lockKey = acquireOptions.key
     const previous = acquiring.get(lockKey) ?? Promise.resolve()
     let release!: () => void
@@ -1831,11 +1900,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     descriptor: App.SessionDescriptor
     env: E
     forceBegin?: boolean | undefined
+    ifIdle?: boolean | undefined
     input: Record<string, unknown>
     key: string
     scope: string
     stub: AgentSessionStub
-  }): Promise<{ error?: Response; session?: WarmSession<E> }> {
+  }): Promise<{ busy?: boolean; error?: Response; session?: WarmSession<E> }> {
     const { descriptor, env, input, key, scope, stub } = acquireOptions
     while (driving.has(key)) {
       const active = driving.get(key)
@@ -1906,10 +1976,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const started = subscribing(descriptor, input, env)
     const begun = await stub.begin({
       ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
+      ...(acquireOptions.ifIdle ? { if_idle: true } : {}),
       ...(existing ? { reuse_epoch: existing.epoch } : {}),
       scope,
     })
-    if (begun.kind === 'busy') return { error: json({ error: 'session is busy' }, 409) }
+    if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
 
     const initialized = Object.keys(begun.metadata).length > 0
     const identity = JSON.stringify({
@@ -2085,6 +2156,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
     })()
 
+    const drainDelivery = attachEventDelivery(ref, stub, scope)
     if (legacy.mode !== 'gate') {
       const unfinished = await runtime.pending(scope)
       if (unfinished.length > 0 || ref.pendingSteers.length > 0) {
@@ -2102,6 +2174,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await runtime.dispose().catch(() => undefined)
           throw error
         })
+        await drainDelivery.flush()
       }
     }
 
@@ -2122,6 +2195,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await runtime.dispose().catch(() => undefined)
         throw error
       })
+      await drainDelivery.flush()
     }
 
     const nextMeta: Record<string, string> = {
@@ -2239,45 +2313,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const session = acquired.session!
         session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
         const ref = session.ref
-        const bufferedEvents: Contracts.LoggedEvent[] = []
-        const bufferedBytes: number[] = []
-        const wasWatched = ref.watched
         let streamed = false
-
-        ref.published = (events, bytes) => {
-          streamed = true
-          onPublished(events, bytes)
-          if (ref.watched) {
-            void stub
-              .deliverEvents({
-                epoch: session.epoch,
-                published: events,
-                published_bytes: bytes,
-                scope,
-              })
-              .then((res) => {
-                if (res.kind === 'delivered') ref.watched = res.watched
-              })
-              .catch(() => undefined)
-          } else {
-            for (let index = 0; index < events.length; index++) {
-              bufferedEvents.push(events[index]!)
-              bufferedBytes.push(bytes[index] ?? 0)
-            }
-          }
-        }
-        ref.live = (events) => {
-          streamed = true
-          onLive(events)
-          if (ref.watched) {
-            void stub
-              .deliverEvents({ epoch: session.epoch, live: events, scope })
-              .then((res) => {
-                if (res.kind === 'delivered') ref.watched = res.watched
-              })
-              .catch(() => undefined)
-          }
-        }
+        const delivery = attachEventDelivery(ref, stub, scope, {
+          onLive: (events) => {
+            streamed = true
+            onLive(events)
+          },
+          onPublished: (events, bytes) => {
+            streamed = true
+            onPublished(events, bytes)
+          },
+        })
 
         try {
           if (warm.get(key) !== session || !session.runtime.reusable) {
@@ -2377,17 +2423,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             sessionId: session.sessionId,
           })
 
-          if (!wasWatched && ref.watched && bufferedEvents.length > 0) {
-            void stub
-              .deliverEvents({
-                epoch: session.epoch,
-                published: bufferedEvents,
-                published_bytes: bufferedBytes,
-                scope,
-              })
-              .catch(() => undefined)
-          }
-
+          await delivery.flush()
           session.watched = ref.watched
           session.lastUsedAt = Date.now()
           if (session.runtime.memoryBytes > retireBytes) await evict(key, session)
@@ -2412,9 +2448,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
           if (moved && attempt < 2) continue
           throw error
-        } finally {
-          bufferedEvents.length = 0
-          bufferedBytes.length = 0
         }
       }
       throw new Error('worker turn retries exhausted')
@@ -2436,23 +2469,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           const session = acquired.session!
           session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
           const ref = session.ref
-          ref.published = (events, bytes) => {
-            if (ref.watched)
-              void stub
-                .deliverEvents({
-                  epoch: session.epoch,
-                  published: events,
-                  published_bytes: bytes,
-                  scope,
-                })
-                .catch(() => undefined)
-          }
-          ref.live = (events) => {
-            if (ref.watched)
-              void stub
-                .deliverEvents({ epoch: session.epoch, live: events, scope })
-                .catch(() => undefined)
-          }
+          const delivery = attachEventDelivery(ref, stub, scope)
           try {
             if (warm.get(key) !== session || !session.runtime.reusable) {
               if (attempt === 0) continue
@@ -2552,6 +2569,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 sessionId: session.sessionId,
               })
                 .then(async () => {
+                  await delivery.flush()
+                  session.watched = ref.watched
                   await stub
                     .setAlarm({ delay_ms: null, epoch: session.epoch })
                     .catch(() => undefined)
@@ -2710,6 +2729,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E,
     params: SessionParams,
     seedInput: Record<string, unknown> = {},
+    resumeOptions: { ifIdle?: boolean | undefined } = {},
   ): Promise<'busy' | 'done'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
@@ -2724,16 +2744,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const acquired = await acquireSession({
         descriptor,
         env,
-        forceBegin: true,
+        forceBegin: !resumeOptions.ifIdle,
+        ifIdle: resumeOptions.ifIdle,
         input: seedInput,
         key,
         scope,
         stub,
       })
+      if (acquired.busy) return 'busy'
       if (acquired.error || !acquired.session) return 'done'
       const session = acquired.session
+      const delivery = attachEventDelivery(session.ref, stub, scope)
       const pending = await session.runtime.pending(scope).catch(() => [])
       if (pending.length === 0 && session.ref.pendingSteers.length === 0) {
+        await delivery.flush()
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
         return 'done'
       }
@@ -2748,9 +2772,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         runtime: session.runtime,
         scope,
         sessionId: session.sessionId,
-      }).catch(async () => {
-        await evict(key)
       })
+        .then(async () => {
+          await delivery.flush()
+          session.watched = session.ref.watched
+        })
+        .catch(async () => {
+          await evict(key)
+        })
       await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
       const retireBytes = policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
       if (session.runtime.memoryBytes > retireBytes) await evict(key)
@@ -2846,13 +2875,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const meta = await stub.readOpen({ request_id: requestId, scope })
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
-      if (!driving.has(key) && !resuming.has(key)) {
+      if (!meta.lease_fresh && !driving.has(key) && !resuming.has(key)) {
         let parsedSeed: Record<string, unknown> = {}
         try {
           parsedSeed = JSON.parse(queuedTurn.input) as Record<string, unknown>
         } catch {}
-        if (ctx) ctx.waitUntil(resumeSession(env, params, parsedSeed))
-        else await resumeSession(env, params, parsedSeed)
+        if (ctx) ctx.waitUntil(resumeSession(env, params, parsedSeed, { ifIdle: true }))
+        else await resumeSession(env, params, parsedSeed, { ifIdle: true })
       }
       const updated = warm.get(key)
       if (updated?.runtime.reusable) {
@@ -2875,9 +2904,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await runtime.dispose().catch(() => undefined)
     }
     if (!found) return json({ error: 'request not found' }, 404)
-    if (unfinishedStatuses.has(found.report.status) && !driving.has(key)) {
-      if (ctx) ctx.waitUntil(resumeSession(env, params))
-      else await resumeSession(env, params)
+    if (unfinishedStatuses.has(found.report.status) && !meta.lease_fresh && !driving.has(key)) {
+      if (ctx) ctx.waitUntil(resumeSession(env, params, {}, { ifIdle: true }))
+      else await resumeSession(env, params, {}, { ifIdle: true })
       const updated = warm.get(key)
       if (updated?.runtime.reusable) {
         const refreshed = await withWarmRead(key, updated.runtime, () =>
@@ -2983,15 +3012,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (invalid) return invalid
 
     const key = warmKey(account, name, scope)
+    if (driving.has(key)) return new Response(null, { status: 204 })
     const acquired = await acquireSession({
       descriptor,
       env,
-      forceBegin: true,
+      forceBegin: false,
+      ifIdle: true,
       input,
       key,
       scope,
       stub,
     })
+    if (acquired.busy) return new Response(null, { status: 204 })
     if (acquired.error) return acquired.error
     const session = acquired.session!
     const provider = session.ref.descriptor.provider ?? 'claude'
