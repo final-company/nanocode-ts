@@ -219,6 +219,8 @@ type RunnerRef<E extends App.Env> = {
   childAlarm: boolean
   childNotices: Lease.ChildNotice[]
   childSpecs: Map<string, Contracts.ChildOpen>
+  // The turn a drive is running, so cancelling a turn queued behind it does not abort the drive.
+  current?: string | undefined
   descriptor: App.SessionDescriptor
   env: E
   epoch: number
@@ -1336,7 +1338,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const host: SessionOptions.Host = {
-      blocked: () => ref.abort.signal.aborted || ref.cancelled.size > 0,
+      blocked: () =>
+        ref.abort.signal.aborted ||
+        (ref.current === undefined ? ref.cancelled.size > 0 : ref.cancelled.has(ref.current)),
       chaos(name) {
         if (!app.chaos) return
         void ref.stub.takeCrash().then(
@@ -1607,7 +1611,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ref.handVersion = sideband.hand_version
     for (const id of sideband.cancelled) {
       ref.cancelled.add(id)
-      ref.abort.abort(new Error('turn cancelled'))
+      if (ref.current === undefined || ref.current === id)
+        ref.abort.abort(new Error('turn cancelled'))
     }
     if (sideband.pending_steers.length > 0) {
       const seen = new Set(ref.pendingSteers.map((steer) => steer.id))
@@ -1741,6 +1746,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (!next) break
         const activeId = next.report.request_id
         driveEntry.requestId = activeId
+        ref.current = activeId
         if (ref.cancelled.has(activeId)) {
           await runtime.cancel(scope, activeId, {}).catch(() => undefined)
           await ref.stub
@@ -1750,6 +1756,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           continue
         }
 
+        if (activeId !== requestId) remoteSql.commitNext({ clear_pending_turn: activeId })
         const driven = await runtime.drive(activeId)
         await settleSteering(ref)
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
@@ -1771,7 +1778,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             continue
           }
           const settled = await runtime.settle()
-          if (settled) break
+          if (settled && (await runtime.pending(scope)).length === 0) break
         }
         if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
       }
@@ -1811,6 +1818,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     } finally {
       if (heartbeat !== undefined) clearInterval(heartbeat)
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
+      ref.current = undefined
       resolveDone()
       if (warm.size > defaultMaxWarmSessions) {
         void evictOldest(
@@ -2435,6 +2443,119 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return { session }
   }
 
+  // A turn submitted while this isolate drives the session joins the running runtime's queue and
+  // is answered at once (202), instead of waiting in acquireSession for the drive to end. The
+  // running drive takes it from runtime.pending after its current turn; if that drive ends first,
+  // the turn is driven when it does, and the session object's pending_turns row and recovery alarm
+  // cover an isolate that dies before either.
+  async function queueBehindDrive(queueOptions: {
+    body: string
+    ctx: ExecutionContext
+    descriptor: App.SessionDescriptor
+    env: E
+    input: Record<string, unknown>
+    key: string
+    prompt: string
+    requestId: string
+    scope: string
+    stub: AgentSessionStub
+  }): Promise<Response | undefined> {
+    const { body, ctx, descriptor, env, input, key, prompt, requestId, scope, stub } = queueOptions
+    const active = driving.get(key)
+    const session = warm.get(key)
+    if (!active || !session || active.runtime !== session.runtime || !session.runtime.reusable)
+      return undefined
+    const prep = await withWarmRead(key, session.runtime, async () => {
+      const rejected = await session.runtime.admit(
+        requestId,
+        session.metadata.model_provider ?? null,
+        descriptor.provider ?? 'claude',
+      )
+      if (rejected === 'reserved_request_id')
+        return { response: json({ error: 'request_id prefix is reserved' }, 400) }
+      if (rejected === 'provider_changed')
+        return {
+          response: json({ error: 'session provider is immutable; create a new session' }, 409),
+        }
+      const images =
+        app.workspace === false ||
+        !Array.isArray(input.images) ||
+        input.images.length === 0 ||
+        (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+          ? []
+          : await Files.promptImages(
+              SqlFileSystem.create(session.remoteSql, { scope }),
+              input.images,
+              { root: app.workspace?.cwd ?? '/workspace' },
+            )
+      const submitted = await session.runtime.submit(scope, {
+        ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+        ...(images.length ? { images } : {}),
+        ...(Number.isSafeInteger(input.instruction_revision)
+          ? { instruction_revision: input.instruction_revision as number }
+          : {}),
+        metadata: descriptor,
+        prompt,
+        request_id: requestId,
+      })
+      if (submitted.submitted === 'too_large')
+        return {
+          response: json({ bytes: submitted.bytes, error: tooLarge, limit: submitted.limit }, 413),
+        }
+      if (submitted.submitted === 'conflict')
+        return {
+          response: json(
+            { error: 'request_id already belongs to different input or authority' },
+            409,
+          ),
+        }
+      return { submitted }
+    })
+    if (prep.response) return prep.response
+    const report = prep.submitted!.turn.report
+    if (!unfinishedStatuses.has(report.status)) return json(report, 200)
+    if (prep.submitted!.submitted === 'accepted') {
+      const queued = await stub.enqueueTurn({
+        alarm_ms: policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
+        bind: metadataBindEntries(scope, descriptor),
+        epoch: session.epoch,
+        input: body,
+        request_id: requestId,
+        scope,
+      })
+      if (queued.kind === 'stale') return undefined
+    }
+    ctx.waitUntil(
+      active.done
+        .then(async () => {
+          if (driving.has(key) || warm.get(key) !== session || !session.runtime.reusable) return
+          const turn = await session.runtime.turn(scope, requestId).catch(() => null)
+          if (!turn || !unfinishedStatuses.has(turn.report.status)) return
+          session.ref.abort = new AbortController()
+          session.ref.env = env
+          session.ref.stub = stub
+          session.ref.waitUntil = (promise) => ctx.waitUntil(promise)
+          session.remoteSql.commitNext({ clear_pending_turn: requestId })
+          await driveToCompletion({
+            activeKey: key,
+            descriptor,
+            ref: session.ref,
+            remoteSql: session.remoteSql,
+            requestId,
+            runtime: session.runtime,
+            scope,
+            sessionId: session.sessionId,
+          })
+          await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+          session.lastUsedAt = Date.now()
+        })
+        .catch(async () => {
+          await evict(key, session)
+        }),
+    )
+    return json(report, 202)
+  }
+
   async function handleTurn(
     request: Request,
     env: E,
@@ -2658,6 +2779,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     if (!streaming) {
       if (ctx) {
+        const behind = await queueBehindDrive({
+          body,
+          ctx,
+          descriptor,
+          env,
+          input,
+          key,
+          prompt,
+          requestId,
+          scope,
+          stub,
+        })
+        if (behind) return behind
         for (let attempt = 0; attempt < 2; attempt++) {
           const acquired = await acquireSession({
             descriptor,

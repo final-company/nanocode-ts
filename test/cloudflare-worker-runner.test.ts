@@ -319,6 +319,113 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A turn submitted while another runs is queued at once, and a steer reaches the running turn', async () => {
+    const queueDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-queue-'))
+    const slow = await startWorkerd(queueDir, { MODEL_DELAY_FIXED_MS: '1500' })
+    try {
+      const session = 'queue-behind'
+      const requests = async () =>
+        (
+          (await (
+            await fetch(slow.base + '/test/requests?session=' + session, { headers: authHeaders })
+          ).json()) as { requests: { messages: unknown[] }[] }
+        ).requests
+      const read = async (id: string) =>
+        (
+          (await (
+            await fetch(slow.base + '/sessions/' + session + '/turns/' + id, {
+              headers: authHeaders,
+            })
+          ).json()) as { status?: string }
+        ).status
+
+      const first = await postTurn(
+        slow.base,
+        session,
+        { prompt: 'first turn', request_id: 'qb1' },
+        false,
+      )
+      Assert.equal(first.status, 202, first.body)
+      for (let poll = 0; poll < 100 && (await requests()).length === 0; poll++)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+      let started = performance.now()
+      const second = await postTurn(
+        slow.base,
+        session,
+        { prompt: 'second turn', request_id: 'qb2' },
+        false,
+      )
+      const queuedMs = performance.now() - started
+      Assert.equal(second.status, 202, second.body)
+      Assert.match(second.body, /"status":"queued"/)
+      Assert.ok(
+        queuedMs < 700,
+        'a turn submitted during another waited ' + Math.round(queuedMs) + ' ms',
+      )
+
+      started = performance.now()
+      const again = await postTurn(
+        slow.base,
+        session,
+        { prompt: 'first turn', request_id: 'qb1' },
+        false,
+      )
+      Assert.equal(again.status, 202, again.body)
+      Assert.ok(performance.now() - started < 700, 'resubmitting the running turn waited')
+
+      started = performance.now()
+      const steer = await postTurn(
+        slow.base,
+        session,
+        { prompt: 'STEER_DURING_TURN', request_id: 'qb-steer', steer: true },
+        false,
+      )
+      Assert.equal(steer.status, 200, steer.body)
+      Assert.match(steer.body, /"status":"steered"/)
+      Assert.ok(performance.now() - started < 700, 'a steer during a turn waited')
+      const third = await postTurn(
+        slow.base,
+        session,
+        { prompt: 'third turn', request_id: 'qb3' },
+        false,
+      )
+      Assert.equal(third.status, 202, third.body)
+      const cancelled = await fetch(slow.base + '/sessions/' + session + '/turns/qb3/cancel', {
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(cancelled.status, 202, await cancelled.text())
+
+      for (
+        let poll = 0;
+        poll < 300 && ((await read('qb1')) !== 'completed' || (await read('qb2')) !== 'completed');
+        poll++
+      )
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      Assert.deepEqual(
+        [await read('qb1'), await read('qb2'), await read('qb3')],
+        ['completed', 'completed', 'cancelled'],
+      )
+      const bodies = (await requests()).map((entry) => JSON.stringify(entry.messages))
+      const steered = bodies.findIndex((text) => text.includes('STEER_DURING_TURN'))
+      const queued = bodies.findIndex((text) => text.includes('second turn'))
+      Assert.ok(steered > 0, 'no model request carried the steer: ' + bodies.length + ' requests')
+      Assert.ok(queued > 0, 'no model request carried the queued turn')
+      Assert.ok(
+        !bodies[0]!.includes('second turn'),
+        'the queued turn ran before the first finished',
+      )
+      Assert.ok(
+        !bodies.some((text) => text.includes('third turn')),
+        'the cancelled queued turn ran',
+      )
+    } finally {
+      await stopWorkerd(slow)
+      Fs.rmSync(queueDir, { force: true, recursive: true })
+    }
+  })
+
   test('A reopened turn looks up the subscription while its lease is taken', async () => {
     const overlapDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-overlap-'))
     const delays = {
