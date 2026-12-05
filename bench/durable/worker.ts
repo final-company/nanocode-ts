@@ -298,7 +298,12 @@ async function fake(request: Request, env: Env): Promise<Response> {
     const delay = Number(env.MODEL_DELAY_FIXED_MS)
     if (delay > 0) await sleep(delay)
   } else if (env.MODEL_DELAY_MS) await sleep(Math.random() * Number(env.MODEL_DELAY_MS))
-  const body = JSON.parse(raw) as { messages: { role: string; content: unknown }[]; model: string }
+  const body = JSON.parse(raw) as {
+    messages: { role: string; content: unknown }[]
+    model: string
+    tools?: { name?: string }[]
+  }
+  const codeMode = body.tools?.some((tool) => tool.name === 'exec') ?? false
   model.requests++
   model.last_messages = body.messages.length
   model.last_request_bytes = raw.length
@@ -322,10 +327,19 @@ async function fake(request: Request, env: Env): Promise<Response> {
         { type: 'text_delta', text: ('answer ' + k + ' ').padEnd(500, 'a') },
       ]
     : [
-        { type: 'tool_use', id: 'toolu_' + k + '_' + model.requests, name: 'Read', input: {} },
+        {
+          type: 'tool_use',
+          id: 'toolu_' + k + '_' + model.requests,
+          name: codeMode ? 'exec' : 'Read',
+          input: {},
+        },
         {
           type: 'input_json_delta',
-          partial_json: JSON.stringify({ file_path: '/workspace/payload.txt' }),
+          partial_json: JSON.stringify(
+            codeMode
+              ? { code: "text(await tools.Read({ file_path: '/workspace/payload.txt' }))" }
+              : { file_path: '/workspace/payload.txt' },
+          ),
         },
       ]
   if (result) model.tool_result_bytes = utf8(text(result.content))

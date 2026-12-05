@@ -31,6 +31,7 @@ const resume = flags.get('resume') !== '0'
 const kills = Number(flags.get('kills') ?? '0')
 const delay = Number(flags.get('delay') ?? '0')
 const cold = flags.get('cold') === '1'
+const orchestration = flags.get('orchestration') ?? 'direct'
 
 let storageDir = ''
 
@@ -217,7 +218,7 @@ async function turn(worker: Worker, k: number) {
   const started = performance.now()
   const response = await fetch(worker.base + '/sessions/' + session + '/turns', {
     body: JSON.stringify({
-      claude_orchestration: 'direct',
+      claude_orchestration: orchestration,
       model: 'claude-haiku-5-5',
       prompt: userText(k),
       provider: 'claude',
@@ -489,7 +490,7 @@ if (resume && storageKind === 'disk') {
   const opened = performance.now()
   const warm = await fetch(worker.base + '/sessions/' + session + '/warm', {
     body: JSON.stringify({
-      claude_orchestration: 'direct',
+      claude_orchestration: orchestration,
       model: 'claude-haiku-5-5',
       provider: 'claude',
     }),
@@ -558,7 +559,7 @@ async function killTest(first: Worker) {
   const submit = (target: number) =>
     fetch(worker.base + '/sessions/' + session + '/turns', {
       body: JSON.stringify({
-        claude_orchestration: 'direct',
+        claude_orchestration: orchestration,
         model: 'claude-haiku-5-5',
         prompt: userText(target),
         provider: 'claude',
