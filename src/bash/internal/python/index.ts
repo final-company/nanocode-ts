@@ -82,10 +82,10 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     version: '2.10.6',
   },
   {
-    aliases: ['orjson', 'statsmodels'],
+    aliases: ['orjson', 'psutil', 'rtree', 'statsmodels'],
     files: Extra.files,
     name: 'pypdfium2',
-    summary: 'Embedded pypdfium2 stub and statsmodels.stats.multitest',
+    summary: 'Embedded pypdfium2, psutil, rtree and statsmodels.stats.multitest shims',
     version: '4.30.0',
   },
 ]

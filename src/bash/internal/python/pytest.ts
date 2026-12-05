@@ -16,6 +16,7 @@ import tempfile
 import time
 import traceback
 import warnings
+import xml.etree.ElementTree as ET
 
 __version__ = "9.1.1"
 
@@ -426,6 +427,7 @@ def main(args=None):
     argv = list(sys.argv[1:] if args is None else args)
     targets = []
     ctrf_path = None
+    junit_path = None
     keyword = None
     stop_first = False
     maxfail = None
@@ -451,7 +453,13 @@ def main(args=None):
         elif a.startswith("--maxfail="):
             maxfail = int(a.split("=", 1)[1])
             i += 1
-        elif a in ("-p", "-o", "-c", "-m", "--tb", "--rootdir", "--junitxml", "-W", "--ignore") and i + 1 < len(argv):
+        elif a == "--junitxml" and i + 1 < len(argv):
+            junit_path = argv[i + 1]
+            i += 2
+        elif a.startswith("--junitxml="):
+            junit_path = a.split("=", 1)[1]
+            i += 1
+        elif a in ("-p", "-o", "-c", "-m", "--tb", "--rootdir", "-W", "--ignore") and i + 1 < len(argv):
             i += 2
         elif a in ("-x", "--exitfirst"):
             stop_first = True
@@ -469,6 +477,7 @@ def main(args=None):
             i += 1
     started = int(time.time() * 1000)
     results = []
+    junit_cases = []
     failed = 0
     passed = 0
     skipped = 0
@@ -489,22 +498,33 @@ def main(args=None):
                     fixtures[getattr(o, "_pytest_fixture_name", None) or n] = o
             scoped_cache = dict(session_cache)
             module_cleanups = []
+            try:
+                rel_mod = os.path.relpath(str(path.resolve()), os.getcwd())
+            except Exception:
+                rel_mod = path.name
+            rel_mod = rel_mod.replace("\\", "/").lstrip("./")
+            if rel_mod.endswith(".py"):
+                rel_mod = rel_mod[:-3]
+            mod_classname = ".".join(p for p in rel_mod.split("/") if p and p != "..")
             cases = []
             for name, obj in vars(mod).items():
                 if name.startswith("test_") and callable(obj):
-                    cases.append((f"{path.name}::{name}", name, obj, None))
-                elif name.startswith("Test") and inspect.isclass(obj):
-                    inst = obj()
-                    for mname in dir(inst):
-                        if mname.startswith("test_") and callable(getattr(inst, mname)):
-                            cases.append((f"{path.name}::{name}::{mname}", f"{name}::{mname}", getattr(inst, mname), inst))
-            for base_name, short_name, fn, inst in cases:
+                    cases.append((f"{path.name}::{name}", name, mod_classname, name, obj, None))
+                elif inspect.isclass(obj) and (name.startswith("Test") or any(b.__name__ == "TestCase" for b in getattr(obj, "__mro__", ()))):
+                    if obj.__module__ != mod.__name__:
+                        continue
+                    cls_name = f"{mod_classname}.{name}" if mod_classname else name
+                    for mname in sorted(dir(obj)):
+                        if mname.startswith("test_") and callable(getattr(obj, mname)):
+                            inst = obj(mname) if any(b.__name__ == "TestCase" for b in getattr(obj, "__mro__", ())) else obj()
+                            cases.append((f"{path.name}::{name}::{mname}", f"{name}::{mname}", cls_name, mname, getattr(inst, mname), inst))
+            for base_name, short_name, cls_name, raw_name, fn, inst in cases:
                 if node_filter and node_filter not in short_name and node_filter not in base_name:
                     continue
-                invocations = [({}, base_name)]
+                invocations = [({}, base_name, raw_name)]
                 for pnames, pvals, pids in getattr(fn, "_pytest_params", []):
                     next_inv = []
-                    for bound, label in invocations:
+                    for bound, label, jname in invocations:
                         for idx, raw in enumerate(pvals):
                             custom_id = None
                             if isinstance(raw, _Param):
@@ -520,15 +540,16 @@ def main(args=None):
                                 if custom_id is not None
                                 else (pids[idx] if isinstance(pids, (list, tuple)) and idx < len(pids) else idx)
                             )
-                            next_inv.append((merged, f"{label}[{tag}]"))
+                            next_inv.append((merged, f"{label}[{tag}]", f"{jname}[{tag}]"))
                     invocations = next_inv
-                for bound, label in invocations:
+                for bound, label, jname in invocations:
                     if keyword and keyword not in label:
                         continue
                     t0 = int(time.time() * 1000)
                     if getattr(fn, "_pytest_skip", None):
                         skipped += 1
                         results.append({"name": label, "status": "skipped", "duration": 0})
+                        junit_cases.append({"classname": cls_name, "name": jname, "status": "skipped", "duration": 0, "message": str(getattr(fn, "_pytest_skip", "skipped"))})
                         if not quiet:
                             print(f"SKIPPED {label}")
                         continue
@@ -538,7 +559,9 @@ def main(args=None):
                     finalizers = []
                     cap_holder = [None]
                     try:
-                        if inst is not None and hasattr(inst, "setup_method"):
+                        if inst is not None and hasattr(inst, "setUp"):
+                            inst.setUp()
+                        elif inst is not None and hasattr(inst, "setup_method"):
                             inst.setup_method(fn)
                         for uname in getattr(fn, "_pytest_usefixtures", []):
                             if uname in fixtures:
@@ -561,12 +584,16 @@ def main(args=None):
                         if xf and xf[0] and xf[2]:
                             raise Failed("XPASS(strict)")
                         passed += 1
-                        results.append({"name": label, "status": "passed", "duration": int(time.time() * 1000) - t0})
+                        _dur = int(time.time() * 1000) - t0
+                        results.append({"name": label, "status": "passed", "duration": _dur})
+                        junit_cases.append({"classname": cls_name, "name": jname, "status": "passed", "duration": _dur})
                         if not quiet:
                             print(f"PASSED {label}")
                     except Skipped as s:
                         skipped += 1
-                        results.append({"name": label, "status": "skipped", "duration": int(time.time() * 1000) - t0, "message": str(s)})
+                        _dur = int(time.time() * 1000) - t0
+                        results.append({"name": label, "status": "skipped", "duration": _dur, "message": str(s)})
+                        junit_cases.append({"classname": cls_name, "name": jname, "status": "skipped", "duration": _dur, "message": str(s)})
                         if not quiet:
                             print(f"SKIPPED {label}")
                     except Exit as ex:
@@ -578,7 +605,9 @@ def main(args=None):
                         xf = getattr(fn, "_pytest_xfail", None)
                         if xf and xf[0]:
                             skipped += 1
-                            results.append({"name": label, "status": "skipped", "duration": int(time.time() * 1000) - t0, "message": "xfail: " + str(err)})
+                            _dur = int(time.time() * 1000) - t0
+                            results.append({"name": label, "status": "skipped", "duration": _dur, "message": "xfail: " + str(err)})
+                            junit_cases.append({"classname": cls_name, "name": jname, "status": "skipped", "duration": _dur, "message": "xfail: " + str(err)})
                             if not quiet:
                                 print(f"XFAIL {label}")
                         else:
@@ -587,14 +616,22 @@ def main(args=None):
                                 call_obj = type("CallInfo", (), {"excinfo": exc_info})()
                                 hook(None, call_obj, None)
                             failed += 1
-                            results.append({"name": label, "status": "failed", "duration": int(time.time() * 1000) - t0, "message": str(err), "trace": traceback.format_exc()})
+                            _dur = int(time.time() * 1000) - t0
+                            _tb = traceback.format_exc()
+                            results.append({"name": label, "status": "failed", "duration": _dur, "message": str(err), "trace": _tb})
+                            junit_cases.append({"classname": cls_name, "name": jname, "status": "failed", "duration": _dur, "message": str(err), "trace": _tb})
                             print(f"FAILED {label}: {err}")
                             if stop_first or (maxfail is not None and failed >= maxfail):
                                 break
                     finally:
                         if cap_holder[0] is not None:
                             cap_holder[0].close()
-                        if inst is not None and hasattr(inst, "teardown_method"):
+                        if inst is not None and hasattr(inst, "tearDown"):
+                            try:
+                                inst.tearDown()
+                            except Exception:
+                                pass
+                        elif inst is not None and hasattr(inst, "teardown_method"):
                             try:
                                 inst.teardown_method(fn)
                             except Exception:
@@ -656,6 +693,39 @@ def main(args=None):
                 fh,
                 indent=2,
             )
+    if junit_path:
+        jparent = os.path.dirname(junit_path)
+        if jparent:
+            os.makedirs(jparent, exist_ok=True)
+        root_el = ET.Element("testsuites")
+        suite_el = ET.SubElement(
+            root_el,
+            "testsuite",
+            {
+                "name": "pytest",
+                "errors": "0",
+                "failures": str(failed),
+                "skipped": str(skipped),
+                "tests": str(len(junit_cases)),
+                "time": f"{max(0, stopped - started) / 1000.0:.3f}",
+            },
+        )
+        for jc in junit_cases:
+            tc = ET.SubElement(
+                suite_el,
+                "testcase",
+                {
+                    "classname": jc["classname"],
+                    "name": jc["name"],
+                    "time": f"{jc['duration'] / 1000.0:.3f}",
+                },
+            )
+            if jc["status"] == "failed":
+                fel = ET.SubElement(tc, "failure", {"message": jc.get("message", "")})
+                fel.text = jc.get("trace", "")
+            elif jc["status"] == "skipped":
+                ET.SubElement(tc, "skipped", {"message": jc.get("message", "")})
+        ET.ElementTree(root_el).write(junit_path, encoding="utf-8", xml_declaration=True)
     print(f"{passed} passed, {failed} failed, {skipped} skipped")
     if exit_code is not None:
         return exit_code
