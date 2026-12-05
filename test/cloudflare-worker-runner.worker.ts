@@ -4,12 +4,14 @@ import * as Remote from '../src/Remote.ts'
 import * as App from '../src/cloudflare/App.ts'
 import * as Forward from '../src/cloudflare/Forward.ts'
 import * as GateStore from '../src/cloudflare/internal/GateStore.ts'
+import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
 import * as SessionMigration from '../src/cloudflare/internal/SessionMigration.ts'
 import * as WorkerRunner from '../src/cloudflare/internal/WorkerRunner.ts'
 
 type Env = App.Env & {
   ACCESS_TOKEN: string
+  BEGIN_DELAY_MS?: string
   CHILD_DELAY_MS?: string
   CHILD_FINAL_DELAY_MS?: string
   GATE_STORE: DurableObjectNamespace<GateStore.Store>
@@ -17,6 +19,7 @@ type Env = App.Env & {
   MODEL_DELAY_FIXED_MS?: string
   REMOTE_CHILDREN?: string
   SUBSCRIBED?: string
+  SUBSCRIPTION_DELAY_MS?: string
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -363,7 +366,10 @@ export const nanocode = App.create<Env>({
   hands: 'attached',
   payers: ['deployment', 'plan'],
   subagents: false,
-  subscription: (_account, env) => env.SUBSCRIBED === '1',
+  subscription: async (_account, env) => {
+    await sleep(Number(env.SUBSCRIPTION_DELAY_MS ?? '0'))
+    return env.SUBSCRIBED === '1'
+  },
   tools: {
     call: async () => 'file-content-ok',
     definitions: [
@@ -435,9 +441,17 @@ export class AgentSession extends BaseSession {
   private rpcBreakdown: Record<string, number> = {}
   private rpcTotal = 0
 
+  private readonly beginDelayMs: number
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     this.doState = ctx
+    this.beginDelayMs = Number(env.BEGIN_DELAY_MS ?? '0')
+  }
+
+  override async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
+    await sleep(this.beginDelayMs)
+    return super.begin(request)
   }
 
   trackRpc<T>(name: string, run: () => T): T {

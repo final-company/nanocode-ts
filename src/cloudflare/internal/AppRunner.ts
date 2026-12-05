@@ -204,6 +204,8 @@ type HeldSpare = {
   spare: Contracts.SpareSocket
 }
 
+type Subscribing = { provider: Contracts.ModelProvider; result: Promise<boolean> }
+
 type RunnerRef<E extends App.Env> = {
   abort: AbortController
   attachedHands: Lease.AttachedHand[]
@@ -972,14 +974,32 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
+  function subscribing(
+    descriptor: App.SessionDescriptor,
+    input: Record<string, unknown>,
+    env: E,
+  ): Subscribing | undefined {
+    const provider =
+      (input.provider as Contracts.ModelProvider | undefined) ?? descriptor.provider ?? 'claude'
+    const payer = (input.payer as Contracts.Payer | undefined) ?? descriptor.payer
+    if (!subscribes || payer === 'deployment' || payer === 'wallet') return undefined
+    const result = Promise.resolve(subscribes(descriptor.account_id, env, provider))
+    result.catch(() => undefined)
+    return { provider, result }
+  }
+
   async function resolveSubscription(
     descriptor: App.SessionDescriptor,
     provider: Contracts.ModelProvider,
     payer: Contracts.Payer | undefined,
     env: E,
+    started?: Subscribing,
   ): Promise<void> {
     if (!subscribes || payer === 'deployment' || payer === 'wallet') return
-    const result = await subscribes(descriptor.account_id, env, provider)
+    const result =
+      started?.provider === provider
+        ? await started.result
+        : await subscribes(descriptor.account_id, env, provider)
     if (provider === 'codex') descriptor.codex_subscription = result
     else descriptor.subscription = result
   }
@@ -1845,6 +1865,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
     }
 
+    const started = subscribing(descriptor, input, env)
     const begun = await stub.begin({
       ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
       ...(existing ? { reuse_epoch: existing.epoch } : {}),
@@ -1869,7 +1890,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     descriptor.project_instructions =
       (input.project_instructions as string | undefined) || undefined
 
-    await resolveSubscription(descriptor, descriptor.provider ?? 'claude', descriptor.payer, env)
+    await resolveSubscription(
+      descriptor,
+      descriptor.provider ?? 'claude',
+      descriptor.payer,
+      env,
+      started,
+    )
     if (descriptor.provider === 'codex')
       descriptor.subscription = descriptor.codex_subscription ?? true
     const subscribed = descriptor.subscription

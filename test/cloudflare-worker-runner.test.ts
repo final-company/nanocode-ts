@@ -269,6 +269,33 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A reopened turn looks up the subscription while its lease is taken', async () => {
+    const overlapDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-overlap-'))
+    const delays = {
+      BEGIN_DELAY_MS: '500',
+      MODEL_DELAY_FIXED_MS: '0',
+      SUBSCRIPTION_DELAY_MS: '500',
+    }
+    let worker = await startWorkerd(overlapDir, delays)
+    try {
+      const session = 'overlap'
+      const first = await postTurn(worker.base, session, { prompt: 'first', request_id: 'ov1' })
+      Assert.equal(first.status, 200)
+      await stopWorkerd(worker)
+      worker = await launchWorkerd(overlapDir, Path.join(overlapDir, 'config.capnp'))
+
+      const started = performance.now()
+      const reopened = await postTurn(worker.base, session, { prompt: 'second', request_id: 'ov2' })
+      const elapsed = performance.now() - started
+      Assert.equal(reopened.status, 200)
+      Assert.match(reopened.body, /"type":"result","request_id":"[^"]+","status":"completed"/)
+      Assert.ok(elapsed < 900, 'reopen took ' + Math.round(elapsed) + ' ms')
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(overlapDir, { force: true, recursive: true })
+    }
+  })
+
   test('A turn older than the retained window reads from the gate log after a restart', async () => {
     const oldDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-old-'))
     let worker = await startWorkerd(oldDir, { MODEL_DELAY_FIXED_MS: '0' })
