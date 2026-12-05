@@ -4,7 +4,14 @@ import * as App from '../../src/cloudflare/App.ts'
 import * as Lease from '../../src/cloudflare/internal/Lease.ts'
 import * as Remote from '../../src/Remote.ts'
 import type * as Contracts from '../../src/Contracts.ts'
-import { Rng, SimDurableObjectState, SimSqlStorage, SimWebSocket, runtimeRegistry } from './sim.ts'
+import {
+  Rng,
+  SimDurableObjectState,
+  SimSqlStorage,
+  SimWebSocket,
+  runtimeRegistry,
+  yieldTicks,
+} from './sim.ts'
 import type { SeamResult } from './seam1-lease.ts'
 
 type ModelEntry =
@@ -61,6 +68,7 @@ function makeSqlHost(
 export async function runSeam6(seed: number): Promise<SeamResult> {
   const rng = new Rng(seed)
   let ops = 0
+  let modelEntries = 0
 
   const sqlStorage = new SimSqlStorage()
   try {
@@ -219,6 +227,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       }
       ops++
     }
+    modelEntries = model.size
   } finally {
     sqlStorage.db.close()
   }
@@ -301,7 +310,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       return { clientWs, serverWs }
     }
 
-    const { clientWs: c1, serverWs: s1 } = await attachHand('box-1', 'rt-1')
+    const { serverWs: s1 } = await attachHand('box-1', 'rt-1')
     let list = await session.handList({ scope: 'owner' })
     assert.equal(list.hands.length, 1)
     const connId = list.hands[0]!.connection
@@ -328,7 +337,10 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       scope: 'owner',
     })
     assert.equal(sendRes.kind, 'result')
-    assert.ok(c1.sent.length >= 0)
+    assert.ok(
+      s1.sent.includes(reqFrame),
+      'handExecute did not forward remote_send frame to attached hand socket',
+    )
     ops += 2
 
     const staleExec = await session.handExecute({
@@ -394,22 +406,64 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
 
     const liveWs = doState.getWebSockets('hand')[0]!
     await session.webSocketClose(liveWs as unknown as WebSocket, Remote.handLeft, 'shutdown')
-    await new Promise((resolve) => setTimeout(resolve, 2))
+    await yieldTicks(5)
     const listAfterDetach = await session.handList({ scope: 'owner' })
     assert.equal(listAfterDetach.hands.length, 0, 'clean handLeft disconnect did not detach hand')
     ops++
+
+    // Verify Remote.executor rebind preserves queued frames if next.send throws mid-replay
+    const brokenS1 = new SimWebSocket()
+    const exec = Remote.accept(brokenS1 as unknown as WebSocket, {
+      max_frame_bytes: 65_536,
+      timeout_ms: 5_000,
+      resumes: true,
+    })
+    exec.receive(JSON.stringify({ type: 'catalog', tools: [] }))
+    exec.park()
+    const f1 = JSON.stringify({ type: 'ping', seq: 1 })
+    const f2 = JSON.stringify({ type: 'ping', seq: 2 })
+    await exec.execute({ op: 'remote_send', frames: [f1, f2] }, 10)
+    const flakyS2 = new SimWebSocket()
+    let flakyCount = 0
+    const origSend = flakyS2.send.bind(flakyS2)
+    flakyS2.send = (data: string | ArrayBuffer | ArrayBufferView) => {
+      flakyCount++
+      if (flakyCount === 2) throw new Error('socket dropped mid-rebind')
+      origSend(data)
+    }
+    assert.equal(
+      exec.rebind(flakyS2 as unknown as WebSocket, JSON.stringify({ type: 'catalog', tools: [] })),
+      false,
+    )
+    const healthyS3 = new SimWebSocket()
+    assert.equal(
+      exec.rebind(
+        healthyS3 as unknown as WebSocket,
+        JSON.stringify({ type: 'catalog', tools: [] }),
+      ),
+      true,
+    )
+    assert.ok(flakyS2.sent.includes(f1), 'first queued frame should have been sent on s2')
+    assert.ok(
+      healthyS3.sent.includes(f2),
+      'unflushed queued frame f2 was lost when rebind next.send threw!',
+    )
+    await exec.dispose()
+    ops += 2
   } finally {
     doState.close()
   }
 
   return {
     ops,
+    digest: 'fs=' + modelEntries + ',ops=' + ops,
     invariants: [
       'SqlFileSystem crash/reopen byte-for-byte & metadata parity vs POSIX model',
       'SqlFileSystem transient schema init failure does not permanently brick instance',
       'SqlFileSystem rename dir-over-file throws ENOTDIR',
       '/hands WebSocket park/rebind replays queued frames mid-tool-call',
       '/hands restoreHands + handRecover survives DO crash/restart cleanly',
+      'Remote.executor rebind preserves remaining queued frames if send throws',
     ],
   }
 }

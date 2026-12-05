@@ -172,9 +172,6 @@ export async function runSeam5(seed: number): Promise<SeamResult> {
   const stormFetch = async () => {
     stormRefreshes++
     await new Promise((resolve) => setImmediate(resolve))
-    if (rng.bool(0.2) && stormRefreshes === 1) {
-      return new Response('temporary 502', { status: 502 })
-    }
     stormGen++
     return Response.json({
       access_token: fakeJwt('storm-' + stormGen, 3600),
@@ -185,21 +182,40 @@ export async function runSeam5(seed: number): Promise<SeamResult> {
   const storm1 = ChatGpt.create(stormStore, { key: 'plans:storm:codex', fetch: stormFetch })
   const storm2 = ChatGpt.create(stormStore, { key: 'plans:storm:codex', fetch: stormFetch })
 
-  const results = await Promise.allSettled([
+  // 1. Same-instance 5-way 401 refresh storm MUST coalesce to exactly 1 OAuth call via singleFlight
+  await Promise.all([
     storm1.recover(1),
     storm1.recover(1),
     storm1.recover(1),
-    storm2.recover(1),
-    storm2.recover(1),
+    storm1.recover(1),
+    storm1.recover(1),
   ])
-  const succeeded = results.filter((r) => r.status === 'fulfilled')
-  if (succeeded.length === 0) {
-    await storm1.recover(1)
-  }
-  const finalCred = await storm1.credential()
-  assert.ok(finalCred.generation >= 2, 'storm failed to advance generation')
-  assert.ok((await stormStore.load('plans:storm:codex')).revision >= 2)
-  ops += 5
+  assert.equal(
+    stormRefreshes,
+    1,
+    'singleFlight failed to coalesce 5 concurrent 401 refreshes: calls=' + stormRefreshes,
+  )
+  const afterFirstStorm = await storm1.credential()
+  assert.equal(afterFirstStorm.generation, 2, 'expected exact generation 2 after first storm')
+  assert.equal((await stormStore.load('plans:storm:codex')).revision, 2)
+
+  // 2. Stale 401 rejection for already-superseded generation MUST be a no-op (0 OAuth calls)
+  await storm1.recover(1)
+  assert.equal(stormRefreshes, 1, 'stale generation rejection triggered redundant OAuth refresh')
+  assert.equal((await storm1.credential()).generation, 2)
+
+  // 3. Cross-instance concurrent race on shared store: CAS fencing converges to exact generation 3
+  await Promise.all([storm1.recover(2), storm2.recover(2)])
+  const finalCred1 = await storm1.credential()
+  const finalCred2 = await storm2.credential()
+  assert.equal(finalCred1.generation, 3, 'cross-instance CAS race failed to converge at gen 3')
+  assert.equal(finalCred2.generation, 3)
+  assert.equal((await stormStore.load('plans:storm:codex')).revision, 3)
+  assert.ok(
+    stormRefreshes >= 2 && stormRefreshes <= 3,
+    'unexpected refresh count ' + stormRefreshes,
+  )
+  ops += 8
 
   const agStoreA = Store.memory()
   const agStoreB = Store.memory()
@@ -232,6 +248,8 @@ export async function runSeam5(seed: number): Promise<SeamResult> {
   ops += 2
 
   const pvState = new SimDurableObjectState('pv-' + seed)
+  const origFetch = globalThis.fetch
+  let pvDigest = ''
   try {
     const pvEnv: PlanVaultMod.Env = { PLAN_SECRET: secret }
     let pv = new PlanVaultMod.PlanVault(pvState as unknown as DurableObjectState, pvEnv)
@@ -251,8 +269,138 @@ export async function runSeam5(seed: number): Promise<SeamResult> {
       .toArray()
     assert.ok(rawRows.length >= 1, 'PlanVault did not persist sign-in state to SQLite')
     assert.match(rawRows[0]!.payload, /^v1./, 'PlanVault stored unsealed payload!')
-    ops += 3
+
+    // Seed a Vault-sealed Codex credential into PlanVault SQLite to exercise REAL PlanVault CAS & 401 refresh
+    const codexKey = 'plans:owner:codex'
+    const sealCodex = (gen: number, tok: string, refTok: string) =>
+      vault.seal(
+        JSON.stringify({
+          credential: {
+            access_token: tok,
+            refresh_token: refTok,
+            account_id: 'pv-acct',
+            expires_at: now + 3_600_000,
+            generation: gen,
+            fedramp: false,
+          },
+        }),
+        { context: codexKey },
+      )
+    const tokV1 = fakeJwt('pv-v1-' + seed, 3600)
+    pvState.sqlStorage.exec(
+      'INSERT OR REPLACE INTO plan_records (key, revision, payload) VALUES (?, ?, ?)',
+      codexKey,
+      1,
+      await sealCodex(1, tokV1, 'pv-ref-1'),
+    )
+    const inj1 = await pv.inject('codex')
+    assert.equal(inj1.generation, '1')
+    assert.equal(inj1.headers.authorization, 'Bearer ' + tokV1)
+
+    // CAS test A: competing revision bump (gen 1 -> gen 2) mid-refresh MUST fence stale PlanVault.compareAndSwap
+    const winnerTokV2 = fakeJwt('pv-winner-v2-' + seed, 3600)
+    const staleTokV2 = fakeJwt('pv-stale-v2-' + seed, 3600)
+    let pvFetchMode: 'cas-newer-gen' | 'cas-same-gen' | 'storm' = 'cas-newer-gen'
+    let pvRefreshCalls = 0
+    globalThis.fetch = (async () => {
+      pvRefreshCalls++
+      await new Promise((resolve) => setImmediate(resolve))
+      if (pvFetchMode === 'cas-newer-gen') {
+        // Competing writer commits revision=2, generation=2 while pv.rejected(1) is in flight
+        pvState.sqlStorage.exec(
+          'UPDATE plan_records SET revision = ?, payload = ? WHERE key = ?',
+          2,
+          await sealCodex(2, winnerTokV2, 'pv-ref-winner-2'),
+          codexKey,
+        )
+        return Response.json({
+          access_token: staleTokV2,
+          refresh_token: 'pv-ref-stale-2',
+          expires_in: 3600,
+        })
+      }
+      if (pvFetchMode === 'cas-same-gen') {
+        // Competing writer bumps revision=2 -> 3 with SAME generation=2; stale CAS must fail with ContendedError
+        pvState.sqlStorage.exec(
+          'UPDATE plan_records SET revision = ?, payload = ? WHERE key = ?',
+          3,
+          await sealCodex(2, winnerTokV2, 'pv-ref-winner-2b'),
+          codexKey,
+        )
+        return Response.json({
+          access_token: fakeJwt('pv-should-not-commit-' + seed, 3600),
+          refresh_token: 'pv-ref-nope',
+          expires_in: 3600,
+        })
+      }
+      return Response.json({
+        access_token: fakeJwt('pv-storm-v3-' + seed, 3600),
+        refresh_token: 'pv-ref-3',
+        expires_in: 3600,
+      })
+    }) as typeof fetch
+
+    await pv.rejected('codex', { generation: '1' })
+    const afterCasA = await pv.inject('codex')
+    assert.equal(
+      afterCasA.headers.authorization,
+      'Bearer ' + winnerTokV2,
+      'PlanVault CAS failed: stale writer overwrote competing revision!',
+    )
+    assert.equal(afterCasA.generation, '2')
+    const rowAfterCasA = pvState.sqlStorage
+      .exec<{ revision: number; payload: string }>(
+        'SELECT revision, payload FROM plan_records WHERE key = ?',
+        codexKey,
+      )
+      .toArray()[0]!
+    assert.equal(rowAfterCasA.revision, 2, 'PlanVault CAS mutated revision despite conflict')
+    assert.match(rowAfterCasA.payload, /^v1\./)
+
+    // CAS test B: competing revision bump with same generation MUST reject with ContendedError
+    pvFetchMode = 'cas-same-gen'
+    await assert.rejects(
+      pv.rejected('codex', { generation: '2' }),
+      /contended/i,
+      'PlanVault CAS silently committed despite revision conflict!',
+    )
+    const afterCasB = await pv.inject('codex')
+    assert.equal(afterCasB.headers.authorization, 'Bearer ' + winnerTokV2)
+    assert.equal(afterCasB.generation, '2')
+
+    // Concurrent 5-way 401 refresh storm THROUGH PlanVault: exactly 1 refresh, exact generation 3
+    pvFetchMode = 'storm'
+    pvRefreshCalls = 0
+    await Promise.all([
+      pv.rejected('codex', { generation: '2' }),
+      pv.rejected('codex', { generation: '2' }),
+      pv.rejected('codex', { generation: '2' }),
+      pv.rejected('codex', { generation: '2' }),
+      pv.rejected('codex', { generation: '2' }),
+    ])
+    assert.equal(
+      pvRefreshCalls,
+      1,
+      'PlanVault concurrent 401 refresh storm failed to coalesce via singleFlight: calls=' +
+        pvRefreshCalls,
+    )
+    const afterPvStorm = await pv.inject('codex')
+    assert.equal(afterPvStorm.generation, '3')
+    // Stale generation rejection after commit MUST perform 0 refreshes
+    await pv.rejected('codex', { generation: '2' })
+    assert.equal(pvRefreshCalls, 1, 'PlanVault stale generation triggered redundant refresh')
+    const rowAfterStorm = pvState.sqlStorage
+      .exec<{ revision: number; payload: string }>(
+        'SELECT revision, payload FROM plan_records WHERE key = ?',
+        codexKey,
+      )
+      .toArray()[0]!
+    assert.equal(rowAfterStorm.revision, 4)
+    assert.match(rowAfterStorm.payload, /^v1\./)
+    pvDigest = 'pvRev=' + rowAfterStorm.revision + ',stormCalls=' + stormRefreshes
+    ops += 12
   } finally {
+    globalThis.fetch = origFetch
     pvState.close()
   }
 
@@ -262,11 +410,12 @@ export async function runSeam5(seed: number): Promise<SeamResult> {
 
   return {
     ops,
+    digest: pvDigest,
     invariants: [
       'strict multi-tenant singleFlight isolation across Claude, ChatGPT, and Antigravity',
       'corrupted/extra-segment/wrong-IV/wrong-context vault envelopes fail closed with InvalidEnvelopeError',
-      'CAS race & concurrent 401 refresh storm monotonicity',
-      'PlanVault DO restart persistence with sealed v1 envelopes only',
+      'exact singleFlight coalescing (1 refresh per storm) and stale-generation fencing',
+      'PlanVault SQLite CAS fencing against competing writers + restart persistence with sealed v1 envelopes',
     ],
   }
 }

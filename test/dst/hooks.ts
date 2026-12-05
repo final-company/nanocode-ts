@@ -110,7 +110,7 @@ export function getContainer(namespace, name) {
   const wasmStubSource = `export default { __simWasm: true }`
 
   const simAgentRuntimeSource = `
-import { runtimeRegistry } from '${simPath}'
+import { runtimeRegistry, yieldTicks } from '${simPath}'
 
 export function encodeError(error) {
   return { message: error instanceof Error ? error.message : String(error) }
@@ -136,6 +136,7 @@ export async function instantiate(_wasm, sql, options = {}) {
   }
   runtimeRegistry.instances.set(id, inst)
   runtimeRegistry.totalCreated++
+  if (inst.readOnly) runtimeRegistry.readOnlyOpens++
 
   let rtOptions = {}
   let cfg = {}
@@ -319,9 +320,9 @@ export async function instantiate(_wasm, sql, options = {}) {
       if (inst.activeDrives > 1) runtimeRegistry.concurrentDrives++
       try {
         if (runtimeRegistry.faults.driveYieldMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, runtimeRegistry.faults.driveYieldMs))
+          await yieldTicks(3)
         } else {
-          await new Promise((resolve) => setImmediate(resolve))
+          await yieldTicks(1)
         }
         checkLive()
         if (runtimeRegistry.faults.onDriveStep) {
@@ -400,9 +401,7 @@ export async function instantiate(_wasm, sql, options = {}) {
       checkLive()
       inst.activeReads++
       try {
-        if (runtimeRegistry.faults.driveYieldMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, runtimeRegistry.faults.driveYieldMs))
-        }
+        await yieldTicks(runtimeRegistry.faults.driveYieldMs > 0 ? 3 : 1)
         checkLive()
         return await loadTurn(scope, requestId)
       } finally {
@@ -413,9 +412,7 @@ export async function instantiate(_wasm, sql, options = {}) {
       checkLive()
       inst.activeReads++
       try {
-        if (runtimeRegistry.faults.driveYieldMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, runtimeRegistry.faults.driveYieldMs))
-        }
+        await yieldTicks(runtimeRegistry.faults.driveYieldMs > 0 ? 3 : 1)
         checkLive()
         try {
           const [rows] = await sql.transaction(
@@ -462,9 +459,7 @@ export async function instantiate(_wasm, sql, options = {}) {
       checkLive()
       inst.activeReads++
       try {
-        if (runtimeRegistry.faults.driveYieldMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, runtimeRegistry.faults.driveYieldMs))
-        }
+        await yieldTicks(runtimeRegistry.faults.driveYieldMs > 0 ? 3 : 1)
         checkLive()
         return { answer: 'side-ok' }
       } finally {
@@ -474,11 +469,25 @@ export async function instantiate(_wasm, sql, options = {}) {
     subagents: {
       async agents() {
         checkLive()
-        return []
+        inst.activeReads++
+        try {
+          await yieldTicks(runtimeRegistry.faults.driveYieldMs > 0 ? 3 : 1)
+          checkLive()
+          return []
+        } finally {
+          inst.activeReads--
+        }
       },
       async agentsPage() {
         checkLive()
-        return { agents: [], next_after_agent_id: null }
+        inst.activeReads++
+        try {
+          await yieldTicks(runtimeRegistry.faults.driveYieldMs > 0 ? 3 : 1)
+          checkLive()
+          return { agents: [], next_after_agent_id: null }
+        } finally {
+          inst.activeReads--
+        }
       },
       async sendUserMessage() {
         checkLive()

@@ -347,6 +347,7 @@ export async function runSeam3(seed: number): Promise<SeamResult> {
 
   return {
     ops,
+    digest: 'egress-ok:' + ops + ':' + runtimeRegistry.totalCreated,
     invariants: [
       'Forward streamed POST body works without duplex TypeError',
       '0 leaked upstream Response.body streams on inject failure, 401 retry, or 302 guard',

@@ -3016,10 +3016,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return json({ error: 'after must be a nonnegative integer' }, 400)
         if (held && held.runtime.reusable)
           return json(
-            await held.runtime.subagents.agentsPage({
-              ...(afterId === undefined ? {} : { after_agent_id: afterId }),
-              limit: pageLimit,
-            }),
+            await withWarmRead(key, held.runtime, () =>
+              held.runtime.subagents.agentsPage({
+                ...(afterId === undefined ? {} : { after_agent_id: afterId }),
+                limit: pageLimit,
+              }),
+            ),
           )
         const meta = await stub.readMeta({ scope })
         if (!meta.has_gates && !meta.has_legacy_log)
@@ -3038,7 +3040,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
 
       if (held && held.runtime.reusable) {
-        const agents = await held.runtime.subagents.agents()
+        const agents = await withWarmRead(key, held.runtime, () => held.runtime.subagents.agents())
         if (id === undefined) return json({ agents })
         const found = agents.find((entry) => entry.agent_id === id)
         return found ? json(found) : json({ error: 'subagent not found' }, 404)
@@ -3080,34 +3082,37 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return json({ events: [], has_more: false, next_cursor: after })
       const runtime = reusable ? reusable.runtime : await openReadOnlyRuntime(meta!, env, params)
       const dispose = runtime !== reusable?.runtime
-      try {
-        const members = new Set<number>([id])
-        const matched: Contracts.LoggedEvent[] = []
-        let cursor = after
-        let hasMore = false
-        for (let scanned = 0; scanned < subagentScanPages; scanned++) {
-          const page = await runtime.page(scope, cursor, maxPage)
-          for (const event of page.events) {
-            const updated = Subagents.update(event)
-            if (updated && Subagents.belongs(updated, { members, subtree })) {
-              matched.push(event)
-              if (matched.length >= limit) {
-                cursor = event.seq
-                hasMore = true
-                break
+      const scan = async (): Promise<Response> => {
+        try {
+          const members = new Set<number>([id])
+          const matched: Contracts.LoggedEvent[] = []
+          let cursor = after
+          let hasMore = false
+          for (let scanned = 0; scanned < subagentScanPages; scanned++) {
+            const page = await runtime.page(scope, cursor, maxPage)
+            for (const event of page.events) {
+              const updated = Subagents.update(event)
+              if (updated && Subagents.belongs(updated, { members, subtree })) {
+                matched.push(event)
+                if (matched.length >= limit) {
+                  cursor = event.seq
+                  hasMore = true
+                  break
+                }
               }
+              cursor = event.seq
             }
-            cursor = event.seq
+            if (matched.length >= limit || !page.has_more) {
+              hasMore = matched.length >= limit || page.has_more
+              break
+            }
           }
-          if (matched.length >= limit || !page.has_more) {
-            hasMore = matched.length >= limit || page.has_more
-            break
-          }
+          return json({ events: matched, has_more: hasMore, next_cursor: cursor })
+        } finally {
+          if (dispose) await runtime.dispose().catch(() => undefined)
         }
-        return json({ events: matched, has_more: hasMore, next_cursor: cursor })
-      } finally {
-        if (dispose) await runtime.dispose().catch(() => undefined)
       }
+      return dispose ? scan() : withWarmRead(key, runtime, scan)
     }
 
     if (request.method !== 'POST' || id === undefined || action === undefined)

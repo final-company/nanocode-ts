@@ -1,3 +1,5 @@
+import * as crypto from 'node:crypto'
+import { DeterministicEnv } from './sim.ts'
 import { installDstHooks } from './hooks.ts'
 
 installDstHooks()
@@ -9,11 +11,13 @@ function parseArgs(argv: readonly string[]): {
   singleSeed: number | undefined
   seam: SeamName | 'all'
   verbose: boolean
+  timing: boolean
 } {
   let seeds = 500
   let singleSeed: number | undefined
   let seam: SeamName | 'all' = 'all'
   let verbose = false
+  let timing = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -25,9 +29,11 @@ function parseArgs(argv: readonly string[]): {
       seam = argv[++i] as SeamName | 'all'
     } else if (arg === '--verbose') {
       verbose = true
+    } else if (arg === '--timing') {
+      timing = true
     }
   }
-  return { seeds, singleSeed, seam, verbose }
+  return { seeds, singleSeed, seam, verbose, timing }
 }
 
 async function main(): Promise<void> {
@@ -43,14 +49,15 @@ async function main(): Promise<void> {
 
   const seams: {
     name: SeamName
-    run: (seed: number) => Promise<{ ops: number; invariants: string[] }>
+    salt: number
+    run: (seed: number) => Promise<{ ops: number; invariants: string[]; digest?: string }>
   }[] = [
-    { name: 'lease', run: s1.runSeam1 },
-    { name: 'memory', run: s2.runSeam2 },
-    { name: 'egress', run: s3.runSeam3 },
-    { name: 'relay', run: s4.runSeam4 },
-    { name: 'planvault', run: s5.runSeam5 },
-    { name: 'workspace', run: s6.runSeam6 },
+    { name: 'lease', salt: 1, run: s1.runSeam1 },
+    { name: 'memory', salt: 2, run: s2.runSeam2 },
+    { name: 'egress', salt: 3, run: s3.runSeam3 },
+    { name: 'relay', salt: 4, run: s4.runSeam4 },
+    { name: 'planvault', salt: 5, run: s5.runSeam5 },
+    { name: 'workspace', salt: 6, run: s6.runSeam6 },
   ]
 
   const selected = args.seam === 'all' ? seams : seams.filter((entry) => entry.name === args.seam)
@@ -67,18 +74,25 @@ async function main(): Promise<void> {
   const startedAt = performance.now()
   let totalOps = 0
   let totalRuns = 0
+  const overallHash = crypto.createHash('sha256')
 
   try {
     for (const entry of selected) {
       const seamStart = performance.now()
       let seamOps = 0
       let invariants: string[] = []
+      const seamHash = crypto.createHash('sha256')
       for (const seed of seedList) {
+        const det = new DeterministicEnv(seed * 1009 + entry.salt * 31)
+        det.install()
         try {
           const result = await entry.run(seed)
           seamOps += result.ops
           totalOps += result.ops
           totalRuns++
+          seamHash.update(
+            JSON.stringify({ seed, ops: result.ops, digest: result.digest ?? '' }) + '\n',
+          )
           if (invariants.length === 0) invariants = result.invariants
         } catch (error) {
           console.error(
@@ -88,8 +102,12 @@ async function main(): Promise<void> {
           console.error('Repro: npm run dst -- --seed ' + seed + ' --seam ' + entry.name)
           process.exitCode = 1
           return
+        } finally {
+          det.restore()
         }
       }
+      const seamTrace = seamHash.digest('hex').slice(0, 12)
+      overallHash.update(entry.name + ':' + seamTrace + '\n')
       const elapsedMs = Math.round(performance.now() - seamStart)
       console.log(
         '[PASS] seam=' +
@@ -98,14 +116,15 @@ async function main(): Promise<void> {
           seedList.length +
           ' ops=' +
           seamOps +
-          ' time=' +
-          elapsedMs +
-          'ms',
+          ' trace=' +
+          seamTrace +
+          (args.timing ? ' time=' + elapsedMs + 'ms' : ''),
       )
       if (args.verbose) {
         for (const inv of invariants) console.log('       invariant: ' + inv)
       }
     }
+    const overallTrace = overallHash.digest('hex').slice(0, 12)
     const totalMs = Math.round(performance.now() - startedAt)
     console.log(
       'DST PASSED: ' +
@@ -116,9 +135,9 @@ async function main(): Promise<void> {
         totalRuns +
         ' runs, ' +
         totalOps +
-        ' ops in ' +
-        totalMs +
-        'ms',
+        ' ops trace=' +
+        overallTrace +
+        (args.timing ? ' in ' + totalMs + 'ms' : ''),
     )
   } finally {
     await s4.closeSeam4Fixture()

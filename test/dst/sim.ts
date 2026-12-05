@@ -1,3 +1,4 @@
+import * as nodeCrypto from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import type * as Contracts from '../../src/Contracts.ts'
 
@@ -52,6 +53,10 @@ export class Rng {
   }
 }
 
+export async function yieldTicks(ticks = 2): Promise<void> {
+  for (let i = 0; i < ticks; i++) await Promise.resolve()
+}
+
 export class VirtualClock {
   private current: number
   private originalNow: (() => number) | undefined
@@ -79,6 +84,118 @@ export class VirtualClock {
     if (!this.originalNow) return
     Date.now = this.originalNow
     this.originalNow = undefined
+  }
+}
+
+export class DeterministicEnv {
+  readonly clock: VirtualClock
+  readonly rng: Rng
+  private installed = false
+  private origMathRandom: (() => number) | undefined
+  private origGetRandomValues: Crypto['getRandomValues'] | undefined
+  private origRandomUUID: Crypto['randomUUID'] | undefined
+  private origSubtleDigest: SubtleCrypto['digest'] | undefined
+
+  constructor(seed: number, startMs = 1_764_800_000_000) {
+    this.clock = new VirtualClock(startMs + (seed & 0xffff) * 1000)
+    this.rng = new Rng((seed ^ 0x5f3759df) >>> 0 || 1)
+  }
+
+  install(): void {
+    if (this.installed) return
+    this.installed = true
+    this.clock.install()
+    this.origMathRandom = Math.random
+    Math.random = () => this.rng.next()
+
+    const cryptoObj = globalThis.crypto
+    if (cryptoObj) {
+      this.origGetRandomValues = cryptoObj.getRandomValues.bind(cryptoObj)
+      this.origRandomUUID = cryptoObj.randomUUID.bind(cryptoObj)
+      if (cryptoObj.subtle) {
+        this.origSubtleDigest = cryptoObj.subtle.digest.bind(cryptoObj.subtle)
+        const fallbackDigest = this.origSubtleDigest
+        Object.defineProperty(cryptoObj.subtle, 'digest', {
+          configurable: true,
+          writable: true,
+          value: (algorithm: AlgorithmIdentifier, data: BufferSource): Promise<ArrayBuffer> => {
+            const algoName = (
+              typeof algorithm === 'string' ? algorithm : algorithm.name
+            ).toLowerCase()
+            const map: Record<string, string> = {
+              'sha-1': 'sha1',
+              'sha-256': 'sha256',
+              'sha-384': 'sha384',
+              'sha-512': 'sha512',
+            }
+            const nodeAlgo = map[algoName]
+            if (!nodeAlgo) return fallbackDigest(algorithm, data)
+            const view = ArrayBuffer.isView(data)
+              ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+              : new Uint8Array(data)
+            const buf = nodeCrypto.createHash(nodeAlgo).update(view).digest()
+            const out = new Uint8Array(buf.byteLength)
+            out.set(buf)
+            return Promise.resolve(out.buffer)
+          },
+        })
+      }
+      const rng = this.rng
+      Object.defineProperty(cryptoObj, 'getRandomValues', {
+        configurable: true,
+        writable: true,
+        value: <T extends ArrayBufferView | null>(array: T): T => {
+          if (array === null) return array
+          const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength)
+          for (let i = 0; i < bytes.length; i++) bytes[i] = rng.int(0, 255)
+          return array
+        },
+      })
+      Object.defineProperty(cryptoObj, 'randomUUID', {
+        configurable: true,
+        writable: true,
+        value: (): `${string}-${string}-${string}-${string}-${string}` => {
+          const b = rng.bytes(16)
+          b[6] = (b[6]! & 0x0f) | 0x40
+          b[8] = (b[8]! & 0x3f) | 0x80
+          const hex = Array.from(b, (v) => v.toString(16).padStart(2, '0')).join('')
+          return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+        },
+      })
+    }
+  }
+
+  restore(): void {
+    if (!this.installed) return
+    this.installed = false
+    this.clock.restore()
+    if (this.origMathRandom) {
+      Math.random = this.origMathRandom
+      this.origMathRandom = undefined
+    }
+    const cryptoObj = globalThis.crypto
+    if (cryptoObj && this.origGetRandomValues && this.origRandomUUID) {
+      Object.defineProperty(cryptoObj, 'getRandomValues', {
+        configurable: true,
+        writable: true,
+        value: this.origGetRandomValues,
+      })
+      Object.defineProperty(cryptoObj, 'randomUUID', {
+        configurable: true,
+        writable: true,
+        value: this.origRandomUUID,
+      })
+      this.origGetRandomValues = undefined
+      this.origRandomUUID = undefined
+      if (cryptoObj.subtle && this.origSubtleDigest) {
+        Object.defineProperty(cryptoObj.subtle, 'digest', {
+          configurable: true,
+          writable: true,
+          value: this.origSubtleDigest,
+        })
+        this.origSubtleDigest = undefined
+      }
+    }
   }
 }
 
@@ -471,6 +588,7 @@ export class SimRuntimeRegistry {
   nextId = 1
   instances = new Map<number, SimRuntimeInstance>()
   totalCreated = 0
+  readOnlyOpens = 0
   doubleDisposes = 0
   useAfterDisposes = 0
   concurrentDrives = 0
@@ -485,8 +603,10 @@ export class SimRuntimeRegistry {
   }
 
   reset(): void {
+    this.nextId = 1
     this.instances.clear()
     this.totalCreated = 0
+    this.readOnlyOpens = 0
     this.doubleDisposes = 0
     this.useAfterDisposes = 0
     this.concurrentDrives = 0

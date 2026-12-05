@@ -8,6 +8,7 @@ import {
   VirtualClock,
   createExecutionContext,
   runtimeRegistry,
+  yieldTicks,
 } from './sim.ts'
 import type { SeamResult } from './seam1-lease.ts'
 
@@ -204,7 +205,62 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
       200,
       'subagents/:id/events crashed when held.runtime.reusable=false',
     )
-    ops += 2
+    const subPageRes = await app.fetch(
+      new Request('https://test.local/sessions/' + target + '/subagents?limit=5', {
+        method: 'GET',
+      }),
+      appEnv,
+    )
+    assert.equal(subPageRes.status, 200)
+    const subListRes = await app.fetch(
+      new Request('https://test.local/sessions/' + target + '/subagents', { method: 'GET' }),
+      appEnv,
+    )
+    assert.equal(subListRes.status, 200)
+    ops += 4
+
+    // Concurrent eviction while warm handleSubagents reads are in flight (verifies withWarmRead protection)
+    runtimeRegistry.faults.flipReusableFalseAfterDrive = false
+    runtimeRegistry.faults.driveYieldMs = 1
+    const raceSession = sessionNames[5]!
+    const warmTurn = await app.fetch(
+      new Request('https://test.local/sessions/' + raceSession + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'warm-subagent-race', request_id: 'subrace-' + seed }),
+      }),
+      appEnv,
+    )
+    assert.equal(warmTurn.status, 200)
+    // Start warm handleSubagents reads first, yield so they enter runtime methods, then evict
+    const pPage = app.fetch(
+      new Request('https://test.local/sessions/' + raceSession + '/subagents?limit=5', {
+        method: 'GET',
+      }),
+      appEnv,
+    )
+    const pList = app.fetch(
+      new Request('https://test.local/sessions/' + raceSession + '/subagents', { method: 'GET' }),
+      appEnv,
+    )
+    await Promise.all([pPage, pList])
+    // Race warm subagents/:id/events alone against eviction so withWarmRead must protect it
+    const pEvents = app.fetch(
+      new Request('https://test.local/sessions/' + raceSession + '/subagents/1/events', {
+        method: 'GET',
+      }),
+      appEnv,
+    )
+    await yieldTicks(2)
+    const pDelete = app.deleteSession(appEnv, { account: 'acct-mem', name: raceSession })
+    const raceResults = await Promise.allSettled([pEvents, pDelete])
+    for (const r of raceResults) {
+      if (r.status === 'rejected') {
+        assert.match(String(r.reason), /session deleted/)
+      }
+    }
+    runtimeRegistry.faults.driveYieldMs = 0
+    ops += 4
 
     const workerRunner = WorkerRunner.create({
       authenticate: async () => 'acct-mem',
@@ -324,6 +380,10 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
     }
 
     assert.equal(runtimeRegistry.liveCount, 0, 'leaked runtimes: ' + runtimeRegistry.liveCount)
+    assert.ok(
+      runtimeRegistry.readOnlyOpens > 0,
+      'expected openReadOnlyRuntime to be exercised in seam2',
+    )
     assert.equal(
       runtimeRegistry.doubleDisposes,
       0,
@@ -351,11 +411,13 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
 
   return {
     ops,
+    digest: 'created=' + runtimeRegistry.totalCreated + ',ro=' + runtimeRegistry.readOnlyOpens,
     invariants: [
       '0 leaked runtimes across concurrent warm/read-only/eviction paths',
       '0 use-after-dispose & 0 disposed-while-in-use under WorkerRunner sweepIdle/evictOldest',
       '0 concurrent drives on same WASM runtime',
       'non-reusable warm entry fallback on subagents/:id/events',
+      'withWarmRead protects handleSubagents list/agents/events against concurrent eviction',
     ],
   }
 }

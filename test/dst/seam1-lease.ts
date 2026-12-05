@@ -5,7 +5,7 @@ import * as Lease from '../../src/cloudflare/internal/Lease.ts'
 import * as WorkerRunner from '../../src/cloudflare/internal/WorkerRunner.ts'
 import { Rng, SimDurableObjectState, createExecutionContext, runtimeRegistry } from './sim.ts'
 
-export type SeamResult = { ops: number; invariants: string[] }
+export type SeamResult = { ops: number; invariants: string[]; digest?: string }
 
 function baseEnv(
   doMap: Map<string, { state: SimDurableObjectState; instance: unknown }>,
@@ -89,6 +89,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
   const doKey = JSON.stringify(['acct-1', sessionName])
   const committedIds: string[] = []
   let maxEpochSeen = 0
+  let alarmRacesVerified = 0
 
   const getStub = () =>
     (envA.SESSIONS as unknown as { idFromName(n: string): unknown; get(id: unknown): App.Env }).get(
@@ -103,15 +104,18 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
     const turnCount = rng.int(4, 8)
     for (let i = 0; i < turnCount; i++) {
       const reqId = 'req-' + seed + '-' + i
-      const mode = rng.pick([
-        'sync-202',
-        'sync-202-stale',
-        'sync-no-ctx',
-        'reopen-retry',
-        'file-race',
-        'alarm-race',
-        'do-restart',
-      ])
+      const mode =
+        i === 0
+          ? 'alarm-race'
+          : rng.pick([
+              'sync-202',
+              'sync-202-stale',
+              'sync-no-ctx',
+              'reopen-retry',
+              'file-race',
+              'alarm-race',
+              'do-restart',
+            ])
       ops++
 
       if (mode === 'sync-202') {
@@ -134,8 +138,8 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         const stub = getStub()
         const bumped = await stub.begin({ scope: 'owner' })
         assert.equal(bumped.kind, 'leased')
-        assert.ok(bumped.epoch >= maxEpochSeen, 'lease epoch regressed')
-        maxEpochSeen = Math.max(maxEpochSeen, bumped.epoch)
+        assert.ok(bumped.epoch > maxEpochSeen, 'fresh begin() must strictly advance lease epoch')
+        maxEpochSeen = bumped.epoch
 
         const staleTx = await stub.sqlTransaction({
           access: 'write',
@@ -198,11 +202,34 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         committedIds.push(reqId)
       } else if (mode === 'alarm-race') {
         const stub = getStub()
+        const readEpoch = (): number => {
+          const entry = doMap.get(doKey)
+          if (!entry) return 0
+          try {
+            const row = entry.state.sqlStorage
+              .exec<{ value: string }>("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+              .toArray()[0]
+            return row ? Number(row.value) : 0
+          } catch {
+            return 0
+          }
+        }
+        let epochBeforeAlarm = 0
+        let epochAfterAlarm = 0
+        let staleRejections = 0
+        const origSqlTx = stub.sqlTransaction.bind(stub)
+        stub.sqlTransaction = async (txReq: Lease.transaction.Request) => {
+          const out = await origSqlTx(txReq)
+          if (out.kind === 'stale') staleRejections++
+          return out
+        }
         let alarmFired = false
         runtimeRegistry.faults.onBeforeTurnComplete = async () => {
           if (!alarmFired) {
             alarmFired = true
+            epochBeforeAlarm = readEpoch()
             await stub.alarm()
+            epochAfterAlarm = readEpoch()
           }
         }
         try {
@@ -213,8 +240,23 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
           })
           const res = await appB.fetch(req, envB)
           assert.equal(res.status, 200, 'alarm-raced turn should recover via retry')
+          assert.equal(alarmFired, true, 'alarm-race hook did not fire')
+          assert.ok(
+            epochAfterAlarm > epochBeforeAlarm,
+            'alarm() failed to fence lease epoch: before=' +
+              epochBeforeAlarm +
+              ' after=' +
+              epochAfterAlarm,
+          )
+          assert.ok(
+            staleRejections >= 1,
+            'raced runner was not fenced with StaleLeaseError after alarm() took lease!',
+          )
+          maxEpochSeen = Math.max(maxEpochSeen, epochAfterAlarm)
+          alarmRacesVerified++
           committedIds.push(reqId)
         } finally {
+          stub.sqlTransaction = origSqlTx
           runtimeRegistry.faults.onBeforeTurnComplete = undefined
         }
       } else if (mode === 'do-restart') {
@@ -270,6 +312,48 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       assert.equal(body.status, 'completed', 'turn ' + id + ' status=' + body.status)
       ops++
     }
+
+    // Exact-once completion ledger invariant: zero split-brain duplicate completions in SQLite
+    assert.ok(alarmRacesVerified >= 1, 'expected at least one verified alarm lease-epoch race')
+    const sql = doMap.get(doKey)!.state.sqlStorage
+    for (const id of committedIds) {
+      const gateCompletes = sql
+        .exec<{ payload: string }>('SELECT payload FROM mws_gate WHERE request_id = ?', id)
+        .toArray()
+        .filter((r) => r.payload.includes('"kind":"complete"'))
+      assert.equal(
+        gateCompletes.length,
+        1,
+        'split-brain mws_gate completion count for ' + id + ': ' + gateCompletes.length,
+      )
+      const eventCompletes = sql
+        .exec<{ event: string }>('SELECT event FROM dst_events WHERE request_id = ?', id)
+        .toArray()
+        .filter((r) => r.event.includes('"type":"turn.completed"'))
+      assert.equal(
+        eventCompletes.length,
+        1,
+        'split-brain dst_events completion count for ' + id + ': ' + eventCompletes.length,
+      )
+    }
+    // 4f824fc serves finished GET /turns/:id from savedTurnReport without opening a runtime;
+    // exercise a cold subagents read so openReadOnlyRuntime + dispose are always verified.
+    const coldSubagentsRes = await appA.fetch(
+      new Request('https://test.local/sessions/' + sessionName + '/subagents', {
+        method: 'GET',
+      }),
+      envA,
+    )
+    assert.equal(
+      coldSubagentsRes.status,
+      200,
+      'cold subagents read failed: ' + coldSubagentsRes.status,
+    )
+    ops++
+    assert.ok(
+      runtimeRegistry.readOnlyOpens > 0,
+      'expected openReadOnlyRuntime to be exercised during post-restart reads',
+    )
 
     const gateState = new SimDurableObjectState('gate-' + seed)
     const { GateStore: GateDO } = GateStore.create()
@@ -360,8 +444,18 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
 
   return {
     ops,
+    digest:
+      'turns=' +
+      committedIds.length +
+      ',alarmRaces=' +
+      alarmRacesVerified +
+      ',maxEpoch=' +
+      maxEpochSeen +
+      ',ro=' +
+      runtimeRegistry.readOnlyOpens,
     invariants: [
       'strict lease epoch monotonicity & stale-write rejection',
+      'alarm() lease-epoch fencing & exact-once completion ledger (zero split-brain writes)',
       'non-streaming 202 StaleLeaseError recovery & driven.retry reopen',
       'exact crash/restart/alarm durability parity',
       'zero leaked runtimes, zero concurrent drives, zero use-after-dispose',
