@@ -33,7 +33,6 @@ export type ReadMeta = {
   pending_turns: Lease.PendingTurn[]
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
-  report?: string | undefined
   recorded: boolean
   session_date: string | undefined
   session_id: string | undefined
@@ -51,12 +50,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }>
   childPending(): Promise<ChildPending | null>
   leaseHeld(request: { epoch: number }): Promise<{ held: boolean }>
-  saveTurnReport(request: {
-    epoch: number
-    report: string
-    request_id: string
-    scope: string
-  }): Promise<Lease.Stale | { kind: 'saved' }>
   clearCancelled(request: {
     epoch: number
     request_id: string
@@ -1418,24 +1411,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await ref.stub.ackSteers({ epoch: ref.epoch, ids: [...ids] }).catch(() => undefined)
   }
 
-  async function saveReport(
-    ref: RunnerRef<E>,
-    runtime: AgentRuntime.AgentRuntime,
-    scope: string,
-    requestId: string,
-  ): Promise<void> {
-    const found = await runtime.turn(scope, requestId).catch(() => null)
-    if (!found || unfinishedStatuses.has(found.report.status)) return
-    await ref.stub
-      .saveTurnReport({
-        epoch: ref.epoch,
-        report: JSON.stringify(found.report),
-        request_id: requestId,
-        scope,
-      })
-      .catch(() => undefined)
-  }
-
   async function ackFinished(ref: RunnerRef<E>, requestId: string): Promise<void> {
     const ids = ref.steerAcks.get(requestId)
     if (!ids) return
@@ -1548,7 +1523,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (driven.finished) await ackFinished(ref, activeId)
 
         if (driven.retry) throw new Error('turn requires reopen')
-        if (driven.finished) await saveReport(ref, runtime, scope, activeId)
         if (driven.finished) {
           if (ref.pendingSteers.length > 0) {
             const followups = ref.pendingSteers.splice(0)
@@ -1584,10 +1558,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             for (;;) {
               const driven = await runtime.drive(steer.request_id)
               if (driven.retry) throw new Error('turn requires reopen')
-              if (driven.finished) {
-                await saveReport(ref, runtime, scope, steer.request_id)
-                break
-              }
+              if (driven.finished) break
               if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
             }
           }
@@ -2700,6 +2671,65 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
+  async function reported(
+    runtime: AgentRuntime.AgentRuntime,
+    scope: string,
+    sessionId: string | undefined,
+    pageSize: number,
+    report: Contracts.TurnReport,
+  ): Promise<Contracts.TurnReport> {
+    if (report.status !== 'completed') return report
+    const usage = {
+      input_tokens: 0,
+      cached_input_tokens: 0,
+      cache_write_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_output_tokens: 0,
+      total_tokens: 0,
+    }
+    let message: string | undefined
+    let model: unknown
+    let after = 0
+    for (;;) {
+      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
+      for (const logged of page.events) {
+        const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
+        const payload = (inner?.payload ?? {}) as Record<string, unknown>
+        if (inner?.type === 'assistant.message' && typeof payload.text === 'string')
+          message = payload.text
+        else if (inner?.type === 'model.call.completed') {
+          model = payload.model
+          const called = (payload.usage ?? {}) as {
+            input_tokens?: number
+            input_tokens_details?: { cache_write_tokens?: number; cached_tokens?: number }
+            output_tokens?: number
+            output_tokens_details?: { reasoning_tokens?: number }
+            total_tokens?: number
+          }
+          usage.input_tokens += called.input_tokens ?? 0
+          usage.cached_input_tokens += called.input_tokens_details?.cached_tokens ?? 0
+          usage.cache_write_input_tokens += called.input_tokens_details?.cache_write_tokens ?? 0
+          usage.output_tokens += called.output_tokens ?? 0
+          usage.reasoning_output_tokens += called.output_tokens_details?.reasoning_tokens ?? 0
+          usage.total_tokens += called.total_tokens ?? 0
+        }
+      }
+      if (!page.has_more || page.next_cursor <= after) break
+      after = page.next_cursor
+    }
+    if (message === undefined) return report
+    return {
+      ok: {
+        session_id: sessionId,
+        model,
+        message,
+        usage,
+      },
+      request_id: report.request_id,
+      status: report.status,
+    }
+  }
+
   async function handleReadTurn(
     requestId: string,
     env: E,
@@ -2708,29 +2738,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): Promise<Response> {
     const { account, name, scope, stub } = params
     const key = warmKey(account, name, scope)
-    const complete = (report: Contracts.TurnReport) =>
-      unfinishedStatuses.has(report.status) || 'ok' in report || 'error' in report
-    let summary: Contracts.TurnReport | undefined
+    const pageSize = policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
     const active = driving.get(key)
     if (active) {
       const found = await active.runtime.turn(scope, requestId).catch(() => null)
-      if (!found) return json({ error: 'request not found' }, 404)
-      if (complete(found.report)) return json(found.report)
-      summary = found.report
+      return found ? json(found.report) : json({ error: 'request not found' }, 404)
     }
     const held = warm.get(key)
-    if (!summary && held && held.runtime.reusable) {
+    if (held && held.runtime.reusable) {
       held.ref.env = env
       held.ref.stub = stub
-      const found = await withWarmRead(key, held.runtime, () =>
-        held.runtime.turn(scope, requestId).catch(() => null),
-      )
-      if (found && complete(found.report)) return json(found.report)
-      if (found) summary = found.report
+      const found = await withWarmRead(key, held.runtime, async () => {
+        const turn = await held.runtime.turn(scope, requestId).catch(() => null)
+        return turn && reported(held.runtime, scope, held.sessionId, pageSize, turn.report)
+      })
+      if (found) return json(found)
     }
     const meta = await stub.readOpen({ request_id: requestId, scope })
-    if (meta.report !== undefined) return json(JSON.parse(meta.report) as Contracts.TurnReport)
-    if (summary) return json(summary)
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
       if (!driving.has(key) && !resuming.has(key)) {
@@ -2753,6 +2777,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let found: Awaited<ReturnType<typeof runtime.turn>>
     try {
       found = await runtime.turn(scope, requestId)
+      if (found)
+        found = {
+          ...found,
+          report: await reported(runtime, scope, meta.session_id, pageSize, found.report),
+        }
     } finally {
       await runtime.dispose().catch(() => undefined)
     }

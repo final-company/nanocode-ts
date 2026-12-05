@@ -289,12 +289,6 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         Assert.equal(res.status, 200)
         Assert.ok(!res.body.includes('event: error'), res.body)
       }
-      const dropped = await fetch(worker.base + '/test/exec', {
-        body: JSON.stringify({ session, statements: [['DELETE FROM turn_reports']] }),
-        headers: authHeaders,
-        method: 'POST',
-      })
-      Assert.equal(dropped.status, 200, await dropped.text())
       const warmOld = await read('old1')
       const warmNew = await read('old18')
       Assert.equal(warmOld.status, 200)
@@ -309,10 +303,22 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       Assert.equal(coldOld.status, 200, coldOld.body)
       Assert.equal(coldMiddle.status, 200, coldMiddle.body)
       Assert.equal(coldNew.status, 200, coldNew.body)
-      Assert.deepEqual(JSON.parse(coldOld.body), { request_id: 'old1', status: 'completed' })
       Assert.equal(coldOld.body, warmOld.body)
-      Assert.equal(coldMiddle.body, coldOld.body.replace('old1', 'old9'))
-      Assert.equal(coldNew.body, coldOld.body.replace('old1', 'old18'))
+      Assert.equal(coldNew.body, warmNew.body)
+      for (const [read, k] of [
+        [coldOld, 1],
+        [coldMiddle, 9],
+        [coldNew, 18],
+      ] as const) {
+        const report = JSON.parse(read.body) as {
+          ok?: { message?: string }
+          request_id: string
+          status: string
+        }
+        Assert.equal(report.request_id, 'old' + k)
+        Assert.equal(report.status, 'completed')
+        Assert.equal(report.ok?.message, 'reply:old turn ' + k)
+      }
       Assert.equal((await read('old-unknown')).status, 404)
     } finally {
       await stopWorkerd(worker)
@@ -378,7 +384,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       const cleared = await fetch(worker.base + '/test/exec', {
         body: JSON.stringify({
           session,
-          statements: [['DELETE FROM nanocode_files'], ['DELETE FROM turn_reports']],
+          statements: [['DELETE FROM nanocode_files']],
         }),
         headers: authHeaders,
         method: 'POST',
@@ -393,7 +399,14 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       })
       const turnBody = await turn.text()
       Assert.equal(turn.status, 200, turnBody)
-      Assert.deepEqual(JSON.parse(turnBody), { request_id: 'ro1', status: 'completed' })
+      const report = JSON.parse(turnBody) as {
+        ok?: { message?: string }
+        request_id: string
+        status: string
+      }
+      Assert.equal(report.request_id, 'ro1')
+      Assert.equal(report.status, 'completed')
+      Assert.equal(report.ok?.message, 'reply:hello readonly workspace')
 
       const events = await fetch(
         worker.base + '/sessions/' + session + '/events?after=0&limit=32',

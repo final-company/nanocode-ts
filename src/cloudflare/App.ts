@@ -249,8 +249,6 @@ const tooLarge = "request exceeds the session's storage limit"
 
 const watchTag = 'watch'
 
-const retainedReports = 512
-
 const optionalTables = {
   hand_requests: [
     'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, reply TEXT, replied INTEGER, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
@@ -268,10 +266,6 @@ const optionalTables = {
   pending_turns: [Lease.pendingTurnsTable],
   subagent_directories: [
     'CREATE TABLE IF NOT EXISTS subagent_directories (scope TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID',
-  ],
-  turn_reports: [
-    'CREATE TABLE IF NOT EXISTS turn_reports (scope TEXT NOT NULL, request_id TEXT NOT NULL, report TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID',
-    'CREATE INDEX IF NOT EXISTS turn_reports_at ON turn_reports (scope, at)',
   ],
   watch_sockets: [
     'CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID',
@@ -1112,35 +1106,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       })
     }
 
-    async saveTurnReport(request: {
-      epoch: number
-      report: string
-      request_id: string
-      scope: string
-    }): Promise<Lease.Stale | { kind: 'saved' }> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      const epoch = Lease.current(this.metadata)
-      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      this.ensureTable('turn_reports')
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          'INSERT OR REPLACE INTO turn_reports (scope, request_id, report, at) VALUES (?, ?, ?, ?)',
-          request.scope,
-          request.request_id,
-          request.report,
-          Date.now(),
-        )
-        this.ctx.storage.sql.exec(
-          'DELETE FROM turn_reports WHERE scope = ? AND request_id IN (SELECT request_id FROM turn_reports WHERE scope = ? ORDER BY at DESC LIMIT -1 OFFSET ?)',
-          request.scope,
-          request.scope,
-          retainedReports,
-        )
-      })
-      return { kind: 'saved' }
-    }
-
     async leaseHeld(request: { epoch: number }): Promise<{ held: boolean }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
@@ -1166,16 +1131,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const meta = this.describeRead({ scope: request.scope })
-      if (request.request_id !== undefined && this.tables.has('turn_reports')) {
-        const stored = this.ctx.storage.sql
-          .exec<{ report: string }>(
-            'SELECT report FROM turn_reports WHERE scope = ? AND request_id = ?',
-            request.scope,
-            request.request_id,
-          )
-          .toArray()[0]
-        if (stored) return { ...meta, report: stored.report }
-      }
       if (
         !meta.has_gates ||
         (meta.has_legacy_log && !meta.migrated) ||
