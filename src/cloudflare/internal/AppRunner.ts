@@ -1211,10 +1211,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
       scope,
     })
-    const cwd = workspace?.cwd ?? '/workspace'
     const fs = workspace?.mounts
       ? Mount.create(storage, { mounts: workspace.mounts(authority, env) })
       : storage
+    const resolved = await workspace?.resolve?.({ authority, env, fs })
+    const cwd = resolved?.cwd ?? workspace?.cwd ?? '/workspace'
+    const baseEnv =
+      typeof workspace?.env === 'function' ? await workspace.env(authority, env) : workspace?.env
+    const shellEnv = baseEnv || resolved?.env ? { ...baseEnv, ...resolved?.env } : undefined
+    const commands =
+      typeof workspace?.commands === 'function'
+        ? workspace.commands(authority, env)
+        : workspace?.commands
     const pythonModule =
       workspace?.pythonModule && workspace.pythonModule !== false
         ? workspace.pythonModule
@@ -1236,7 +1244,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
         : undefined
     return Bash.create({
+      ...(commands ? { commands } : {}),
       cwd,
+      ...(shellEnv ? { env: shellEnv } : {}),
       fetch: cellFetch,
       ...(workspace?.files ? { files: workspace.files } : {}),
       fs,

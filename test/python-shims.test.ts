@@ -108,4 +108,53 @@ cd /app && pytest --junitxml=/tmp/junit.xml tests/test_calc.py && cat /tmp/junit
     assert.equal(result.exitCode, 0, result.stderr)
     assert.match(result.stdout, /classname="tests\.test_pth" name="test_val"/)
   })
+
+  test('lxml HTMLParser and XMLParser support feed/close target callbacks and ParserError', async () => {
+    const shell = await makeShell()
+    const result = await shell.exec(`python3 - << 'PY'
+from lxml import etree
+assert issubclass(etree.XMLSyntaxError, etree.ParserError)
+events = []
+class Target:
+    def start(self, tag, attrib, nsmap={}): events.append(("start", tag, dict(attrib)))
+    def end(self, tag): events.append(("end", tag))
+    def data(self, text): events.append(("data", text))
+    def comment(self, text): events.append(("comment", text))
+    def close(self): return list(events)
+hp = etree.HTMLParser(target=Target(), recover=True)
+hp.feed(b'<div id="x"><br><p>hi</p><!--c--></div>')
+out = hp.close()
+assert ("start", "div", {"id": "x"}) in out
+assert ("end", "br") in out
+assert ("data", "hi") in out
+assert ("comment", "c") in out
+assert out[-1] == ("end", "div")
+events.clear()
+xp = etree.XMLParser(target=Target(), recover=True)
+xp.feed('<root a="1"><child>ok</child></root>')
+xout = xp.close()
+assert ("start", "root", {"a": "1"}) in xout
+assert ("data", "ok") in xout
+assert xout[-1] == ("end", "root")
+print("LXML_FEED_OK")
+PY`)
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.match(result.stdout, /LXML_FEED_OK/)
+  })
+  test('scipy.stats supports ks_2samp mode alias and energy_distance', async () => {
+    const shell = await makeShell()
+    const result = await shell.exec(`python3 -c '
+from scipy import stats
+r1 = stats.ks_2samp([1, 2, 3, 4], [2, 3, 4, 5], mode="exact")
+r2 = stats.ks_2samp([1, 2, 3, 4], [2, 3, 4, 5], method="exact")
+assert abs(r1.statistic - r2.statistic) < 1e-12
+assert abs(r1.pvalue - r2.pvalue) < 1e-12
+d0 = stats.energy_distance([0, 1, 2], [0, 1, 2])
+d1 = stats.energy_distance([0, 1], [2, 3])
+assert abs(d0) < 1e-12 and d1 > 1.0
+print("SCIPY_OK")
+'`)
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.match(result.stdout, /SCIPY_OK/)
+  })
 })

@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict'
+import * as Bash from '../../src/bash/Bash.ts'
 import * as SqlFileSystem from '../../src/bash/SqlFileSystem.ts'
 import * as App from '../../src/cloudflare/internal/AppEntry.ts'
 import * as Lease from '../../src/cloudflare/internal/Lease.ts'
@@ -500,7 +501,29 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
     await exec.dispose()
     assert.equal(runtimeRegistry.doWasmInstantiations, 0)
     assert.equal(runtimeRegistry.doModelFetches, 0)
-    ops += 2
+    const customStorage = new SimSqlStorage()
+    try {
+      const customFs = SqlFileSystem.create(makeSqlHost(customStorage), { scope: 'custom-' + seed })
+      const customDir = '/work-' + seed
+      await customFs.mkdir(customDir)
+      const customShell = await Bash.create({
+        commands: {
+          probe: async (ctx) => {
+            ctx.stdout.write(ctx.cwd + ':' + (ctx.env['TASK_MODE'] ?? '') + '\n')
+            return 0
+          },
+        },
+        cwd: customDir,
+        env: { TASK_MODE: 'sandboxless-' + seed },
+        fs: customFs,
+      })
+      const probeOut = await customShell.exec('pwd && probe')
+      assert.equal(probeOut.exitCode, 0, probeOut.stderr)
+      assert.equal(probeOut.stdout, customDir + '\n' + customDir + ':sandboxless-' + seed + '\n')
+    } finally {
+      customStorage.db.close()
+    }
+    ops += 3
   } finally {
     doState.close()
   }
@@ -515,6 +538,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       '/hands WebSocket park/rebind replays queued frames mid-tool-call',
       '/hands restoreHands + handRecover survives DO crash/restart cleanly',
       'Remote.executor rebind preserves remaining queued frames if send throws',
+      'Bash workspace honors custom commands, env, and non-default cwd over SqlFileSystem',
     ],
   }
 }

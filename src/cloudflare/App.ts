@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import type * as Bash from '../bash/Bash.ts'
+import type * as Command from '../bash/Command.ts'
 import type * as FileSystem from '../bash/FileSystem.ts'
 import type * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
@@ -2901,7 +2902,16 @@ export declare namespace create {
     workspace?:
       | false
       | {
+          commands?:
+            | Record<string, Command.Handler>
+            | ((authority: SessionAuthority, env: E) => Record<string, Command.Handler>)
           cwd?: string
+          env?:
+            | Record<string, string>
+            | ((
+                authority: SessionAuthority,
+                env: E,
+              ) => Record<string, string> | Promise<Record<string, string>>)
           files?: Record<string, string>
           github?: GitHub.Options
           limits?: Partial<Bash.Limits>
@@ -2924,6 +2934,13 @@ export declare namespace create {
             | { fetch(input: string, init?: RequestInit): Promise<Response> }
             | undefined
           pythonUnavailable?: string
+          resolve?(input: {
+            authority: SessionAuthority
+            env: E
+            fs: FileSystem.FileSystem
+          }):
+            | { cwd?: string; env?: Record<string, string> }
+            | Promise<{ cwd?: string; env?: Record<string, string> }>
         }
     workspaceTools?: Contracts.AgentConfiguration['workspace_tools']
   }

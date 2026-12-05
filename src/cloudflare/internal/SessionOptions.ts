@@ -271,7 +271,7 @@ export function config<E extends App.Env>(
     ...((descriptor.provider === 'codex' || both) && app.workspace !== false
       ? {
           environment: {
-            cwd: app.workspace?.cwd ?? '/workspace',
+            cwd: shell?.cwd ?? app.workspace?.cwd ?? '/workspace',
             date: date(),
           },
         }
