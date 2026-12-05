@@ -96,7 +96,7 @@ cd /app && pytest --junitxml=/tmp/junit.xml tests/test_calc.py && cat /tmp/junit
     assert.equal(result.exitCode, 0, result.stderr)
     assert.match(result.stdout, /4 passed, 0 failed, 0 skipped/)
     assert.match(result.stdout, /classname="tests\.test_calc" name="test_add"/)
-    assert.match(result.stdout, /classname="tests\.test_calc" name="test_param\[0\]"/)
+    assert.match(result.stdout, /classname="tests\.test_calc" name="test_param\[1\]"/)
     assert.match(result.stdout, /classname="tests\.test_calc\.TestMath" name="test_mul"/)
   })
 
@@ -156,5 +156,23 @@ print("SCIPY_OK")
 '`)
     assert.equal(result.exitCode, 0, result.stderr)
     assert.match(result.stdout, /SCIPY_OK/)
+  })
+
+  test('pytest awaits async tests, provides doctest_namespace, and continues past collection errors', async () => {
+    const shell = await makeShell()
+    const result =
+      await shell.exec(`mkdir -p /app/tsuite && cat > /app/tsuite/test_broken.py << 'PY'
+raise RuntimeError("missing optional submodule")
+PY
+cat > /app/tsuite/test_good.py << 'PY'
+async def test_async_ok():
+    assert 1 + 1 == 2
+def test_doctest_ns(doctest_namespace):
+    assert isinstance(doctest_namespace, dict)
+PY
+cd /app && pytest --junitxml=/tmp/suite.xml tsuite ; echo EXIT=$? ; cat /tmp/suite.xml`)
+    assert.match(result.stdout, /2 passed, 1 failed, 0 skipped/)
+    assert.match(result.stdout, /name="test_async_ok"/)
+    assert.match(result.stdout, /name="test_doctest_ns"/)
   })
 })

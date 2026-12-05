@@ -393,6 +393,8 @@ def _resolve_fixture(name, fixtures, scoped_cache, cleanups, mp, tmp, label, fin
         if cap_holder[0] is None:
             cap_holder[0] = _Capsys()
         return cap_holder[0]
+    if name == "doctest_namespace":
+        return {}
     if name == "request":
         return type(
             "Request",
@@ -411,7 +413,7 @@ def _resolve_fixture(name, fixtures, scoped_cache, cleanups, mp, tmp, label, fin
     sig = inspect.signature(fn)
     fkwargs = {}
     for p in sig.parameters:
-        if p in fixtures or p in ("tmp_path", "tmpdir", "monkeypatch", "capsys", "capfd", "request"):
+        if p in fixtures or p in ("tmp_path", "tmpdir", "monkeypatch", "capsys", "capfd", "request", "doctest_namespace"):
             fkwargs[p] = _resolve_fixture(p, fixtures, scoped_cache, cleanups, mp, tmp, label, finalizers, cap_holder)
     res = fn(**fkwargs)
     if inspect.isgenerator(res):
@@ -498,7 +500,16 @@ def main(args=None):
             fixtures, hooks = _load_conftests(path)
             spec = importlib.util.spec_from_file_location("pytest_mod_" + path.stem + "_" + str(abs(hash(str(path)))), str(path))
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            sys.modules[spec.name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException as err:
+                failed += 1
+                results.append({"name": path.name, "status": "failed", "duration": 0, "message": str(err)})
+                junit_cases.append({"classname": path.stem, "name": "collection", "status": "failed", "duration": 0, "message": str(err)})
+                if not quiet:
+                    print(f"ERROR collecting {path.name}: {err}")
+                continue
             for n, o in vars(mod).items():
                 if callable(o) and getattr(o, "_pytest_fixture", False):
                     fixtures[getattr(o, "_pytest_fixture_name", None) or n] = o
@@ -541,11 +552,19 @@ def main(args=None):
                             merged = dict(bound)
                             for k, v in zip(pnames, vals):
                                 merged[k] = v
-                            tag = (
-                                custom_id
-                                if custom_id is not None
-                                else (pids[idx] if isinstance(pids, (list, tuple)) and idx < len(pids) else idx)
-                            )
+                            def _fmt_id(pname, val, i):
+                                if isinstance(val, (str, int, float, bool)): return str(val)
+                                if val is None: return "None"
+                                if hasattr(val, "name") and isinstance(getattr(val, "name", None), str) and hasattr(type(val), "__members__"): return f"{type(val).__name__}.{val.name}"
+                                return f"{pname}{i}"
+                            if custom_id is not None:
+                                tag = custom_id
+                            elif isinstance(pids, (list, tuple)) and idx < len(pids):
+                                tag = pids[idx]
+                            elif callable(pids):
+                                tag = "-".join(str(pids(v)) for v in vals)
+                            else:
+                                tag = "-".join(_fmt_id(k, v, idx) for k, v in zip(pnames, vals))
                             next_inv.append((merged, f"{label}[{tag}]", f"{jname}[{tag}]"))
                     invocations = next_inv
                 for bound, label, jname in invocations:
@@ -581,11 +600,14 @@ def main(args=None):
                         for pname in sig.parameters:
                             if pname in bound:
                                 kwargs[pname] = bound[pname]
-                            elif pname in fixtures or pname in ("tmp_path", "tmpdir", "monkeypatch", "capsys", "capfd", "request"):
+                            elif pname in fixtures or pname in ("tmp_path", "tmpdir", "monkeypatch", "capsys", "capfd", "request", "doctest_namespace"):
                                 fscope = getattr(fixtures[pname], "_pytest_scope", "function") if pname in fixtures else "function"
                                 t_clean = session_cleanups if fscope == "session" else module_cleanups if fscope == "module" else cleanups
                                 kwargs[pname] = _resolve_fixture(pname, fixtures, scoped_cache, t_clean, mp, tmp, label, finalizers, cap_holder)
-                        fn(**kwargs)
+                        ret = fn(**kwargs)
+                        if inspect.iscoroutine(ret):
+                            import asyncio as _asyncio
+                            _asyncio.run(ret)
                         xf = getattr(fn, "_pytest_xfail", None)
                         if xf and xf[0] and xf[2]:
                             raise Failed("XPASS(strict)")
