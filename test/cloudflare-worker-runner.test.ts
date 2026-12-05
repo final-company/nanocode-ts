@@ -289,6 +289,12 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         Assert.equal(res.status, 200)
         Assert.ok(!res.body.includes('event: error'), res.body)
       }
+      const dropped = await fetch(worker.base + '/test/exec', {
+        body: JSON.stringify({ session, statements: [['DELETE FROM turn_reports']] }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(dropped.status, 200, await dropped.text())
       const warmOld = await read('old1')
       const warmNew = await read('old18')
       Assert.equal(warmOld.status, 200)
@@ -313,6 +319,50 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       Fs.rmSync(oldDir, { force: true, recursive: true })
     }
   })
+  test('GET /turns/<id> answers the same report warm and cold', async () => {
+    const shapeDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-shape-'))
+    let worker = await startWorkerd(shapeDir, { MODEL_DELAY_FIXED_MS: '0' })
+    try {
+      const session = 'turn-shape'
+      const read = async (requestId: string) => {
+        const response = await fetch(worker.base + '/sessions/' + session + '/turns/' + requestId, {
+          headers: authHeaders,
+        })
+        return { body: await response.text(), status: response.status }
+      }
+      for (const requestId of ['shape1', 'shape2']) {
+        const res = await postTurn(worker.base, session, {
+          prompt: 'shape ' + requestId,
+          request_id: requestId,
+        })
+        Assert.equal(res.status, 200)
+        Assert.ok(!res.body.includes('event: error'), res.body)
+      }
+      const warm = [await read('shape1'), await read('shape2')]
+
+      await stopWorkerd(worker)
+      worker = await launchWorkerd(shapeDir, Path.join(shapeDir, 'config.capnp'))
+      const cold = [await read('shape1'), await read('shape2')]
+
+      for (const [index, requestId] of ['shape1', 'shape2'].entries()) {
+        Assert.equal(warm[index]!.status, 200, warm[index]!.body)
+        Assert.equal(cold[index]!.status, 200, cold[index]!.body)
+        Assert.deepEqual(JSON.parse(cold[index]!.body), JSON.parse(warm[index]!.body))
+        const report = JSON.parse(cold[index]!.body) as {
+          ok?: { message?: string }
+          request_id: string
+          status: string
+        }
+        Assert.equal(report.request_id, requestId)
+        Assert.equal(report.status, 'completed')
+        Assert.equal(report.ok?.message, 'reply:shape ' + requestId)
+      }
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(shapeDir, { force: true, recursive: true })
+    }
+  })
+
   test('Cold read-only turn and event reads skip workspace shell writes', async () => {
     const roDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-ro-ws-'))
     let worker = await startWorkerd(roDir, { MODEL_DELAY_FIXED_MS: '0' })
@@ -328,7 +378,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       const cleared = await fetch(worker.base + '/test/exec', {
         body: JSON.stringify({
           session,
-          statements: [['DELETE FROM nanocode_files']],
+          statements: [['DELETE FROM nanocode_files'], ['DELETE FROM turn_reports']],
         }),
         headers: authHeaders,
         method: 'POST',

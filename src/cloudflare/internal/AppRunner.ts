@@ -33,6 +33,7 @@ export type ReadMeta = {
   pending_turns: Lease.PendingTurn[]
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
+  report?: string | undefined
   recorded: boolean
   session_date: string | undefined
   session_id: string | undefined
@@ -50,6 +51,12 @@ export type AgentSessionStub = RemoteSql.Stub & {
   childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }>
   childPending(): Promise<ChildPending | null>
   leaseHeld(request: { epoch: number }): Promise<{ held: boolean }>
+  saveTurnReport(request: {
+    epoch: number
+    report: string
+    request_id: string
+    scope: string
+  }): Promise<Lease.Stale | { kind: 'saved' }>
   clearCancelled(request: {
     epoch: number
     request_id: string
@@ -1404,6 +1411,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await ref.stub.ackSteers({ epoch: ref.epoch, ids: [...ids] }).catch(() => undefined)
   }
 
+  async function saveReport(
+    ref: RunnerRef<E>,
+    runtime: AgentRuntime.AgentRuntime,
+    scope: string,
+    requestId: string,
+  ): Promise<void> {
+    const found = await runtime.turn(scope, requestId).catch(() => null)
+    if (!found || unfinishedStatuses.has(found.report.status)) return
+    await ref.stub
+      .saveTurnReport({
+        epoch: ref.epoch,
+        report: JSON.stringify(found.report),
+        request_id: requestId,
+        scope,
+      })
+      .catch(() => undefined)
+  }
+
   async function ackFinished(ref: RunnerRef<E>, requestId: string): Promise<void> {
     const ids = ref.steerAcks.get(requestId)
     if (!ids) return
@@ -1516,6 +1541,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (driven.finished) await ackFinished(ref, activeId)
 
         if (driven.retry) throw new Error('turn requires reopen')
+        if (driven.finished) await saveReport(ref, runtime, scope, activeId)
         if (driven.finished) {
           if (ref.pendingSteers.length > 0) {
             const followups = ref.pendingSteers.splice(0)
@@ -1551,7 +1577,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             for (;;) {
               const driven = await runtime.drive(steer.request_id)
               if (driven.retry) throw new Error('turn requires reopen')
-              if (driven.finished) break
+              if (driven.finished) {
+                await saveReport(ref, runtime, scope, steer.request_id)
+                break
+              }
               if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
             }
           }
@@ -2670,21 +2699,29 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): Promise<Response> {
     const { account, name, scope, stub } = params
     const key = warmKey(account, name, scope)
+    const complete = (report: Contracts.TurnReport) =>
+      unfinishedStatuses.has(report.status) || 'ok' in report || 'error' in report
+    let summary: Contracts.TurnReport | undefined
     const active = driving.get(key)
     if (active) {
       const found = await active.runtime.turn(scope, requestId).catch(() => null)
-      return found ? json(found.report) : json({ error: 'request not found' }, 404)
+      if (!found) return json({ error: 'request not found' }, 404)
+      if (complete(found.report)) return json(found.report)
+      summary = found.report
     }
     const held = warm.get(key)
-    if (held && held.runtime.reusable) {
+    if (!summary && held && held.runtime.reusable) {
       held.ref.env = env
       held.ref.stub = stub
       const found = await withWarmRead(key, held.runtime, () =>
         held.runtime.turn(scope, requestId).catch(() => null),
       )
-      if (found) return json(found.report)
+      if (found && complete(found.report)) return json(found.report)
+      if (found) summary = found.report
     }
     const meta = await stub.readOpen({ request_id: requestId, scope })
+    if (meta.report !== undefined) return json(JSON.parse(meta.report) as Contracts.TurnReport)
+    if (summary) return json(summary)
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
       if (!driving.has(key) && !resuming.has(key)) {
