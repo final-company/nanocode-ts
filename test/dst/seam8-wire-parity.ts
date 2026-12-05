@@ -147,6 +147,23 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
     wasmSrc.includes('Model::Sol62 | Model::Sol | Model::Terra => 500_000'),
     'WASM model catalog must expose 500_000 default context window for Sol models',
   )
+  const appRunnerSrc = Fs.readFileSync(
+    Path.join(repoRoot, 'src', 'cloudflare', 'internal', 'AppRunner.ts'),
+    'utf8',
+  )
+  assert.ok(
+    appRunnerSrc.includes("run.started.catch((error: unknown) => {\n      settle({ detail: failure(error), status: 'failed' })"),
+    'AppRunner startChild catch must settle run.done with failed status before deleting childRuns',
+  )
+  const sessionOptsSrc = Fs.readFileSync(
+    Path.join(repoRoot, 'src', 'cloudflare', 'internal', 'SessionOptions.ts'),
+    'utf8',
+  )
+  assert.ok(
+    sessionOptsSrc.includes("!child && descriptor.provider === 'codex'") &&
+      sessionOptsSrc.includes('max_concurrent_subagents: 3'),
+    'SessionOptions must default Codex root max_concurrent_subagents to 3 (matching upstream 4-thread cap)',
+  )
 
   return {
     invariants: [

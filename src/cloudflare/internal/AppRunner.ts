@@ -750,7 +750,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       },
       async (error: unknown) => {
         await evict(key)
-        settle({ detail: failure(error), status: 'failed' })
+        const turn: Contracts.ChildTurn = { detail: failure(error), status: 'failed' }
+        const active = driving.get(rootKey)
+        if (!active || active.abort.signal.aborted) {
+          const rootStub = await options.session(child.env, {
+            account: root.account_id,
+            name: root.session_name,
+          })
+          await rootStub
+            .childDone({ request_id: start.requestId, session_id: start.id, turn })
+            .catch(() => undefined)
+        }
+        settle(turn)
       },
     )
     return { status: 'running' }
@@ -771,7 +782,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     run.started = runChild(ref, start, settle).then((started) =>
       started.status === 'running' ? started : settle(started),
     )
-    run.started.catch(() => {
+    run.started.catch((error: unknown) => {
+      settle({ detail: failure(error), status: 'failed' })
       if (childRuns.get(start.key) === run) childRuns.delete(start.key)
     })
     childRuns.set(start.key, run)

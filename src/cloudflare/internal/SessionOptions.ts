@@ -195,7 +195,9 @@ export function config<E extends App.Env>(
       ? {}
       : { max_resident_subagents: app.maxResidentSubagents }),
     ...(app.maxConcurrentSubagents === undefined
-      ? {}
+      ? !child && descriptor.provider === 'codex'
+        ? { max_concurrent_subagents: 3 }
+        : {}
       : { max_concurrent_subagents: app.maxConcurrentSubagents }),
     ...(app.subagentBudgets ? { subagent_budgets: true } : {}),
     cell_interrupt_checks: app.cellInterruptChecks ?? cellInterruptChecks,
