@@ -8,7 +8,7 @@ import { pip, shippedModules, sitePackages, unsupportedImport } from './pip.ts'
 import * as RustPython from './rustpython.ts'
 import { embeddedOverlay } from '../python/index.ts'
 import * as PythonWheels from '../../PythonWheels.ts'
-import type { Options as PythonOptions, Sci } from '../../Python.ts'
+import type { Options as PythonOptions, Sci, Spawn, SpawnResult } from '../../Python.ts'
 
 type Mode =
   | {
@@ -1125,6 +1125,7 @@ async function runSci(
         timeMs: ctx.limits.timeoutMs,
       },
       ctx.signal,
+      run.host && spawner(ctx, run.host),
     )
   } catch (error) {
     if (ctx.signal.aborted) return 130
@@ -1135,27 +1136,118 @@ async function runSci(
     )
     return 1
   }
-  for (const path of [...(result.deleted ?? [])].sort((a, b) => b.length - a.length))
-    await erase(ctx.fs, path).catch((error) => {
-      if (!(error instanceof FsError)) throw error
-    })
-  for (const dir of result.dirs ?? []) {
-    await mkdirs(ctx.fs, dir)
-  }
-  for (const [path, data] of result.files) {
-    await breathe()
-    await mkdirs(ctx.fs, parentOf(path))
-    await ctx.fs.write(path, data)
-  }
-  for (const [path, target] of result.links ?? []) {
-    await mkdirs(ctx.fs, parentOf(path))
-    await ctx.fs.remove(path).catch(() => {})
-    await ctx.fs.symlink?.(target, path)
-  }
-  for (const [path, mode] of Object.entries(result.modes ?? {})) {
-    await ctx.fs.chmod?.(path, mode & 0o777)
-  }
+  await write(ctx.fs, result)
   ctx.stdout.write(result.stdout)
   ctx.stderr.write(result.stderr)
   return result.status
+}
+
+type Written = Omit<SpawnResult, 'status' | 'stderr' | 'stdout'>
+
+// Applies the files a remote run (or a command it started) changed to this shell's workspace.
+async function write(fs: FileSystem, result: Written): Promise<void> {
+  for (const path of [...(result.deleted ?? [])].sort((a, b) => b.length - a.length))
+    await erase(fs, path).catch((error) => {
+      if (!(error instanceof FsError)) throw error
+    })
+  for (const dir of result.dirs ?? []) {
+    await mkdirs(fs, dir)
+  }
+  for (const [path, data] of result.files) {
+    await breathe()
+    await mkdirs(fs, parentOf(path))
+    if ((await fs.lstat?.(path))?.kind === 'symlink') await fs.remove(path)
+    await fs.write(path, data)
+  }
+  for (const [path, target] of result.links ?? []) {
+    await mkdirs(fs, parentOf(path))
+    await fs.remove(path).catch(() => {})
+    await fs.symlink?.(target, path)
+  }
+  for (const [path, mode] of Object.entries(result.modes ?? {})) {
+    await fs.chmod?.(path, mode & 0o777)
+  }
+}
+
+const marks: Record<string, (args: unknown[], touched: Set<string>, moved: Set<string>) => void> = {
+  chmod: ([path], touched) => void touched.add(path as string),
+  link: ([, path], touched) => void touched.add(path as string),
+  mkdir: ([path], touched) => void touched.add(path as string),
+  remove: ([path], touched) => void touched.add(path as string),
+  rename: ([from, to], touched, moved) => {
+    touched.add(from as string)
+    moved.add(to as string)
+  },
+  symlink: ([, path], touched) => void touched.add(path as string),
+  write: ([path], touched) => void touched.add(path as string),
+  writeMany: ([dirs, files], touched) => {
+    for (const dir of dirs as string[]) touched.add(dir)
+    for (const file of files as { path: string }[]) touched.add(file.path)
+  },
+}
+
+// The workspace as a command sees it, noting every path the command changes.
+function noting<T extends object>(fs: T, touched: Set<string>, moved: Set<string>): T {
+  return new Proxy(fs, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown
+      if (key === 'sync') return value && noting(value as object, touched, moved)
+      if (typeof value !== 'function') return value
+      const mark = typeof key === 'string' ? marks[key] : undefined
+      return (...args: unknown[]) => {
+        mark?.(args, touched, moved)
+        return (value as (...args: unknown[]) => unknown).apply(target, args)
+      }
+    },
+  })
+}
+
+async function changed(fs: FileSystem, touched: Set<string>, moved: Set<string>): Promise<Written> {
+  const files: [string, Uint8Array][] = []
+  const dirs: string[] = []
+  const links: [string, string][] = []
+  const modes: Record<string, number> = {}
+  const deleted: string[] = []
+  const visit = async (path: string, deep: boolean): Promise<void> => {
+    const stat = fs.lstat ? await fs.lstat(path) : await fs.stat(path)
+    if (!stat) return void deleted.push(path)
+    if (stat.kind === 'directory') {
+      dirs.push(path)
+      if (deep) for (const name of await fs.list(path)) await visit(join(path, name), true)
+    } else if (stat.kind === 'symlink') {
+      const target = stat.target ?? (await fs.readlink?.(path))
+      if (target) links.push([path, target])
+    } else {
+      files.push([path, await fs.read(path)])
+      modes[path] = stat.mode & 0o777
+    }
+  }
+  for (const path of touched) if (!moved.has(path)) await visit(path, false)
+  for (const path of moved) await visit(path, true)
+  return {
+    ...(deleted.length ? { deleted } : {}),
+    ...(dirs.length ? { dirs: dirs.sort() } : {}),
+    files,
+    ...(links.length ? { links } : {}),
+    ...(Object.keys(modes).length ? { modes } : {}),
+  }
+}
+
+// Runs the commands a remote python3 run starts in this shell, on its workspace: the files the script
+// changed first, then the command, then the files the command changed go back to the run.
+function spawner(ctx: CommandContext, host: Host): Spawn {
+  return async (request) => {
+    await write(ctx.fs, request)
+    const touched = new Set<string>()
+    const moved = new Set<string>()
+    const exited = await host.run({
+      cwd: request.cwd,
+      env: request.env,
+      fs: noting(ctx.fs, touched, moved),
+      script: request.script,
+      signal: ctx.signal,
+      stdin: request.stdin,
+    })
+    return { ...exited, ...(await changed(ctx.fs, touched, moved)) }
+  }
 }

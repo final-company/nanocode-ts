@@ -3,7 +3,7 @@ import * as Bash from './Bash.ts'
 import type { SyncFileSystem } from './FileSystem.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
 import * as Node from './Node.ts'
-import type { Data, Sci, SciRequest, SciResult } from './Python.ts'
+import type { Data, Sci, SciRequest, SciResult, Spawn, SpawnRequest, Subprocess } from './Python.ts'
 
 type Fetcher = { fetch(input: string, init?: RequestInit): Promise<Response> }
 
@@ -80,6 +80,25 @@ export function remote(target: Fetcher, options: { url?: string } = {}): Sci {
   }
 }
 
+// A runner behind a Workers RPC binding (a WorkerEntrypoint whose run calls PythonSci.run with spawn):
+// the run can call spawn back, so subprocess and os.system run their commands in the calling shell.
+export type Service = { run(request: SciRequest, spawn?: Spawn): Promise<SciResult> }
+
+export function rpc(target: Service): Sci {
+  return {
+    run(request, signal, spawn) {
+      const ran = target.run(request, spawn)
+      if (!signal) return ran
+      return new Promise<SciResult>((resolve, reject) => {
+        const abort = () => reject(signal.reason ?? new Error('python-sci: cancelled'))
+        if (signal.aborted) return abort()
+        signal.addEventListener('abort', abort, { once: true })
+        ran.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+      })
+    },
+  }
+}
+
 function quote(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : "'" + word.replaceAll("'", "'\\''") + "'"
 }
@@ -128,19 +147,117 @@ function same(a: Uint8Array, b: Uint8Array): boolean {
   return true
 }
 
+type Snapshot = {
+  dirs: Set<string>
+  files: Map<string, Uint8Array>
+  links: Map<string, string>
+  modes: Map<string, number>
+}
+
+function snapshot(fs: SyncFileSystem): Snapshot {
+  const now: Snapshot = { dirs: new Set(), files: new Map(), links: new Map(), modes: new Map() }
+  walk(fs, '/', now.files, now.dirs, now.modes, now.links)
+  return now
+}
+
+function diff(
+  before: Snapshot,
+  after: Snapshot,
+): Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'> & { deleted: string[] } {
+  const files: [string, Uint8Array][] = []
+  const modes: Record<string, number> = {}
+  for (const [path, bytes] of after.files) {
+    const was = before.files.get(path)
+    const changed = !was || !same(was, bytes)
+    if (changed) files.push([path, bytes])
+    const mode = after.modes.get(path)
+    if (mode !== undefined && (changed || before.modes.get(path) !== mode)) modes[path] = mode
+  }
+  const dirs = [...after.dirs].filter((dir) => !before.dirs.has(dir)).sort()
+  const links: [string, string][] = []
+  for (const [path, target] of after.links) {
+    if (before.links.get(path) !== target) links.push([path, target])
+  }
+  const deleted = [
+    ...[...before.files.keys()].filter((path) => !after.files.has(path) && !after.links.has(path)),
+    ...[...before.links.keys()].filter((path) => !after.links.has(path) && !after.files.has(path)),
+    ...[...before.dirs].filter(
+      (dir) => !after.dirs.has(dir) && !after.files.has(dir) && !after.links.has(dir),
+    ),
+  ]
+  return {
+    ...(dirs.length ? { dirs } : {}),
+    files,
+    ...(links.length ? { links } : {}),
+    ...(Object.keys(modes).length ? { modes } : {}),
+    deleted,
+  }
+}
+
+function eraseSync(fs: SyncFileSystem, path: string) {
+  const stat = fs.lstat ? fs.lstat(path) : fs.stat(path)
+  if (!stat) return
+  if (stat.kind === 'directory')
+    for (const name of fs.list(path)) eraseSync(fs, (path === '/' ? '' : path) + '/' + name)
+  fs.remove(path)
+}
+
+function applySync(
+  fs: SyncFileSystem,
+  changes: Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'>,
+) {
+  for (const path of [...(changes.deleted ?? [])].sort((a, b) => b.length - a.length))
+    eraseSync(fs, path)
+  for (const dir of changes.dirs ?? []) mkdirpSync(fs, dir)
+  for (const [path, bytes] of changes.files) {
+    mkdirpSync(fs, parentDir(path))
+    const was = fs.lstat?.(path)
+    if (was?.kind === 'symlink') fs.remove(path)
+    fs.write(path, bytes)
+  }
+  for (const [path, target] of changes.links ?? []) {
+    mkdirpSync(fs, parentDir(path))
+    try {
+      if (fs.lstat?.(path)) fs.remove(path)
+    } catch {}
+    fs.symlink?.(target, path)
+  }
+  for (const [path, mode] of Object.entries(changes.modes ?? {})) fs.chmod?.(path, mode & 0o777)
+}
+
+// Sends a command python3 starts back to the calling shell with the files the script changed since the
+// shell last saw them, then applies the files the command changed to this run's copy.
+function forward(spawn: Spawn, seen: { now: Snapshot }): Subprocess {
+  return async (request) => {
+    const fs = request.fs.sync
+    if (!fs) throw new Error("python-sci: a subprocess needs the run's synchronous file system")
+    const result = await spawn({
+      cwd: request.cwd,
+      env: request.env,
+      script: request.script,
+      stdin: request.stdin,
+      ...diff(seen.now, snapshot(fs)),
+    })
+    applySync(fs, result)
+    seen.now = snapshot(fs)
+    return { status: result.status, stderr: result.stderr, stdout: result.stdout }
+  }
+}
+
 export async function run(
   request: SciRequest,
-  options: { module: WebAssembly.Module | (() => Promise<WebAssembly.Module>); data: Data },
+  options: {
+    module: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
+    data: Data
+    // The calling shell, for the commands the script starts (PythonSci.rpc passes it over the binding).
+    spawn?: Spawn | undefined
+  },
   signal?: AbortSignal,
 ): Promise<SciResult> {
   const memory = MemoryFileSystem.create({
     maxFileBytes: Math.max(request.memory || 0, 64 * 1024 * 1024),
   })
   const fs = memory.sync!
-  const given = new Map(request.files)
-  const givenDirs = new Set(request.dirs ?? [])
-  const givenModes = new Map<string, number>(Object.entries(request.modes ?? {}))
-  const givenLinks = new Map<string, string>(request.links ?? [])
   if (request.cwd && request.cwd !== '/') mkdirpSync(fs, request.cwd)
   for (const dir of request.dirs ?? []) {
     if (dir && dir !== '/') mkdirpSync(fs, dir)
@@ -158,6 +275,13 @@ export async function run(
     } catch {}
     fs.symlink?.(target, path)
   }
+  const given: Snapshot = {
+    dirs: new Set(request.dirs ?? []),
+    files: new Map(request.files),
+    links: new Map(request.links ?? []),
+    modes: new Map(Object.entries(request.modes ?? {})),
+  }
+  const seen = { now: options.spawn ? snapshot(fs) : given }
   const shell = await Bash.create({
     commands: Node.commands({ fetch: safeGlobalFetch }),
     fs: memory,
@@ -165,7 +289,11 @@ export async function run(
     env: request.env,
     fetch: safeGlobalFetch,
     limits: { timeoutMs: request.timeMs, maxMemoryBytes: request.memory },
-    python: { module: options.module, data: options.data },
+    python: {
+      module: options.module,
+      data: options.data,
+      ...(options.spawn ? { subprocess: forward(options.spawn, seen) } : {}),
+    },
   })
   const result = await shell.exec(['python3', ...request.argv].map(quote).join(' '), {
     cwd: request.cwd,
@@ -174,38 +302,15 @@ export async function run(
     timeoutMs: request.timeMs,
     ...(signal ? { signal } : {}),
   })
-  const afterFiles = new Map<string, Uint8Array>()
-  const afterDirs = new Set<string>()
-  const afterModes = new Map<string, number>()
-  const afterLinks = new Map<string, string>()
-  walk(fs, '/', afterFiles, afterDirs, afterModes, afterLinks)
-  const files: [string, Uint8Array][] = []
-  const modes: Record<string, number> = {}
-  for (const [path, bytes] of afterFiles) {
-    const before = given.get(path)
-    const changed = !before || !same(before, bytes)
-    if (changed) files.push([path, bytes])
-    const mode = afterModes.get(path)
-    if (mode !== undefined && (changed || givenModes.get(path) !== mode)) modes[path] = mode
-  }
-  const dirs = [...afterDirs].filter((dir) => !givenDirs.has(dir)).sort()
-  const links: [string, string][] = []
-  for (const [path, target] of afterLinks) {
-    if (givenLinks.get(path) !== target) links.push([path, target])
-  }
-  const deleted = [
-    ...[...given.keys()].filter((path) => !afterFiles.has(path) && !afterLinks.has(path)),
-    ...[...givenLinks.keys()].filter((path) => !afterLinks.has(path) && !afterFiles.has(path)),
-  ]
+  const after = snapshot(fs)
+  const { deleted, ...changed } = diff(given, after)
+  // The directories the request sent stay out of deleted unless the script removed them.
   return {
     kind: 'exited',
     status: result.exitCode,
     stdout: result.stdout,
     stderr: result.stderr,
-    ...(dirs.length ? { dirs } : {}),
-    files,
-    ...(links.length ? { links } : {}),
-    ...(Object.keys(modes).length ? { modes } : {}),
+    ...changed,
     deleted,
   }
 }

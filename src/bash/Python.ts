@@ -1,3 +1,5 @@
+import type { FileSystem } from './FileSystem.ts'
+
 export type Options = {
   unavailable?: string
   maxBytes?: number
@@ -13,7 +15,19 @@ export type Options = {
   // ModuleNotFoundError for one of them. Without sci such a script fails with an error naming polars.
   packages?: readonly Package[] | undefined
   sci?: Sci
+  // Where python3 runs every command a script starts with subprocess or os.system, in place of this
+  // shell's commands. PythonSci.run sets it to send those commands back to the shell that called it.
+  subprocess?: Subprocess
 }
+
+export type Subprocess = (request: {
+  cwd: string
+  env: Record<string, string>
+  fs: FileSystem
+  script: string
+  signal: AbortSignal
+  stdin: Uint8Array
+}) => Promise<{ status: number; stderr: Uint8Array; stdout: Uint8Array }>
 
 export type Package = {
   aliases?: readonly string[] | undefined
@@ -36,7 +50,12 @@ type Loads = WebAssembly.Module | (() => Promise<WebAssembly.Module>)
 // (Cloudflare: a python-sci Worker behind a service binding, PythonSci.remote).
 export type Sci = (
   | { module: Loads; data: Data; run?: undefined }
-  | { run(request: SciRequest, signal: AbortSignal): Promise<SciResult>; module?: undefined }
+  | {
+      // spawn runs a command the script starts in the calling shell, on its workspace; a runner that
+      // ignores it runs those commands in its own shell, which has only its builtins and files.
+      run(request: SciRequest, signal: AbortSignal, spawn?: Spawn): Promise<SciResult>
+      module?: undefined
+    }
 ) & {
   mode?: 'all' | 'imports'
   modules?: readonly string[]
@@ -70,3 +89,32 @@ export type SciResult = {
   modes?: Record<string, number>
   deleted?: string[]
 }
+
+// A command a remote python3 run starts with subprocess or os.system, sent back to the shell that
+// started the run: the files the script changed since the run began or since its last command, which
+// that shell writes to its workspace first, and the command line, which it runs there. The result
+// carries the files the command changed, which the run applies to its own copy.
+export type SpawnRequest = {
+  cwd: string
+  deleted?: string[]
+  dirs?: string[]
+  env: Record<string, string>
+  files: [path: string, bytes: Uint8Array][]
+  links?: [path: string, target: string][]
+  modes?: Record<string, number>
+  script: string
+  stdin: Uint8Array
+}
+
+export type SpawnResult = {
+  deleted?: string[]
+  dirs?: string[]
+  files: [path: string, bytes: Uint8Array][]
+  links?: [path: string, target: string][]
+  modes?: Record<string, number>
+  status: number
+  stderr: Uint8Array
+  stdout: Uint8Array
+}
+
+export type Spawn = (request: SpawnRequest) => Promise<SpawnResult>

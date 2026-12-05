@@ -185,10 +185,16 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       ...(options.sqlite ? sqliteCommands(options.sqlite) : {}),
       ...(options.cc ? ccCommands(options.cc) : {}),
       ...(options.python
-        ? pythonCommands(options.python, options.psh, {
-            has: (name): boolean => commands.has(name) || Object.hasOwn(Shell.BUILTINS, name),
-            run: (request) => spawned(request),
-          })
+        ? pythonCommands(
+            options.python,
+            options.psh,
+            options.python.subprocess
+              ? { has: () => true, run: options.python.subprocess }
+              : {
+                  has: (name): boolean => commands.has(name) || Object.hasOwn(Shell.BUILTINS, name),
+                  run: (request) => spawned(request),
+                },
+          )
         : {}),
       ...options.commands,
     }),
