@@ -131,7 +131,7 @@ type BodyPusher = {
 
 function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8Array): BodyPusher {
   const chunks = new Map<number, Uint8Array>()
-  const maxPooledBytes = 2 * 1024 * 1024
+  const maxPooledBytes = 64 * 1024
   let pool: Uint8Array | undefined
   const poolCached = new Map<number, { length: number; offset: number }>()
   let prefixEnd = 0
@@ -146,8 +146,9 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
   }
   const pushed = new Map<number, Slot>()
   const tailBlockBytes = 16384
-  const streamThresholdBytes = 512 * 1024
+  const streamThresholdBytes = 64 * 1024
   const streamBlockBytes = 256 * 1024
+  const streamCoalesceBytes = 64 * 1024
 
   const key = (lo: number, hi: number) => (hi >>> 0) * 4294967296 + (lo >>> 0)
 
@@ -332,7 +333,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
             return
           }
           const first = parts[index]!
-          if (first.byteLength >= streamBlockBytes || index + 1 >= parts.length) {
+          if (first.byteLength >= streamCoalesceBytes || index + 1 >= parts.length) {
             index++
             controller.enqueue(first)
             return
@@ -341,6 +342,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
           let size = 0
           while (end < parts.length) {
             const next = parts[end]!
+            if (size > 0 && next.byteLength >= streamCoalesceBytes) break
             if (size > 0 && size + next.byteLength > streamBlockBytes) break
             size += next.byteLength
             end++
@@ -1552,6 +1554,128 @@ async function create(
             digest: body.slice(0, request.digest),
           })
           return null
+        }
+        case 'gate_put_snapshot_rows': {
+          const shard = internal.shard(request.session.key)
+          if (!shard.putSnapshotRows) return false
+          const body: Uint8Array = request.body
+          const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
+          let offset = 0
+          const readSlice = (): Uint8Array => {
+            const len = view.getUint32(offset, true)
+            offset += 4
+            const slice = body.slice(offset, offset + len)
+            offset += len
+            return slice
+          }
+          const head = readSlice()
+          const rowCount = view.getUint32(offset, true)
+          offset += 4
+          const rows: Contracts.GateSnapshotRow[] = []
+          for (let i = 0; i < rowCount; i++) {
+            const key = readSlice()
+            const value = readSlice()
+            rows.push({ body: value, key })
+          }
+          const droppedCount = view.getUint32(offset, true)
+          offset += 4
+          const dropped: Uint8Array[] = []
+          for (let i = 0; i < droppedCount; i++) dropped.push(readSlice())
+          return await shard.putSnapshotRows({
+            cleared: Boolean(request.cleared),
+            dropped,
+            ...(request.epoch === null || request.epoch === undefined
+              ? {}
+              : { epoch: request.epoch }),
+            head,
+            rows,
+            session: internal.gateSession(request.session),
+          })
+        }
+        case 'gate_stage_snapshot_rows': {
+          const shard = internal.shard(request.session.key)
+          if (!shard.stageSnapshotRows) return false
+          const body: Uint8Array = request.body
+          const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
+          let offset = 0
+          const readSlice = (): Uint8Array => {
+            const len = view.getUint32(offset, true)
+            offset += 4
+            const slice = body.slice(offset, offset + len)
+            offset += len
+            return slice
+          }
+          const rowCount = view.getUint32(offset, true)
+          offset += 4
+          const rows: Contracts.GateSnapshotRow[] = []
+          for (let i = 0; i < rowCount; i++) {
+            const key = readSlice()
+            const value = readSlice()
+            rows.push({ body: value, key })
+          }
+          return await shard.stageSnapshotRows({
+            cleared: Boolean(request.cleared),
+            rows,
+            session: internal.gateSession(request.session),
+          })
+        }
+        case 'gate_snapshot_rows': {
+          const shard = internal.shard(request.session.key)
+          const session = internal.gateSession(request.session)
+          const rows = shard.snapshotRows
+            ? await shard.snapshotRows(session)
+            : await fallbackSnapshotRows(shard, session.id)
+          return framed(null, prefixedSnapshotRows(rows))
+        }
+        case 'gate_snapshot_rows_page': {
+          const shard = internal.shard(request.session.key)
+          const session = internal.gateSession(request.session)
+          const after: Uint8Array | undefined =
+            request.has_after && request.body ? request.body : undefined
+          if (shard.snapshotRowsPage) {
+            const page = await shard.snapshotRowsPage({
+              after,
+              maxBytes: request.max_bytes ?? 12 * 1024 * 1024,
+              session,
+            })
+            const tip = request.with_tip ? await shard.tip(session) : null
+            return framed(
+              {
+                done: page.done,
+                tip: tip && {
+                  check: tip.check === null ? null : String(tip.check),
+                  head: tip.head,
+                },
+              },
+              prefixedSnapshotRows(page.rows),
+            )
+          }
+          const rows =
+            after === undefined
+              ? shard.snapshotRows
+                ? await shard.snapshotRows(session)
+                : await fallbackSnapshotRows(shard, session.id)
+              : []
+          const tip = request.with_tip ? await shard.tip(session) : null
+          return framed(
+            {
+              done: true,
+              tip: tip && { check: tip.check === null ? null : String(tip.check), head: tip.head },
+            },
+            prefixedSnapshotRows(rows),
+          )
+        }
+        case 'gate_snapshot_rows_and_tip': {
+          const shard = internal.shard(request.session.key)
+          const session = internal.gateSession(request.session)
+          const rows = shard.snapshotRows
+            ? await shard.snapshotRows(session)
+            : await fallbackSnapshotRows(shard, session.id)
+          const tip = await shard.tip(session)
+          return framed(
+            tip && { check: tip.check === null ? null : String(tip.check), head: tip.head },
+            prefixedSnapshotRows(rows),
+          )
         }
         case 'gate_template':
           return await internal.shard(request.key).template(request.body)
@@ -3254,6 +3378,28 @@ function prefixed(parts: readonly Uint8Array[]): Uint8Array {
     offset += 4 + part.byteLength
   }
   return out
+}
+
+const snapshotPrefixBytes = new TextEncoder().encode('\0nanocode-snapshot\0')
+
+async function fallbackSnapshotRows(
+  shard: Contracts.GateShard,
+  sessionId: string,
+): Promise<readonly Contracts.GateSnapshotRow[]> {
+  const encoded = new TextEncoder().encode(sessionId)
+  const digest = new Uint8Array(snapshotPrefixBytes.length + encoded.length)
+  digest.set(snapshotPrefixBytes, 0)
+  digest.set(encoded, snapshotPrefixBytes.length)
+  const found = await shard.template(digest)
+  return found === null ? [] : [{ body: found, key: new Uint8Array(0) }]
+}
+
+function prefixedSnapshotRows(rows: readonly Contracts.GateSnapshotRow[]): Uint8Array {
+  const parts: Uint8Array[] = []
+  for (const row of rows) {
+    parts.push(row.key, row.body)
+  }
+  return prefixed(parts)
 }
 
 function cellPath(cwd: string, path: string): string {

@@ -17,7 +17,7 @@ const defaultIdleMs = 5_000
 
 const defaultMaxWarmSessions = 1
 
-const defaultRetireBytes = 24 * 1024 * 1024
+const defaultRetireBytes = 48 * 1024 * 1024
 
 const defaultMaxMemoryBytes = 64 * 1024 * 1024
 
@@ -69,6 +69,8 @@ type Prefetched = {
   liveAfter: number
   liveHead: Contracts.GateHead | null
   snapshot: Uint8Array | null | undefined
+  snapshotRows: GateStore.SnapshotRow[] | undefined
+  snapshotRowsMore: boolean
   templates: Map<string, Uint8Array> | undefined
 }
 
@@ -95,6 +97,8 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
       liveAfter: found.live_after ?? 0,
       liveHead: found.live?.head ?? null,
       snapshot: found.snapshot,
+      snapshotRows: found.snapshot_rows,
+      snapshotRowsMore: found.snapshot_rows_more ?? false,
       templates,
     }
     return prefetched
@@ -135,6 +139,8 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
       if (!prefetched) return
       prefetched.live = undefined
       prefetched.snapshot = undefined
+      prefetched.snapshotRows = undefined
+      prefetched.snapshotRowsMore = false
       prefetched.templates = undefined
     },
     known(tip) {
@@ -163,8 +169,102 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
         request.until === undefined ? live.gates.length : Math.max(start, request.until + 1 - first)
       return { gates: live.gates.slice(start, end), head: live.head }
     },
+    async putSnapshotRows(request) {
+      const maxBatchBytes = 12 * 1024 * 1024
+      let total = request.head.byteLength
+      for (const row of request.rows) total += row.key.byteLength + row.body.byteLength
+      if (total <= maxBatchBytes) return store().putSnapshotRows(request)
+
+      let batch: Contracts.GateSnapshotRow[] = []
+      let batchBytes = 0
+      let cleared = request.cleared
+      for (const row of request.rows) {
+        const rowBytes = row.key.byteLength + row.body.byteLength
+        if (batch.length > 0 && batchBytes + rowBytes > maxBatchBytes) {
+          const staged = await store().stageSnapshotRows({
+            cleared,
+            ...(request.epoch === undefined ? {} : { epoch: request.epoch }),
+            rows: batch,
+            session: request.session,
+          })
+          if (!staged) return false
+          cleared = false
+          batch = []
+          batchBytes = 0
+        }
+        batch.push(row)
+        batchBytes += rowBytes
+      }
+      if (batch.length > 0 && batchBytes + request.head.byteLength > maxBatchBytes) {
+        const staged = await store().stageSnapshotRows({
+          cleared,
+          ...(request.epoch === undefined ? {} : { epoch: request.epoch }),
+          rows: batch,
+          session: request.session,
+        })
+        if (!staged) return false
+        cleared = false
+        batch = []
+      }
+      return store().putSnapshotRows({ ...request, cleared, rows: batch })
+    },
+    stageSnapshotRows(request) {
+      return store().stageSnapshotRows(request)
+    },
     putTemplate(request) {
       return store().putTemplate(request)
+    },
+    async snapshotRows(session) {
+      const found = await opening(session)
+      if (found && found.snapshotRows !== undefined) {
+        const rows = found.snapshotRows
+        const more = found.snapshotRowsMore
+        found.snapshotRows = undefined
+        found.snapshotRowsMore = false
+        found.snapshot = undefined
+        if (!more) return rows
+        const all = [...rows]
+        let after = all[all.length - 1]?.key
+        for (;;) {
+          const page = await store().snapshotRowsPage({
+            after,
+            maxBytes: 12 * 1024 * 1024,
+            session,
+          })
+          for (const row of page.rows) all.push(row)
+          if (page.done || page.rows.length === 0) break
+          after = page.rows[page.rows.length - 1]!.key
+        }
+        return all
+      }
+      if (found && found.snapshot !== undefined) {
+        const snapshot = found.snapshot
+        found.snapshot = undefined
+        return snapshot === null ? [] : [{ body: snapshot, key: new Uint8Array(0) }]
+      }
+      return store().snapshotRows(session)
+    },
+    async snapshotRowsPage(request) {
+      if (request.after === undefined) {
+        const found = await opening(request.session)
+        if (found && found.snapshotRows !== undefined) {
+          const rows = found.snapshotRows
+          const done = !found.snapshotRowsMore
+          found.snapshotRows = undefined
+          found.snapshotRowsMore = false
+          found.snapshot = undefined
+          return { done, rows }
+        }
+        if (found && found.snapshot !== undefined) {
+          const snapshot = found.snapshot
+          found.snapshot = undefined
+          return {
+            done: true,
+            rows: snapshot === null ? [] : [{ body: snapshot, key: new Uint8Array(0) }],
+          }
+        }
+      }
+      return store().snapshotRowsPage(request)
     },
     template(digest) {
       const current = prefetched
@@ -249,11 +349,21 @@ async function driveTurn(
   },
 ): Promise<TurnResult> {
   let wasmMemoryBytes = runtime.memoryBytes
-  await runtime.submit(options.scope, {
+  const submitted = await runtime.submit(options.scope, {
     metadata: options.metadata ?? {},
     prompt: options.prompt,
     request_id: options.requestId,
   })
+
+  if (submitted.submitted === 'accepted') {
+    const driven = await runtime.drive(options.requestId)
+    wasmMemoryBytes = Math.max(wasmMemoryBytes, runtime.memoryBytes)
+    if (driven.retry) throw new Error('worker turn requires retry')
+    const finReport = (driven.finished as any)?.report ?? driven.finished
+    if (finReport && finReport.request_id === options.requestId) {
+      return { report: finReport, wasm_memory_bytes: wasmMemoryBytes }
+    }
+  }
 
   for (;;) {
     const pending = await runtime.pending(options.scope)
@@ -262,7 +372,13 @@ async function driveTurn(
     const driven = await runtime.drive(next.report.request_id)
     wasmMemoryBytes = Math.max(wasmMemoryBytes, runtime.memoryBytes)
     if (driven.retry) throw new Error('worker turn requires retry')
-    if (driven.finished) break
+    if (driven.finished) {
+      const finReport = (driven.finished as any)?.report ?? driven.finished
+      if (finReport && finReport.request_id === options.requestId) {
+        return { report: finReport, wasm_memory_bytes: wasmMemoryBytes }
+      }
+      break
+    }
     if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 1))
   }
 
@@ -373,14 +489,31 @@ export type Env = {
   MODEL_AUTH?: string
 }
 
+const sessionIdCache = new Map<string, string>()
+
 async function sessionIdentifier(account: string, name: string): Promise<string> {
+  const cacheKey = account + '\0' + name
+  const cachedId = sessionIdCache.get(cacheKey)
+  if (cachedId !== undefined) return cachedId
   const bytes = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${account}\0${name}`)),
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cacheKey)),
   )
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80
   const hex = [...bytes.subarray(0, 16)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+  const id =
+    hex.slice(0, 8) +
+    '-' +
+    hex.slice(8, 12) +
+    '-' +
+    hex.slice(12, 16) +
+    '-' +
+    hex.slice(16, 20) +
+    '-' +
+    hex.slice(20, 32)
+  if (sessionIdCache.size >= 4096) sessionIdCache.clear()
+  sessionIdCache.set(cacheKey, id)
+  return id
 }
 
 export function create<E extends Env>(options: create.Options<E>): create.ReturnType<E> {
@@ -392,6 +525,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const retireBytes = options.retireBytes ?? defaultRetireBytes
   const gateSnapshots = options.gateSnapshots ?? true
   const acknowledgeStarted = options.acknowledgeStarted ?? false
+  const staticConfigSuffix = JSON.stringify([
+    options.codeMode ?? false,
+    options.instructions ?? null,
+    options.autoCompactWindowTokens ?? null,
+  ])
   const warm = new Map<string, { entry: WarmEntry; ref: DispatchRef; store: cached.ReturnType }>()
   const active = new Map<string, number>()
   const queues = new Map<string, Promise<void>>()
@@ -443,7 +581,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   }
 
   async function sweepIdle(): Promise<void> {
-    if (idleMs <= 0) return
+    if (idleMs <= 0 || warm.size === 0) return
+    if (warm.size === 1) {
+      const [onlyKey] = warm.keys()
+      if (onlyKey !== undefined && active.has(onlyKey)) return
+    }
     const now = Date.now()
     const stale: string[] = []
     for (const [key, held] of warm) {
@@ -551,14 +693,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         subagent: call.subagent,
         subscription,
       }
-      const body =
-        call.body instanceof Uint8Array
-          ? (call.body as Uint8Array<ArrayBuffer>)
-          : call.body.pipeThrough(new FixedLengthStream(call.length))
+      const body = call.body as BodyInit
       return egress.fetch(
         new Request('https://egress.internal/model', {
           body,
           headers: {
+            'content-length': String(call.length),
             'content-type': 'application/octet-stream',
             'x-nanocode-model': headerJson(modelDispatch),
           },
@@ -587,15 +727,16 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       input.claude_orchestration === 'direct' || input.claude_orchestration === 'code_mode'
         ? input.claude_orchestration
         : undefined
-    const configKey = JSON.stringify([
-      provider,
-      model,
-      orchestration,
-      subscription,
-      options.codeMode ?? false,
-      options.instructions ?? null,
-      options.autoCompactWindowTokens ?? null,
-    ])
+    const configKey =
+      provider +
+      '\0' +
+      model +
+      '\0' +
+      (orchestration ?? '') +
+      '\0' +
+      (subscription ? '1' : '0') +
+      '\0' +
+      staticConfigSuffix
 
     const run = async (
       published?: Contracts.HostOptions['published'],

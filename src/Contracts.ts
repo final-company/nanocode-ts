@@ -544,9 +544,46 @@ export type GateShard = {
   claim(session: GateSession): GateHead | Promise<GateHead>
   live(session: GateSession): GateLive | Promise<GateLive>
   liveAfter?(request: GateLiveAfter): GateLive | Promise<GateLive>
+  putSnapshotRows?(request: GatePutSnapshotRows): boolean | Promise<boolean>
   putTemplate(request: GateTemplate): void | Promise<void>
+  snapshotRows?(
+    session: GateSession,
+  ): readonly GateSnapshotRow[] | Promise<readonly GateSnapshotRow[]>
+  snapshotRowsPage?(
+    request: GateSnapshotRowsPage,
+  ): GateSnapshotRowsPageResult | Promise<GateSnapshotRowsPageResult>
+  stageSnapshotRows?(request: GateStageSnapshotRows): boolean | Promise<boolean>
   template(digest: Uint8Array): Uint8Array | null | Promise<Uint8Array | null>
   tip(session: GateSession): GateTip | null | Promise<GateTip | null>
+}
+
+export type GateSnapshotRow = { body: Uint8Array; key: Uint8Array }
+
+export type GateSnapshotRowsPage = {
+  after?: Uint8Array | undefined
+  maxBytes?: number | undefined
+  session: GateSession
+}
+
+export type GateSnapshotRowsPageResult = {
+  done: boolean
+  rows: readonly GateSnapshotRow[]
+}
+
+export type GateStageSnapshotRows = {
+  cleared?: boolean | undefined
+  epoch?: number | undefined
+  rows: readonly GateSnapshotRow[]
+  session: GateSession
+}
+
+export type GatePutSnapshotRows = {
+  cleared: boolean
+  dropped: readonly Uint8Array[]
+  epoch?: number | undefined
+  head: Uint8Array
+  rows: readonly GateSnapshotRow[]
+  session: GateSession
 }
 
 export type GateShardHost = {

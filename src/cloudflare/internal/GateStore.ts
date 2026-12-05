@@ -68,6 +68,8 @@ const sqlText = {
   readHeadById: 'SELECT CAST(session AS TEXT) FROM mws_head WHERE id = ?1 LIMIT 1',
   readSnapshotRows:
     'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest',
+  readSnapshotRowsAfter:
+    'SELECT digest, body FROM mws_template WHERE digest > ?1 AND digest < ?2 ORDER BY digest',
   readSpill:
     'SELECT CAST(gate - CAST(?1 AS INTEGER) AS TEXT), body FROM mws_spill WHERE gate IN (SELECT CAST(?1 AS INTEGER) + value FROM json_each(?2)) AND piece >= 0 ORDER BY gate, piece',
   readTables:
@@ -131,6 +133,7 @@ export type Opened = {
   live_after?: number | undefined
   snapshot: Uint8Array | null
   snapshot_rows?: SnapshotRow[] | undefined
+  snapshot_rows_more?: boolean | undefined
   templates?: TemplateRow[] | undefined
 }
 
@@ -168,6 +171,10 @@ export type Client = Contracts.GateShard & {
   putSnapshotRows(request: PutSnapshotRows): boolean | Promise<boolean>
   snapshot(session: Contracts.GateSession): Uint8Array | null | Promise<Uint8Array | null>
   snapshotRows(session: Contracts.GateSession): SnapshotRow[] | Promise<SnapshotRow[]>
+  snapshotRowsPage(
+    request: Contracts.GateSnapshotRowsPage,
+  ): Contracts.GateSnapshotRowsPageResult | Promise<Contracts.GateSnapshotRowsPageResult>
+  stageSnapshotRows(request: Contracts.GateStageSnapshotRows): boolean | Promise<boolean>
   stats(): Stats | Promise<Stats>
 }
 
@@ -579,14 +586,16 @@ export function create(options: create.Options = {}): create.ReturnType {
 
           let snapshot: Uint8Array | null = null
           let snapshotRows: SnapshotRow[] | undefined
+          let snapshotRowsMore = false
           let templates: TemplateRow[] | undefined
           let liveAfter = 0
           let live: Contracts.GateLive | null = null
           if (current) {
-            const rows = this.#snapshotRows(session.id)
-            if (rows.length > 0) {
-              snapshotRows = rows
-              if (rows[0]!.key.length === 0) snapshot = rows[0]!.body
+            const page = this.#snapshotRowsPage(session.id, undefined, 12 * 1024 * 1024)
+            if (page.rows.length > 0) {
+              snapshotRows = page.rows
+              snapshotRowsMore = !page.done
+              if (page.rows[0]!.key.length === 0) snapshot = page.rows[0]!.body
             }
             if (
               snapshot !== null &&
@@ -606,6 +615,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             ...(liveAfter > 0 ? { live_after: liveAfter } : {}),
             snapshot,
             ...(snapshotRows ? { snapshot_rows: snapshotRows } : {}),
+            ...(snapshotRowsMore ? { snapshot_rows_more: true } : {}),
             ...(templates && templates.length > 0 ? { templates } : {}),
           }
         }),
@@ -677,6 +687,40 @@ export function create(options: create.Options = {}): create.ReturnType {
       })
     }
 
+    stageSnapshotRows(request: Contracts.GateStageSnapshotRows): boolean {
+      return this.#metered(() => {
+        const key = checked(request.session)
+        if (!this.#ready(false)) return false
+
+        return this.#tx(() => {
+          const current = this.#head(key)
+          if (!current) return false
+          if (current.id !== request.session.id) throw collides(request.session)
+          if (request.epoch !== undefined && current.epoch !== request.epoch) return false
+
+          const headKey = snapshotKey(request.session.id)
+          if (request.cleared) {
+            const chunkStart = new Uint8Array(headKey.length + 1)
+            chunkStart.set(headKey, 0)
+            chunkStart[headKey.length] = 0
+            this.ctx.storage.sql.exec(
+              sqlText.deleteSnapshotRows,
+              blob(chunkStart),
+              blob(snapshotRangeEnd(request.session.id)),
+            )
+          }
+          for (const row of request.rows) {
+            const full = new Uint8Array(headKey.length + row.key.length)
+            full.set(headKey, 0)
+            full.set(row.key, headKey.length)
+            this.ctx.storage.sql.exec(sqlText.upsertTemplate, blob(full), blob(row.body))
+          }
+          this.#counts = null
+          return true
+        })
+      })
+    }
+
     putTemplate(request: Contracts.GateTemplate): void {
       this.#metered(() => {
         this.#tx(() => {
@@ -717,6 +761,24 @@ export function create(options: create.Options = {}): create.ReturnType {
         if (!current) return []
         if (current.id !== session.id) throw collides(session)
         return this.#snapshotRows(session.id)
+      })
+    }
+
+    snapshotRowsPage(
+      request: Contracts.GateSnapshotRowsPage,
+    ): Contracts.GateSnapshotRowsPageResult {
+      return this.#metered(() => {
+        const key = checked(request.session)
+        if (!this.#ready(false)) return { done: true, rows: [] }
+
+        const current = this.#head(key)
+        if (!current) return { done: true, rows: [] }
+        if (current.id !== request.session.id) throw collides(request.session)
+        return this.#snapshotRowsPage(
+          request.session.id,
+          request.after,
+          request.maxBytes ?? 12 * 1024 * 1024,
+        )
       })
     }
 
@@ -950,6 +1012,32 @@ export function create(options: create.Options = {}): create.ReturnType {
         })
       }
       return rows
+    }
+
+    #snapshotRowsPage(
+      id: string,
+      after: Uint8Array | undefined,
+      maxBytes: number,
+    ): { done: boolean; rows: SnapshotRow[] } {
+      const headKey = snapshotKey(id)
+      const end = snapshotRangeEnd(id)
+      const rows: SnapshotRow[] = []
+      let total = 0
+      const cursor =
+        after === undefined
+          ? this.ctx.storage.sql.exec(sqlText.readSnapshotRows, blob(headKey), blob(end)).raw()
+          : this.ctx.storage.sql
+              .exec(sqlText.readSnapshotRowsAfter, blob(concat([headKey, after])), blob(end))
+              .raw()
+      for (const columns of cursor) {
+        const digest = bytes(columns[0])
+        const body = bytes(columns[1])
+        const key = digest.slice(headKey.length)
+        rows.push({ body, key })
+        total += key.length + body.length
+        if (total >= maxBytes) return { done: false, rows }
+      }
+      return { done: true, rows }
     }
 
     #template(digest: Uint8Array): Uint8Array | null {

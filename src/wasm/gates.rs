@@ -219,6 +219,12 @@ pub fn configure_sole_writer(sole: bool) {
 
 pub fn configure_snapshots(snapshots: bool) {
     SNAPSHOTS.set(snapshots);
+    if snapshots {
+        nanocode::gates::log::sim::write_snapshots_at(
+            nanocode::gates::log::formats::CHUNKED_SNAPSHOT,
+        );
+        nanocode::gates::log::sim::release_snapshot_turns(true);
+    }
 }
 
 #[cfg(feature = "full")]

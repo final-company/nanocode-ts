@@ -315,7 +315,7 @@ export function modelBody(request: {
 }): Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> {
   return request.body instanceof Uint8Array
     ? (request.body as Uint8Array<ArrayBuffer>)
-    : request.body.pipeThrough(new FixedLengthStream(request.length))
+    : request.body
 }
 
 export function policy(value: string, name: string): number {
