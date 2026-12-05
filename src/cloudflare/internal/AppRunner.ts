@@ -222,10 +222,13 @@ type RunnerRef<E extends App.Env> = {
   descriptor: App.SessionDescriptor
   env: E
   epoch: number
+  handCancels: Set<Promise<unknown>>
+  handPending: Set<Promise<unknown>>
   handVersion: number
   live: (events: Contracts.LoggedEvent[]) => void
   pendingSteers: Lease.PendingSteer[]
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
+  releaseHands: () => void
   scope: string
   steerAcks: Map<string, number[]>
   steering: Set<Promise<void>>
@@ -746,6 +749,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             .childDone({ request_id: start.requestId, session_id: start.id, turn })
             .catch(() => undefined)
         }
+        if (keepsCrossRequestIo(session)) await evict(key, session)
         settle(turn)
       },
       async (error: unknown) => {
@@ -798,6 +802,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     await ref.stub.setAlarm({ delay_ms: null, epoch: ref.epoch }).catch(() => undefined)
   }
 
+  /**
+   * Sessions with attached hands or an outbound executor hold background DO RPCs
+   * (such as `remote_poll`) or sockets bound to the creating request's `IoContext`.
+   * Evicting them before the request finishes cancels those handles cleanly instead
+   * of letting workerd drop them across requests.
+   */
+  function keepsCrossRequestIo(session: WarmSession<E>): boolean {
+    return (
+      session.attachedHands.length > 0 ||
+      app.hands === 'always' ||
+      !!session.ref.descriptor.executor_id ||
+      session.ref.env.RUNNER_ENABLED === 'true'
+    )
+  }
+
   async function evict(key: string, expected?: WarmSession<E>): Promise<void> {
     const held = warm.get(key)
     if (!held) return
@@ -813,7 +832,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const previous = retiring
     const next = previous
       .catch(() => undefined)
-      .then(() => held.runtime.dispose().catch(() => undefined))
+      .then(async () => {
+        held.ref.releaseHands()
+        await held.runtime.dispose().catch(() => undefined)
+        const pending = [...held.ref.handCancels, ...held.ref.handPending]
+        if (pending.length > 0) await Promise.allSettled(pending)
+      })
     retiring = next
     await next
   }
@@ -1128,6 +1152,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       : undefined
 
     const handExecutors = new Map<string, SessionOptions.HandExecutor>()
+    ref.releaseHands = () => {
+      for (const executor of handExecutors.values()) {
+        ;(executor as unknown as { release?: () => void }).release?.()
+      }
+    }
     const remoteHandExecutor = (connection: string): SessionOptions.HandExecutor => {
       const existing = handExecutors.get(connection)
       if (existing) return existing
@@ -1140,13 +1169,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         closed: new Promise<void>(() => {}),
         async dispose() {},
         async execute(request: Contracts.RemoteRequest, id: number) {
-          const result = await ref.stub.handExecute({
+          const call = ref.stub.handExecute({
             connection,
             epoch: ref.epoch,
             id,
             request,
             scope: ref.scope,
           })
+          ref.handPending.add(call)
+          void call.finally(() => ref.handPending.delete(call))
+          const result = await call
           if (result.kind === 'stale')
             throw new RemoteSql.StaleLeaseError({ current: result.epoch, epoch: ref.epoch })
           if (result.kind === 'refused') throw new Contracts.RemoteRefusalError(result.error)
@@ -1162,6 +1194,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         },
         refuse() {},
         reject() {},
+        release() {
+          owner = {}
+        },
         socket: undefined as unknown as WebSocket,
       } as unknown as SessionOptions.HandExecutor
       handExecutors.set(connection, proxy)
@@ -1278,7 +1313,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return checked.allowed
         },
         cancel(id: number) {
-          void ref.stub.handCancel({ epoch: ref.epoch, id }).catch(() => undefined)
+          const cancelling = ref.stub.handCancel({ epoch: ref.epoch, id }).catch(() => undefined)
+          ref.handCancels.add(cancelling)
+          void cancelling.finally(() => ref.handCancels.delete(cancelling))
         },
         executor(connection: string) {
           const attached = ref.attachedHands.some((entry) => entry.connection === connection)
@@ -1422,7 +1459,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await runtime.open(cfg, rtOptions)
       return runtime
     } catch (error) {
+      ref.releaseHands()
       await runtime.dispose().catch(() => undefined)
+      const pending = [...ref.handCancels, ...ref.handPending]
+      if (pending.length > 0) await Promise.allSettled(pending)
       if (outboundConnecting) {
         await outboundConnecting.then((exec) => exec.dispose?.()).catch(() => undefined)
       }
@@ -1935,6 +1975,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing &&
       !acquireOptions.forceBegin &&
       !needsHandSync &&
+      !keepsCrossRequestIo(existing) &&
       existing.runtime.reusable &&
       existing.runtime.memoryBytes <= retireBytes
     ) {
@@ -2059,6 +2100,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (
       existing &&
       legacy.mode === 'gate' &&
+      !keepsCrossRequestIo(existing) &&
+      attachedHands.length === 0 &&
       existing.epoch === begun.epoch &&
       existing.runtime.reusable &&
       existing.runtime.memoryBytes <= retireBytes &&
@@ -2108,10 +2151,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor,
       env,
       epoch: begun.epoch,
+      handCancels: new Set(),
+      handPending: new Set(),
       handVersion: begun.sideband?.hand_version ?? 0,
       live: () => {},
       pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
       published: () => {},
+      releaseHands: () => {},
       scope,
       steerAcks: new Map(),
       steering: new Set(),
@@ -2421,7 +2467,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
             return { early: undefined }
           })
-          if (preDrive.early) return preDrive.early
+          if (preDrive.early) {
+            if (keepsCrossRequestIo(session)) await evict(key, session)
+            return preDrive.early
+          }
           if (warm.get(key) !== session || !session.runtime.reusable) {
             if (attempt < 2) continue
             return { error: json({ error: 'runner lease moved; retry request' }, 409) }
@@ -2441,7 +2490,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await delivery.flush()
           session.watched = ref.watched
           session.lastUsedAt = Date.now()
-          if (session.runtime.memoryBytes > retireBytes) await evict(key, session)
+          if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+            await evict(key, session)
           return { report, status: 200 }
         } catch (error) {
           await evict(key, session)
@@ -2550,7 +2600,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }
               return { submitted }
             })
-            if (prep.response) return prep.response
+            if (prep.response) {
+              if (keepsCrossRequestIo(session)) await evict(key, session)
+              return prep.response
+            }
             const submitted = prep.submitted!
             const unfinished = unfinishedStatuses.has(submitted.turn.report.status)
             if (unfinished) {
@@ -2590,12 +2643,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                     .setAlarm({ delay_ms: null, epoch: session.epoch })
                     .catch(() => undefined)
                   session.lastUsedAt = Date.now()
-                  if (session.runtime.memoryBytes > retireBytes) await evict(key, session)
+                  if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+                    await evict(key, session)
                 })
                 .catch(async () => {
                   await evict(key, session)
                 })
               ctx.waitUntil(background)
+            } else if (keepsCrossRequestIo(session)) {
+              await evict(key, session)
             }
             return json(submitted.turn.report, unfinished ? 202 : 200)
           } catch (error) {
@@ -2714,10 +2770,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor: readDescriptor,
       env,
       epoch: 0,
+      handCancels: new Set(),
+      handPending: new Set(),
       handVersion: 0,
       live: () => {},
       pendingSteers: [],
       published: () => {},
+      releaseHands: () => {},
       scope,
       steerAcks: new Map(),
       steering: new Set(),
@@ -2726,7 +2785,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       watched: false,
     }
     return openRuntime({
-      attachedHands: meta.attached_hands,
+      attachedHands: [],
       descriptor: readDescriptor,
       env,
       epoch: 0,
@@ -2774,6 +2833,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (pending.length === 0 && session.ref.pendingSteers.length === 0) {
         await delivery.flush()
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+        if (keepsCrossRequestIo(session)) await evict(key, session)
         return 'done'
       }
       const requestId =
@@ -2797,7 +2857,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         })
       await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
       const retireBytes = policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
-      if (session.runtime.memoryBytes > retireBytes) await evict(key)
+      if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+        await evict(key, session)
       return 'done'
     } finally {
       resuming.delete(key)
@@ -3041,30 +3102,34 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (acquired.busy) return new Response(null, { status: 204 })
     if (acquired.error) return acquired.error
     const session = acquired.session!
-    const provider = session.ref.descriptor.provider ?? 'claude'
-    const model = session.ref.descriptor.model ?? defaultModel(env, provider)
-    if (provider === 'codex' && workersAiModel(model)) return new Response(null, { status: 204 })
+    try {
+      const provider = session.ref.descriptor.provider ?? 'claude'
+      const model = session.ref.descriptor.model ?? defaultModel(env, provider)
+      if (provider === 'codex' && workersAiModel(model)) return new Response(null, { status: 204 })
 
-    const warmed = await egress(env).fetch(
-      new Request('https://egress.internal/warm', {
-        headers: {
-          'x-nanocode-model': headerJson({
-            authority: {
-              account_id: descriptor.account_id,
-              session_id: session.sessionId,
-              session_name: descriptor.session_name,
-            },
-            model,
-            ...(session.ref.descriptor.payer ? { payer: session.ref.descriptor.payer } : {}),
-            provider,
-            subscription: session.ref.descriptor.subscription,
-          }),
-        },
-        method: 'POST',
-      }),
-    )
-    await warmed.body?.cancel()
-    return new Response(null, { status: warmed.ok ? 204 : warmed.status })
+      const warmed = await egress(env).fetch(
+        new Request('https://egress.internal/warm', {
+          headers: {
+            'x-nanocode-model': headerJson({
+              authority: {
+                account_id: descriptor.account_id,
+                session_id: session.sessionId,
+                session_name: descriptor.session_name,
+              },
+              model,
+              ...(session.ref.descriptor.payer ? { payer: session.ref.descriptor.payer } : {}),
+              provider,
+              subscription: session.ref.descriptor.subscription,
+            }),
+          },
+          method: 'POST',
+        }),
+      )
+      await warmed.body?.cancel()
+      return new Response(null, { status: warmed.ok ? 204 : warmed.status })
+    } finally {
+      if (keepsCrossRequestIo(session)) await evict(key, session)
+    }
   }
 
   async function handleFiles(
@@ -3317,6 +3382,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     })
     if (acquired.error) return acquired.error
     const session = acquired.session!
+    let evictInBackground = false
     try {
       if (action === 'messages') {
         const receipt = await session.runtime.subagents.sendUserMessage(id, {
@@ -3337,6 +3403,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 .catch(() => undefined)
           })
           .catch(() => undefined)
+          .finally(async () => {
+            if (keepsCrossRequestIo(session)) await evict(key, session)
+          })
+        evictInBackground = true
         if (ctx) ctx.waitUntil(background)
         else await background
         return json(receipt, 202)
@@ -3362,6 +3432,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         { error: message },
         /unknown agent_id|no subagents|not a root session/.test(message) ? 404 : 409,
       )
+    } finally {
+      if (!evictInBackground && keepsCrossRequestIo(session)) await evict(key, session)
     }
   }
 

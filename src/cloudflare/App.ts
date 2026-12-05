@@ -855,6 +855,7 @@ export function compose<E extends Env>(
       if (!leased.reused) {
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
+        for (const entry of this.connections.values()) entry.executor.claim({})
       }
       const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
@@ -1185,6 +1186,14 @@ export function compose<E extends Env>(
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       const entry = this.connections.get(request.connection)
       if (!entry) return { error: 'hand is not connected', kind: 'refused' }
+      // An ephemeral Worker runtime detaching locally must not close the DO's
+      // persistent hand WebSocket; only protocol/runtime errors tear down the link.
+      if (
+        request.request.op === 'remote_close' &&
+        request.request.reason === 'remote connection closed'
+      )
+        return { kind: 'result', value: null }
+      if (request.request.op === 'remote_catalog') entry.executor.claim({})
       try {
         const value = await entry.executor.execute(request.request, request.id)
         return { kind: 'result', value }

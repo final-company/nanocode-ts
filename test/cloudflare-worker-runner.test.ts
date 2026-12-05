@@ -929,6 +929,110 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     handWs.close()
   })
 
+  test('Attached hand executes tools cleanly after /warm and across multiple turns without cross-request IoContext warnings', async () => {
+    const session = 'hand-warm-turns'
+    const wsBase = running.base.replace(/^http:/, 'ws:')
+    const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(mintRes.status, 200)
+    const minted = (await mintRes.json()) as { token: string }
+
+    const handWs = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
+      'bearer',
+      minted.token,
+    ])
+    const received: Record<string, unknown>[] = []
+    await new Promise<void>((resolve, reject) => {
+      handWs.addEventListener('open', () => resolve(), { once: true })
+      handWs.addEventListener('error', (event) => reject(event), { once: true })
+    })
+    handWs.addEventListener('message', (event) => {
+      if (typeof event.data !== 'string') return
+      const frame = JSON.parse(event.data) as { id?: number; operation?: unknown; type?: string }
+      received.push(frame)
+      if (frame.type === 'request' && typeof frame.id === 'number') {
+        const isExec =
+          typeof frame.operation === 'object' &&
+          frame.operation !== null &&
+          ('Execute' in frame.operation || 'Wait' in frame.operation)
+        handWs.send(
+          JSON.stringify({
+            id: frame.id,
+            result: {
+              Ok: isExec ? { cell: null, output: 'ran:' + frame.id, success: true } : null,
+            },
+            type: 'reply',
+          }),
+        )
+      }
+    })
+    handWs.send(
+      JSON.stringify({
+        capabilities: [],
+        definitions: [],
+        name: 'devbox',
+        tools_only: false,
+        type: 'catalog',
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    try {
+      const warmRes = await fetch(running.base + '/sessions/' + session + '/warm', {
+        body: JSON.stringify({
+          claude_orchestration: 'code_mode',
+          hand: 'devbox',
+          model: 'claude-haiku-5-5',
+          provider: 'claude',
+        }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(warmRes.status, 204)
+
+      const t1 = await postTurn(running.base, session, {
+        claude_orchestration: 'code_mode',
+        hand: 'devbox',
+        prompt: 'USE_EXEC text("first")',
+        request_id: 'hw1',
+      })
+      Assert.equal(t1.status, 200, t1.body)
+      Assert.ok(!t1.body.includes('event: error'), t1.body)
+      Assert.ok(t1.body.includes('ran:'), t1.body)
+
+      const t2 = await postTurn(running.base, session, {
+        claude_orchestration: 'code_mode',
+        hand: 'devbox',
+        prompt: 'USE_EXEC text("second")',
+        request_id: 'hw2',
+      })
+      Assert.equal(t2.status, 200, t2.body)
+      Assert.ok(!t2.body.includes('event: error'), t2.body)
+      Assert.ok(t2.body.includes('ran:'), t2.body)
+
+      const requestFrames = received.filter((frame) => frame.type === 'request')
+      Assert.ok(requestFrames.length >= 2, JSON.stringify(received))
+
+      const reportRes = await fetch(running.base + '/sessions/' + session + '/turns/hw1', {
+        headers: authHeaders,
+      })
+      Assert.equal(reportRes.status, 200)
+      const report = (await reportRes.json()) as { ok?: { usage?: { output_tokens?: number } } }
+      Assert.ok(
+        (report.ok?.usage?.output_tokens ?? 0) >= 8,
+        'expected preserved output_tokens in ' + JSON.stringify(report),
+      )
+      Assert.ok(
+        !running.log().includes('different request context'),
+        'unexpected cross-request IoContext warning: ' + running.log(),
+      )
+    } finally {
+      handWs.close()
+    }
+  })
+
   test('bce3756 split-brain session is preserved intact by WorkerRunner and SessionMigration', async () => {
     const session = 'bce3756-split'
     const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })

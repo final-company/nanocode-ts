@@ -101,23 +101,32 @@ async function fakeModel(
   const id = 'msg_' + modelSeq
   const useTool = !toolResult && promptText.includes('USE_TOOL')
   const bash = !toolResult && /USE_BASH (.+)$/.exec(promptText)?.[1]
-  const block: [unknown, unknown] = bash
+  const execCode = !toolResult && /USE_EXEC (.+)$/.exec(promptText)?.[1]
+  const block: [unknown, unknown] = execCode
     ? [
-        { id: 'toolu_' + modelSeq, input: {}, name: 'Bash', type: 'tool_use' },
-        { partial_json: JSON.stringify({ command: bash }), type: 'input_json_delta' },
+        { id: 'toolu_' + modelSeq, input: {}, name: 'exec', type: 'tool_use' },
+        {
+          partial_json: JSON.stringify({ code: execCode }),
+          type: 'input_json_delta',
+        },
       ]
-    : useTool
+    : bash
       ? [
-          { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
-          {
-            partial_json: JSON.stringify({ key: 'alpha' }),
-            type: 'input_json_delta',
-          },
+          { id: 'toolu_' + modelSeq, input: {}, name: 'Bash', type: 'tool_use' },
+          { partial_json: JSON.stringify({ command: bash }), type: 'input_json_delta' },
         ]
-      : [
-          { text: '', type: 'text' },
-          { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
-        ]
+      : useTool
+        ? [
+            { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
+            {
+              partial_json: JSON.stringify({ key: 'alpha' }),
+              type: 'input_json_delta',
+            },
+          ]
+        : [
+            { text: '', type: 'text' },
+            { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
+          ]
 
   return sse([
     [
@@ -142,7 +151,10 @@ async function fakeModel(
     [
       'message_delta',
       {
-        delta: { stop_reason: useTool || bash ? 'tool_use' : 'end_turn', stop_sequence: null },
+        delta: {
+          stop_reason: useTool || bash || execCode ? 'tool_use' : 'end_turn',
+          stop_sequence: null,
+        },
         type: 'message_delta',
         usage: { output_tokens: 4 },
       },
