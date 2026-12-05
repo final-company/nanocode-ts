@@ -92,6 +92,7 @@ function openConfig(tools: Contracts.HostTool[] = []): Contracts.SessionConfig {
     endpoint: 'https://api.anthropic.com/v1/messages',
     hands: false,
     model: 'claude-haiku-5-5',
+    environment: { date: '2026-12-04' },
     provider: 'claude',
     scope,
     session_id: sessionId,
