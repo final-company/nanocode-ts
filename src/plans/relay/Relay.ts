@@ -11,7 +11,12 @@ import * as crypto from 'node:crypto'
 import * as http from 'node:http'
 import type * as net from 'node:net'
 import { Readable } from 'node:stream'
-import { fetch as undiciFetch, WebSocket as UpstreamSocket } from 'undici'
+import {
+  Dispatcher,
+  fetch as undiciFetch,
+  getGlobalDispatcher,
+  WebSocket as UpstreamSocket,
+} from 'undici'
 import { WebSocketServer } from 'ws'
 
 /** Header that carries the relay's secret. */
@@ -145,6 +150,27 @@ export function create(options: create.Options): http.Server {
     }
   })
 
+  const upstreamResponseHeaders = new Set([
+    'content-type',
+    'openai-model',
+    'retry-after',
+    'x-codex-turn-state',
+    'x-codex-websocket-max-message-bytes',
+    'x-reasoning-included',
+    'x-request-id',
+  ])
+
+  const collectAllowedHeaders = (rawHeaders: readonly (Buffer | string)[] | null | undefined) => {
+    const out: string[] = []
+    if (!rawHeaders) return out
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const name = String(rawHeaders[i])
+      if (!upstreamResponseHeaders.has(name.toLowerCase())) continue
+      out.push(name + ': ' + String(rawHeaders[i + 1]))
+    }
+    return out
+  }
+
   const closeUpstream = (
     ws: InstanceType<typeof UpstreamSocket>,
     code: number,
@@ -167,16 +193,81 @@ export function create(options: create.Options): http.Server {
     const refused = admitted(request)
     if (refused) {
       socket.end(
-        `HTTP/1.1 ${refused.includes('secret') ? 401 : 403} Forbidden\r\nconnection: close\r\n\r\n`,
+        'HTTP/1.1 ' + (refused.includes('secret') ? 401 : 403) + ' Forbidden\r\nconnection: close\r\n\r\n',
       )
       return
     }
     const target =
       origin.replace(/^http/, 'ws') + new URL(request.url ?? '/', 'http://relay').pathname
-    const outbound = new UpstreamSocket(target, { headers: forwarded(request) })
+    let upgradeHeaders: string[] = []
+    let rejected: { status: number; statusText: string; headers: string[] } | undefined
+    const baseDispatcher = getGlobalDispatcher()
+    const dispatcher = new (class extends Dispatcher {
+      override dispatch(
+        opts: Dispatcher.DispatchOptions,
+        handler: Dispatcher.DispatchHandler,
+      ): boolean {
+        let abortConnect: ((err?: Error) => void) | undefined
+        const wrapped: Dispatcher.DispatchHandler = Object.assign(Object.create(handler), {
+          onConnect(abort: (err?: Error) => void) {
+            abortConnect = abort
+            handler.onConnect?.(abort)
+          },
+          onUpgrade(
+            statusCode: number,
+            rawHeaders: Buffer[] | null,
+            upstreamSocket: import('node:stream').Duplex,
+          ) {
+            upgradeHeaders = collectAllowedHeaders(rawHeaders)
+            handler.onUpgrade?.(statusCode, rawHeaders, upstreamSocket)
+          },
+          onHeaders(
+            statusCode: number,
+            rawHeaders: Buffer[],
+            resume: () => void,
+            statusText: string,
+          ) {
+            if (statusCode !== 101) {
+              rejected = {
+                headers: collectAllowedHeaders(rawHeaders),
+                status: statusCode,
+                statusText: statusText || 'Upstream Error',
+              }
+              writeFailure()
+              abortConnect?.(new Error('upstream status ' + statusCode))
+              return false
+            }
+            return handler.onHeaders?.(statusCode, rawHeaders, resume, statusText) ?? true
+          },
+        })
+        return baseDispatcher.dispatch(opts, wrapped)
+      }
+    })()
+
+    const outbound = new UpstreamSocket(target, {
+      dispatcher,
+      headers: forwarded(request),
+    })
     const pending: (string | Buffer)[] = []
     let client: import('ws').WebSocket | undefined
     let socketClosed = false
+    let responded = false
+
+    const writeFailure = () => {
+      if (responded || socketClosed || socket.destroyed) return
+      responded = true
+      if (rejected) {
+        const lines = [
+          'HTTP/1.1 ' + rejected.status + ' ' + rejected.statusText,
+          'connection: close',
+          'content-length: 0',
+          ...rejected.headers,
+        ]
+        socket.end(lines.join('\r\n') + '\r\n\r\n')
+      } else {
+        socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+      }
+    }
 
     const onSocketGone = () => {
       socketClosed = true
@@ -189,15 +280,19 @@ export function create(options: create.Options): http.Server {
     outbound.addEventListener('error', () => {
       pending.length = 0
       if (client) closeClient(client, 1011, 'chatgpt.com closed the relay')
-      else if (!socketClosed && !socket.destroyed)
-        socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+      else writeFailure()
     })
     outbound.addEventListener('open', () => {
       if (socketClosed || socket.destroyed) {
         closeUpstream(outbound, 1000)
         return
       }
+      const attachHeaders = (headers: string[]) => {
+        for (const header of upgradeHeaders) headers.push(header)
+      }
+      sockets.once('headers', attachHeaders)
       sockets.handleUpgrade(request, socket, head, (accepted) => {
+        responded = true
         client = accepted
         accepted.on('message', (data, binary) => {
           const message = binary ? (data as Buffer) : data.toString()
@@ -236,8 +331,7 @@ export function create(options: create.Options): http.Server {
     outbound.addEventListener('close', (event) => {
       pending.length = 0
       if (client) closeClient(client, event.code, event.reason)
-      else if (!socketClosed && !socket.destroyed)
-        socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+      else writeFailure()
     })
   })
 

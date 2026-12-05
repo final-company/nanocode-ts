@@ -4,11 +4,12 @@ import type * as App from './App.ts'
 const requestHeaders: Record<Contracts.ModelProvider, RegExp> = {
   antigravity: /^(accept|content-type|x-goog-api-client|x-goog-user-project)$/,
   claude: /^(accept|content-type|anthropic-version|anthropic-beta|x-nanocode-hedge)$/,
-  codex: /^(accept|content-type|x-session-affinity|x-nanocode-hedge)$/,
+  codex:
+    /^(accept|content-type|openai-beta|session-id|thread-id|x-client-request-id|x-codex-beta-features|x-codex-turn-metadata|x-codex-turn-state|x-codex-window-id|x-nanocode-hedge|x-openai-exclude|x-openai-exclude-stream-fields|x-openai-internal-codex-responses-lite|x-session-affinity)$/,
 }
 
 const responseHeader =
-  /^(content-type|request-id|x-request-id|retry-after|x-should-retry|anthropic-ratelimit-[a-z0-9-]+|x-ratelimit-[a-z0-9-]+|openai-model|openai-processing-ms|cf-aig-[a-z0-9-]+)$/
+  /^(content-type|request-id|x-request-id|retry-after|x-should-retry|x-codex-turn-state|x-codex-websocket-max-message-bytes|x-reasoning-included|anthropic-ratelimit-[a-z0-9-]+|x-ratelimit-[a-z0-9-]+|openai-model|openai-processing-ms|cf-aig-[a-z0-9-]+)$/
 
 function json(value: unknown, status = 200): Response {
   return Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
@@ -184,8 +185,11 @@ async function model(
       'AI Gateway uses API-key authentication; set MODEL_AUTH to api_key',
     )
   const headers: Record<string, string> = {}
-  for (const [name, value] of dispatch.headers)
-    if (allowed.test(name.toLowerCase())) headers[name.toLowerCase()] = value
+  for (const [name, value] of dispatch.headers) {
+    const key = name.toLowerCase()
+    if (!allowed.test(key)) continue
+    headers[key] = key in headers ? headers[key] + ', ' + value : value
+  }
   const route = token === undefined ? undefined : streamedRoute(provider, dispatch.endpoint)
   if (token !== undefined && route)
     return relay(
@@ -223,14 +227,20 @@ async function model(
     }
     const gatewayRun = ai.gateway(gateway)
     try {
+      const codexEndpoint = new URL(dispatch.endpoint).pathname.endsWith('/responses/compact')
+        ? 'responses/compact'
+        : 'responses'
       return await gatewayRun.run(
         dispatch.endpoint.endsWith('/chat/completions')
           ? { provider: 'workers-ai', endpoint: 'v1/chat/completions', headers, query }
           : {
               provider: 'openai',
-              endpoint: 'responses',
+              endpoint: codexEndpoint,
               headers,
-              query: serviceTier ? { ...query, service_tier: serviceTier } : query,
+              query:
+                serviceTier && codexEndpoint === 'responses'
+                  ? { ...query, service_tier: serviceTier }
+                  : query,
             },
         { signal },
       )
@@ -286,8 +296,15 @@ function streamedRoute(
   provider: Contracts.ModelProvider,
   endpoint: string,
 ): { path: string; provider: string } | undefined {
-  if (provider === 'claude') return { path: '/v1/messages', provider: 'anthropic' }
-  if (provider === 'codex' && new URL(endpoint).pathname.endsWith('/responses'))
+  const pathname = new URL(endpoint).pathname
+  if (provider === 'claude')
+    return {
+      path: pathname.endsWith('/count_tokens') ? '/v1/messages/count_tokens' : '/v1/messages',
+      provider: 'anthropic',
+    }
+  if (provider === 'codex' && pathname.endsWith('/responses/compact'))
+    return { path: '/responses/compact', provider: 'openai' }
+  if (provider === 'codex' && pathname.endsWith('/responses'))
     return { path: '/responses', provider: 'openai' }
   return undefined
 }

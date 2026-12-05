@@ -8,7 +8,8 @@ export const proxies: Record<string, string> = {
   'api.anthropic.com': Tempo.gateway,
 }
 
-const forwardedHeaders = /^(accept|content-type|anthropic-version|anthropic-beta|x-nanocode-hedge)$/
+const forwardedHeaders =
+  /^(accept|content-type|anthropic-version|anthropic-beta|openai-beta|session-id|thread-id|x-client-request-id|x-codex-beta-features|x-codex-turn-metadata|x-codex-turn-state|x-codex-window-id|x-goog-api-client|x-nanocode-hedge|x-openai-exclude|x-openai-exclude-stream-fields|x-openai-internal-codex-responses-lite|x-session-affinity)$/
 
 function modelError(provider: string | undefined, status: number, message: string): Response {
   if (provider === 'codex')

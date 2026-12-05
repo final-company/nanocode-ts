@@ -23,9 +23,18 @@ const defaultMaxMemoryBytes = 24 * 1024 * 1024
 
 const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
 
-function defaultEndpoint(provider: Contracts.ModelProvider): string {
-  return provider === 'codex'
-    ? 'https://api.openai.com/v1/responses'
+export function defaultEndpoint(
+  provider: Contracts.ModelProvider,
+  subscription = false,
+): string {
+  if (provider === 'codex')
+    return subscription ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1'
+  if (provider === 'antigravity')
+    return subscription
+      ? 'https://daily-cloudcode-pa.googleapis.com'
+      : 'https://generativelanguage.googleapis.com'
+  return subscription
+    ? 'https://api.anthropic.com/v1/messages?beta=true'
     : 'https://api.anthropic.com/v1/messages'
 }
 
@@ -255,7 +264,7 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
           ? {}
           : { claude_orchestration: options.claudeOrchestration }),
         code_mode: options.codeMode ?? false,
-        endpoint: options.endpoint ?? defaultEndpoint(provider),
+        endpoint: options.endpoint ?? defaultEndpoint(provider, options.subscription ?? false),
         ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
         ...(options.logQuery ? { log_query: true } : {}),
         ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
@@ -525,7 +534,15 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       input.claude_orchestration === 'direct' || input.claude_orchestration === 'code_mode'
         ? input.claude_orchestration
         : undefined
-    const configKey = JSON.stringify([provider, model, orchestration, subscription])
+    const configKey = JSON.stringify([
+      provider,
+      model,
+      orchestration,
+      subscription,
+      options.codeMode ?? false,
+      options.instructions ?? null,
+      options.autoCompactWindowTokens ?? null,
+    ])
 
     const run = async (
       published?: Contracts.HostOptions['published'],
@@ -635,7 +652,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                       : { auto_compact_window_tokens: options.autoCompactWindowTokens }),
                     ...(orchestration === undefined ? {} : { claude_orchestration: orchestration }),
                     code_mode: options.codeMode ?? false,
-                    endpoint: defaultEndpoint(provider),
+                    endpoint: defaultEndpoint(provider, subscription),
                     ...(options.instructions === undefined
                       ? {}
                       : { instructions: options.instructions }),

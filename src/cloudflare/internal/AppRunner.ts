@@ -994,6 +994,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       provider,
       model ?? '',
       descriptor.subscription,
+      descriptor.codex_subscription,
       descriptor.claude_orchestration ?? 'code_mode',
       descriptor.codex_orchestration ?? 'code_mode',
       descriptor.executor_id ?? '',
@@ -1060,9 +1061,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const shell = openOptions.readOnly
       ? undefined
       : await buildShell(sql, scope, env, descriptor, authority, cellFetch.cell)
-    const codexEndpoint = descriptor.subscription
-      ? 'https://chatgpt.com/backend-api/codex'
-      : 'https://api.openai.com/v1'
+    const codexEndpoint =
+      provider === 'codex' && descriptor.subscription
+        ? 'https://chatgpt.com/backend-api/codex'
+        : 'https://api.openai.com/v1'
     const lingerMs = duration(env.MODEL_SOCKET_LINGER_MS, 'MODEL_SOCKET_LINGER_MS')
 
     let outboundFailed = false

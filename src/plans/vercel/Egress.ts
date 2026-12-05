@@ -83,18 +83,28 @@ export function subscription(
 
     return {
       dispatch: (request, signal) =>
-        Core.send(account, { provider: session.provider, ...request }, { signal }).catch(
-          (error: unknown) =>
-            Response.json(
-              {
-                error: {
-                  type: 'api_error',
-                  message: error instanceof Error ? error.message : String(error),
-                },
+        Core.send(
+          account,
+          { ...request, provider: ((request as { provider?: Plans.Provider | null }).provider ?? session.provider) },
+          { signal },
+        ).catch((error: unknown) => {
+          const name = error instanceof Error ? error.name : ''
+          const status =
+            error instanceof Core.DestinationError || name === 'DestinationError'
+              ? 403
+              : name === 'NotSignedInError' || name === 'RefreshError'
+                ? 401
+                : 502
+          return Response.json(
+            {
+              error: {
+                type: 'api_error',
+                message: error instanceof Error ? error.message : String(error),
               },
-              { status: 502 },
-            ),
-        ),
+            },
+            { status },
+          )
+        }),
       ...(session.provider === 'codex'
         ? {
             socket: {

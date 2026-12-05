@@ -520,7 +520,10 @@ export function runtime<E extends App.Env>(
         origin: request.origin,
         provider: request.provider ?? descriptor.provider ?? 'claude',
         subagent: request.subagent,
-        subscription: descriptor.subscription,
+        subscription:
+          request.provider != null && request.provider !== (descriptor.provider ?? 'claude')
+            ? false
+            : descriptor.subscription,
         ...(descriptor.payer ? { payer: descriptor.payer } : {}),
       }
       host.modelStarted()

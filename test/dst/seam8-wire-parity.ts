@@ -1,0 +1,121 @@
+import * as assert from 'node:assert/strict'
+import * as ServerEvents from '../../src/client/ServerEvents.ts'
+import { defaultEndpoint } from '../../src/cloudflare/internal/WorkerRunner.ts'
+import * as VercelEgress from '../../src/plans/vercel/Egress.ts'
+import type * as Plans from '../../src/plans/Plans.ts'
+import type { SeamResult } from './seam1-lease.ts'
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a |= 0
+    a = (a + 0x6d2b79f5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+export async function runSeam8(seed: number): Promise<SeamResult> {
+  const rng = mulberry32(seed ^ 0x50415249)
+  let ops = 0
+
+  ops++
+  assert.equal(defaultEndpoint('codex', false), 'https://api.openai.com/v1')
+  assert.equal(defaultEndpoint('codex', true), 'https://chatgpt.com/backend-api/codex')
+  assert.equal(defaultEndpoint('claude', false), 'https://api.anthropic.com/v1/messages')
+  assert.equal(defaultEndpoint('claude', true), 'https://api.anthropic.com/v1/messages?beta=true')
+  assert.equal(defaultEndpoint('antigravity', false), 'https://generativelanguage.googleapis.com')
+  assert.equal(defaultEndpoint('antigravity', true), 'https://daily-cloudcode-pa.googleapis.com')
+
+  const sep = rng() < 0.5 ? '\r\n' : '\n'
+  const count = 3 + Math.floor(rng() * 5)
+  const expected: { data: string; event: string; id: string }[] = []
+  let raw = ''
+  for (let i = 0; i < count; i++) {
+    const event = i % 2 === 0 ? 'delta' : 'tool_result'
+    const id = 'ev_' + seed + '_' + i
+    const line1 = '{"turn":' + i + ',"seed":' + seed + '}'
+    const line2 = '  indented line ' + i
+    expected.push({ data: line1 + '\n' + line2, event, id })
+    raw +=
+      'id: ' +
+      id +
+      sep +
+      'event: ' +
+      event +
+      sep +
+      'data: ' +
+      line1 +
+      sep +
+      'data: ' +
+      line2 +
+      sep
+    if (i < count - 1) raw += sep
+  }
+
+  const bytes = new TextEncoder().encode(raw)
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let offset = 0
+      while (offset < bytes.length) {
+        const step = 1 + Math.floor(rng() * 9)
+        controller.enqueue(bytes.slice(offset, Math.min(bytes.length, offset + step)))
+        offset += step
+      }
+      controller.close()
+    },
+  })
+
+  const parsed: { data: string; event: string; id?: string }[] = []
+  for await (const ev of ServerEvents.parse(stream)) {
+    ops++
+    parsed.push(ev)
+  }
+  assert.deepEqual(parsed, expected)
+
+  ops++
+  const fakeAccount = {
+    async inject() {
+      const err = new Error('not signed in')
+      err.name = 'NotSignedInError'
+      throw err
+    },
+    async signedIn() {
+      return true
+    },
+  } as unknown as Plans.Account
+  const resolver = VercelEgress.subscription(() => fakeAccount)
+  const sub = await resolver({ account: 'acc_' + seed, provider: 'claude' })
+  assert.ok(sub)
+  const badDest = await sub.dispatch(
+    {
+      body: new Uint8Array(),
+      endpoint: 'https://evil.example.com/v1/messages',
+      headers: [],
+      method: 'POST',
+    },
+    new AbortController().signal,
+  )
+  assert.equal(badDest.status, 403)
+
+  const notSignedIn = await sub.dispatch(
+    {
+      body: new Uint8Array(),
+      endpoint: 'https://api.anthropic.com/v1/messages?beta=true',
+      headers: [],
+      method: 'POST',
+    },
+    new AbortController().signal,
+  )
+  assert.equal(notSignedIn.status, 401)
+
+  return {
+    invariants: [
+      'WorkerRunner defaultEndpoint matches canonical Claude/Codex/Antigravity API-key and subscription URLs',
+      'ServerEvents.parse handles CRLF, multi-line data, leading whitespace, chunk splits, and EOF flush',
+      'Vercel plan egress maps DestinationError to 403 and NotSignedInError to 401',
+    ],
+    ops,
+  }
+}

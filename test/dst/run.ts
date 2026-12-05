@@ -4,7 +4,7 @@ import { installDstHooks } from './hooks.ts'
 
 installDstHooks()
 
-type SeamName = 'lease' | 'memory' | 'egress' | 'relay' | 'planvault' | 'workspace'
+type SeamName = 'lease' | 'memory' | 'egress' | 'relay' | 'planvault' | 'workspace' | 'wire-egress' | 'wire-parity'
 
 function parseArgs(argv: readonly string[]): {
   seeds: number
@@ -38,13 +38,15 @@ function parseArgs(argv: readonly string[]): {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2))
-  const [s1, s2, s3, s4, s5, s6] = await Promise.all([
+  const [s1, s2, s3, s4, s5, s6, s7, s8] = await Promise.all([
     import('./seam1-lease.ts'),
     import('./seam2-memory.ts'),
     import('./seam3-egress.ts'),
     import('./seam4-relay.ts'),
     import('./seam5-planvault.ts'),
     import('./seam6-workspace.ts'),
+    import('./seam7-wire-egress.ts'),
+    import('./seam8-wire-parity.ts'),
   ])
 
   const seams: {
@@ -58,6 +60,8 @@ async function main(): Promise<void> {
     { name: 'relay', salt: 4, run: s4.runSeam4 },
     { name: 'planvault', salt: 5, run: s5.runSeam5 },
     { name: 'workspace', salt: 6, run: s6.runSeam6 },
+    { name: 'wire-egress', salt: 7, run: s7.runSeam7 },
+    { name: 'wire-parity', salt: 8, run: s8.runSeam8 },
   ]
 
   const selected = args.seam === 'all' ? seams : seams.filter((entry) => entry.name === args.seam)
