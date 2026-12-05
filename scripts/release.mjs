@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fingerprint, outputs, repository, root, tag } from './wasm.mjs'
@@ -143,7 +144,20 @@ try {
       repository +
       '#' +
       sha +
-      '`.',
+      '`.\n\n' +
+      outputs
+        .filter((name) => name.endsWith('.wasm'))
+        .map(
+          (name) =>
+            '- `' +
+            name +
+            '` sha256 `' +
+            createHash('sha256')
+              .update(readFileSync(join(root, 'dist', name)))
+              .digest('hex') +
+            '`',
+        )
+        .join('\n'),
   ])
 } finally {
   rmSync(scratch, { recursive: true, force: true })
