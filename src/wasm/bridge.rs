@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn chunk_put(id_lo: u32, id_hi: u32, pointer: *const u8, length: usize) -> u32;
     fn chunk_length(id_lo: u32, id_hi: u32) -> i32;
     fn chunk_get(id_lo: u32, id_hi: u32, pointer: *mut u8, length: usize) -> u32;
+    fn chunk_read(id_lo: u32, id_hi: u32, at: usize, pointer: *mut u8, length: usize) -> u32;
     fn chunk_drop(id_lo: u32, id_hi: u32);
     fn dispatch_body(
         id: u32,
@@ -120,6 +121,12 @@ impl nanocode_sync::ExternalStore for HostChunkStore {
             return None;
         }
         Some(buf)
+    }
+
+    fn read_at(&self, id: u64, at: usize, out: &mut [u8]) -> bool {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        unsafe { chunk_read(lo, hi, at, out.as_mut_ptr(), out.len()) != 0 }
     }
 
     fn drop_blob(&self, id: u64) {

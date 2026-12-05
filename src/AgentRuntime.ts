@@ -125,6 +125,7 @@ type BodyPusher = {
   chunkPut(lo: number, hi: number, pointer: number, length: number): number
   chunkLength(lo: number, hi: number): number
   chunkGet(lo: number, hi: number, pointer: number, length: number): number
+  chunkRead(lo: number, hi: number, at: number, pointer: number, length: number): number
   chunkDrop(lo: number, hi: number): void
   clear(): void
 }
@@ -378,6 +379,12 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       readBytes(pointer, length).set(chunk)
       return chunk.byteLength
     },
+    chunkRead: (lo: number, hi: number, at: number, pointer: number, length: number) => {
+      const chunk = chunks.get(key(lo, hi))
+      if (!chunk || at + length > chunk.byteLength) return 0
+      readBytes(pointer, length).set(chunk.subarray(at, at + length))
+      return 1
+    },
     chunkDrop: (lo: number, hi: number) => {
       chunks.delete(key(lo, hi))
     },
@@ -426,6 +433,8 @@ export async function localEngine(
     chunk_length: (lo: number, hi: number) => pusher.chunkLength(lo, hi),
     chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
       pusher.chunkGet(lo, hi, pointer, length),
+    chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
+      pusher.chunkRead(lo, hi, at, pointer, length),
     chunk_drop: (lo: number, hi: number) => pusher.chunkDrop(lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       host.dispatch(id, bytes(pointer, length)),
@@ -3598,6 +3607,8 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     chunk_length: (lo: number, hi: number) => active.pusher.chunkLength(lo, hi),
     chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
       active.pusher.chunkGet(lo, hi, pointer, length),
+    chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
+      active.pusher.chunkRead(lo, hi, at, pointer, length),
     chunk_drop: (lo: number, hi: number) => active.pusher.chunkDrop(lo, hi),
     dispatch: (id: number, pointer: number, length: number) =>
       active.host.dispatch(id, bytes(pointer, length)),
