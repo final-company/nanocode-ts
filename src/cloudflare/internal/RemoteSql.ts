@@ -7,6 +7,7 @@ export type CommitOptions = {
   bind?: Record<string, string> | undefined
   clear_pending_turn?: string | undefined
   session_id?: string | undefined
+  set_metadata?: Record<string, string> | undefined
 }
 
 export type Host = Contracts.SqlHost & {
@@ -94,6 +95,9 @@ export function create(
           ? {}
           : { clear_pending_turn: commit.clear_pending_turn }),
         ...(commit.session_id === undefined ? {} : { session_id: commit.session_id }),
+        ...(pendingCommit?.set_metadata === undefined && commit.set_metadata === undefined
+          ? {}
+          : { set_metadata: { ...pendingCommit?.set_metadata, ...commit.set_metadata } }),
       }
     },
     epoch: options.epoch,
@@ -119,6 +123,7 @@ export function create(
         kind,
         operation,
         ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
+        ...(attached?.set_metadata === undefined ? {} : { set_metadata: attached.set_metadata }),
         statements,
       })
       if (result.kind === 'stale')

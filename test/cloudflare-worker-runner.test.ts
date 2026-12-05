@@ -1034,6 +1034,55 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('GET /events preserves run.started route metadata both warm and after cold workerd restart', async () => {
+    const session = 'run-config-cold-events'
+    const turn = await postTurn(running.base, session, {
+      prompt: 'verify run.started route metadata persistence',
+      request_id: 'rc1',
+    })
+    Assert.equal(turn.status, 200, turn.body)
+    Assert.ok(!turn.body.includes('event: error'), turn.body)
+
+    const findRunStarted = async () => {
+      const res = await fetch(running.base + '/sessions/' + session + '/events?after=0&limit=50', {
+        headers: authHeaders,
+      })
+      Assert.equal(res.status, 200)
+      const page = (await res.json()) as {
+        events: Array<{
+          event?: {
+            event?: { payload?: Record<string, unknown>; type?: string }
+            source?: string
+          }
+        }>
+      }
+      const hit = page.events.find(
+        (entry) => entry.event?.source === 'agent' && entry.event?.event?.type === 'run.started',
+      )
+      return hit?.event?.event?.payload
+    }
+
+    const warmPayload = await findRunStarted()
+    Assert.equal(warmPayload?.transport, 'messages_sse', JSON.stringify(warmPayload))
+    Assert.equal(typeof warmPayload?.effort, 'string', JSON.stringify(warmPayload))
+    Assert.ok(String(warmPayload?.effort).length > 0, JSON.stringify(warmPayload))
+    Assert.equal(typeof warmPayload?.model, 'string', JSON.stringify(warmPayload))
+    Assert.equal(typeof warmPayload?.orchestration, 'string', JSON.stringify(warmPayload))
+
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
+
+    const coldPayload = await findRunStarted()
+    Assert.equal(coldPayload?.transport, warmPayload?.transport, JSON.stringify(coldPayload))
+    Assert.equal(coldPayload?.effort, warmPayload?.effort, JSON.stringify(coldPayload))
+    Assert.equal(coldPayload?.model, warmPayload?.model, JSON.stringify(coldPayload))
+    Assert.equal(
+      coldPayload?.orchestration,
+      warmPayload?.orchestration,
+      JSON.stringify(coldPayload),
+    )
+  })
+
   test('bce3756 split-brain session is preserved intact by WorkerRunner and SessionMigration', async () => {
     const session = 'bce3756-split'
     const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })

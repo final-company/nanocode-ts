@@ -142,6 +142,7 @@ const boundKeys = [
   'model',
   'model_provider',
   'payer',
+  'run_config',
   'subagents',
 ] as const
 
@@ -341,6 +342,10 @@ export function transaction(
       if (options.bind) {
         for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
       }
+      if (options.set_metadata) {
+        for (const [key, value] of Object.entries(options.set_metadata))
+          options.metadata.set(key, value)
+      }
       return {
         kind: 'rows',
         rows: store.transaction(
@@ -367,6 +372,7 @@ export declare namespace transaction {
     kind: Contracts.SqlKind
     operation: string
     session_id?: string | undefined
+    set_metadata?: Record<string, string> | undefined
     statements: Contracts.Statement[]
   }
   type ReturnType =

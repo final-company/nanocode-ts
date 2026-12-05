@@ -226,9 +226,11 @@ type RunnerRef<E extends App.Env> = {
   handPending: Set<Promise<unknown>>
   handVersion: number
   live: (events: Contracts.LoggedEvent[]) => void
+  metadata: Record<string, string>
   pendingSteers: Lease.PendingSteer[]
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
   releaseHands: () => void
+  remoteSql?: RemoteSql.Host | undefined
   scope: string
   steerAcks: Map<string, number[]>
   steering: Set<Promise<void>>
@@ -252,6 +254,109 @@ type WarmSession<E extends App.Env> = {
   sessionDate: string
   sessionId: string
   watched: boolean
+}
+
+const runConfigKeys = [
+  'effort',
+  'model',
+  'orchestration',
+  'reasoning_mode',
+  'transport',
+  'websocket_url',
+] as const
+
+function parseEventObject(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined
+}
+
+function runStartedPayload(raw: unknown): Record<string, unknown> | undefined {
+  const outer = parseEventObject(raw)
+  if (!outer) return undefined
+  const inner =
+    outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+      ? (outer.event as Record<string, unknown>)
+      : outer
+  if (inner.type !== 'run.started') return undefined
+  return inner.payload && typeof inner.payload === 'object'
+    ? (inner.payload as Record<string, unknown>)
+    : undefined
+}
+
+function captureRunConfig<E extends App.Env>(
+  ref: RunnerRef<E>,
+  events: readonly Contracts.LoggedEvent[],
+): void {
+  for (const entry of events) {
+    const payload = runStartedPayload(entry.event)
+    if (!payload) continue
+    const next: Record<string, string> = {}
+    for (const field of runConfigKeys) {
+      const value = payload[field]
+      if (typeof value === 'string' && value.length > 0) next[field] = value
+    }
+    if (Object.keys(next).length === 0) continue
+    const serialized = JSON.stringify(next)
+    if (ref.metadata.run_config === serialized) continue
+    ref.metadata.run_config = serialized
+    ref.remoteSql?.commitNext({
+      set_metadata: { [`run_config:${ref.scope}`]: serialized },
+    })
+  }
+}
+
+function enrichRunStarted(
+  events: readonly Contracts.LoggedEvent[],
+  runConfigJson: string | undefined,
+): Contracts.LoggedEvent[] {
+  if (!runConfigJson || events.length === 0) return [...events]
+  let config: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(runConfigJson) as unknown
+    if (!parsed || typeof parsed !== 'object') return [...events]
+    config = parsed as Record<string, unknown>
+  } catch {
+    return [...events]
+  }
+  return events.map((entry) => {
+    const wasString = typeof entry.event === 'string'
+    const outer = parseEventObject(entry.event)
+    if (!outer) return entry
+    const isWrapped =
+      outer.source === 'agent' && outer.event !== null && typeof outer.event === 'object'
+    const inner = isWrapped ? (outer.event as Record<string, unknown>) : outer
+    if (inner.type !== 'run.started') return entry
+    const payload =
+      inner.payload && typeof inner.payload === 'object'
+        ? (inner.payload as Record<string, unknown>)
+        : undefined
+    if (!payload) return entry
+    let changed = false
+    const nextPayload: Record<string, unknown> = { ...payload }
+    for (const field of runConfigKeys) {
+      const current = nextPayload[field]
+      const value = config[field]
+      if (
+        (current === undefined || current === null || current === '') &&
+        typeof value === 'string' &&
+        value.length > 0
+      ) {
+        nextPayload[field] = value
+        changed = true
+      }
+    }
+    if (!changed) return entry
+    const nextInner = { ...inner, payload: nextPayload }
+    const nextOuter = isWrapped ? { ...outer, event: nextInner } : nextInner
+    return { ...entry, event: wasString ? JSON.stringify(nextOuter) : nextOuter }
+  })
 }
 
 function childEvents(events: readonly Contracts.LoggedEvent[]): unknown[] {
@@ -1907,6 +2012,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     ref.published = (events, bytes) => {
+      captureRunConfig(ref, events)
       extra?.onPublished?.(events, bytes)
       if (ref.watched) {
         if (bufferedEvents.length > 0) {
@@ -1925,6 +2031,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     ref.live = (events) => {
+      captureRunConfig(ref, events)
       extra?.onLive?.(events)
       if (ref.watched) {
         void stub
@@ -2168,6 +2275,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     await evictOldest(retireBytes)
     await retiring
 
+    const nextMeta: Record<string, string> = {
+      ...begun.metadata,
+      authority: identity,
+      claude_orchestration: descriptor.claude_orchestration ?? 'code_mode',
+      codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
+      executor: descriptor.executor_id ?? '',
+      model_provider: descriptor.provider ?? 'claude',
+      ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
+      ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
+      ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
+    }
+
     const ref: RunnerRef<E> = {
       abort: new AbortController(),
       attachedHands,
@@ -2184,6 +2303,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       handPending: new Set(),
       handVersion: begun.sideband?.hand_version ?? 0,
       live: () => {},
+      metadata: nextMeta,
       pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
       published: () => {},
       releaseHands: () => {},
@@ -2200,6 +2320,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       onSideband: (sideband) => applySideband(ref, sideband),
       valueLimit: begun.value_limit,
     })
+    ref.remoteSql = remoteSql
 
     if (!initialized) {
       remoteSql.commitNext({
@@ -2286,18 +2407,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         throw error
       })
       await drainDelivery.flush()
-    }
-
-    const nextMeta: Record<string, string> = {
-      ...begun.metadata,
-      authority: identity,
-      claude_orchestration: descriptor.claude_orchestration ?? 'code_mode',
-      codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
-      executor: descriptor.executor_id ?? '',
-      model_provider: descriptor.provider ?? 'claude',
-      ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
-      ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
-      ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
     }
 
     const session: WarmSession<E> = {
@@ -2803,6 +2912,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       handPending: new Set(),
       handVersion: 0,
       live: () => {},
+      metadata: { ...meta.metadata },
       pendingSteers: [],
       published: () => {},
       releaseHands: () => {},
@@ -3049,12 +3159,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const key = warmKey(account, name, scope)
     const held = warm.get(key)
     let page: Contracts.LogPage
+    let runConfig: string | undefined
     if (held && held.runtime.reusable) {
       held.ref.env = env
       held.ref.stub = stub
+      runConfig = held.metadata.run_config
       page = await withWarmRead(key, held.runtime, () => held.runtime.page(scope, after, limit))
     } else {
       const meta = await stub.readOpen({ scope })
+      runConfig = meta.metadata.run_config
       if (!meta.has_gates && !meta.has_legacy_log) {
         page = { events: [], has_more: false, next_cursor: after }
       } else {
@@ -3065,6 +3178,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await runtime.dispose().catch(() => undefined)
         }
       }
+    }
+    if (runConfig && page.events.length > 0) {
+      page = { ...page, events: enrichRunStarted(page.events, runConfig) }
     }
 
     if (!wantsStream) return json(page)
@@ -3375,7 +3491,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               break
             }
           }
-          return json({ events: matched, has_more: hasMore, next_cursor: cursor })
+          const runConfig = reusable ? reusable.metadata.run_config : meta?.metadata.run_config
+          const enriched = runConfig ? enrichRunStarted(matched, runConfig) : matched
+          return json({ events: enriched, has_more: hasMore, next_cursor: cursor })
         } finally {
           if (dispose) await runtime.dispose().catch(() => undefined)
         }
