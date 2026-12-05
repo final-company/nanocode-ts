@@ -1,4 +1,6 @@
 import * as assert from 'node:assert/strict'
+import * as Fs from 'node:fs'
+import * as Path from 'node:path'
 import * as ServerEvents from '../../src/client/ServerEvents.ts'
 import { defaultEndpoint } from '../../src/cloudflare/internal/WorkerRunner.ts'
 import * as VercelEgress from '../../src/plans/vercel/Egress.ts'
@@ -110,11 +112,30 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
   )
   assert.equal(notSignedIn.status, 401)
 
+  ops++
+  const repoRoot = Path.resolve(import.meta.dirname, '..', '..')
+  const wasmSrc = Fs.readFileSync(Path.join(repoRoot, 'src', 'wasm.rs'), 'utf8')
+  const contractsSrc = Fs.readFileSync(Path.join(repoRoot, 'src', 'Contracts.ts'), 'utf8')
+  const codexBlockIdx = wasmSrc.indexOf('fn codex_harness(')
+  assert.ok(codexBlockIdx >= 0, 'codex_harness must exist in src/wasm.rs')
+  const nextFnIdx = wasmSrc.indexOf('\nfn ', codexBlockIdx + 1)
+  const codexBlock = wasmSrc.slice(codexBlockIdx, nextFnIdx === -1 ? wasmSrc.length : nextFnIdx)
+  assert.ok(
+    codexBlock.includes('.per_session_prompt_cache_key()'),
+    'codex_harness in src/wasm.rs must enable .per_session_prompt_cache_key() to avoid cross-session prefix cache collisions',
+  )
+  assert.ok(
+    wasmSrc.includes('environment = environment.git_status(status.as_str())') &&
+      contractsSrc.includes('git_status?: string'),
+    'AgentEnvironment/HandEnvironment git_status must propagate into ClaudeEnvironment in src/wasm.rs',
+  )
+
   return {
     invariants: [
       'WorkerRunner defaultEndpoint matches canonical Claude/Codex/Antigravity API-key and subscription URLs',
       'ServerEvents.parse handles CRLF, multi-line data, leading whitespace, chunk splits, and EOF flush',
       'Vercel plan egress maps DestinationError to 403 and NotSignedInError to 401',
+      'WASM codex_harness enables per_session_prompt_cache_key and forwards git_status into ClaudeEnvironment',
     ],
     ops,
   }

@@ -36,6 +36,7 @@ export type HandEnvironment = {
   os_version?: string
   shell?: string
   git_repository?: boolean
+  git_status?: string
 }
 
 export type HandPermission = 'granted' | 'prompt' | 'denied'
@@ -91,6 +92,7 @@ export type AgentEnvironment = {
   shell?: string
   timezone?: string
   project_instructions?: string
+  git_status?: string
 }
 
 export type CodexOptions = {

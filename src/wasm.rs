@@ -503,6 +503,8 @@ struct Environment {
     timezone: Option<String>,
     #[serde(default)]
     project_instructions: Option<String>,
+    #[serde(default)]
+    git_status: Option<String>,
 }
 
 impl Environment {
@@ -556,6 +558,9 @@ impl Environment {
         }
         if let Some(text) = &self.project_instructions {
             environment = environment.project_instructions(text.as_str());
+        }
+        if let Some(status) = &self.git_status {
+            environment = environment.git_status(status.as_str());
         }
         environment
     }
