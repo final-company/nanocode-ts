@@ -139,6 +139,7 @@ const boundKeys = [
   'claude_orchestration',
   'codex_orchestration',
   'executor',
+  'hand',
   'model',
   'model_provider',
   'payer',
@@ -340,7 +341,14 @@ export function transaction(
       const epoch = current(options.metadata)
       if (epoch !== options.epoch) return { epoch, kind: 'stale' }
       if (options.bind) {
-        for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
+        for (const [key, value] of Object.entries(options.bind)) {
+          if (key.startsWith('hand:')) {
+            if (value) options.metadata.set(key, value)
+            else options.metadata.delete(key)
+          } else {
+            options.metadata.insert(key, value)
+          }
+        }
       }
       if (options.set_metadata) {
         for (const [key, value] of Object.entries(options.set_metadata))

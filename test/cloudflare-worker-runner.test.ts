@@ -1235,6 +1235,111 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('Cold workerd restart resumes an interrupted hand turn by waiting for the persisted hand to reconnect', async () => {
+    const session = 'hand-cold-recover'
+    const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(mintRes.status, 200)
+    const minted = (await mintRes.json()) as { token: string }
+
+    const connectHand = async (replyOutput?: string) => {
+      const wsBase = running.base.replace(/^http:/, 'ws:')
+      const ws = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
+        'bearer',
+        minted.token,
+      ])
+      let gotRequestResolve: (() => void) | undefined
+      const gotRequest = new Promise<void>((resolve) => {
+        gotRequestResolve = resolve
+      })
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('open', () => resolve(), { once: true })
+        ws.addEventListener('error', (event) => reject(event), { once: true })
+      })
+      ws.addEventListener('message', (event) => {
+        if (typeof event.data !== 'string') return
+        const frame = JSON.parse(event.data) as { id?: number; operation?: unknown; type?: string }
+        if (frame.type === 'request' && typeof frame.id === 'number') {
+          gotRequestResolve?.()
+          if (replyOutput !== undefined) {
+            const isExec =
+              typeof frame.operation === 'object' &&
+              frame.operation !== null &&
+              ('Execute' in frame.operation || 'Wait' in frame.operation)
+            ws.send(
+              JSON.stringify({
+                id: frame.id,
+                result: {
+                  Ok: isExec ? { cell: null, output: replyOutput, success: true } : null,
+                },
+                type: 'reply',
+              }),
+            )
+          }
+        }
+      })
+      ws.send(
+        JSON.stringify({
+          capabilities: [],
+          definitions: [],
+          name: 'devbox',
+          tools_only: false,
+          type: 'catalog',
+        }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return { gotRequest, ws }
+    }
+
+    const first = await connectHand()
+    const queued = await postTurn(
+      running.base,
+      session,
+      {
+        claude_orchestration: 'code_mode',
+        hand: 'devbox',
+        prompt: 'USE_EXEC_AFTER_CRASH text("recover")',
+        request_id: 'hr1',
+      },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    await first.gotRequest
+    first.ws.close()
+
+    await stopWorkerd(running)
+    running = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
+
+    // Trigger recovery BEFORE the hand reconnects.
+    const probe = await fetch(running.base + '/sessions/' + session + '/turns/hr1', {
+      headers: authHeaders,
+    })
+    Assert.equal(probe.status, 200, await probe.text())
+
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const second = await connectHand('recovered-hand-ok')
+    try {
+      let report: Record<string, unknown> = {}
+      const deadline = Date.now() + 15_000
+      while (Date.now() < deadline) {
+        const res = await fetch(running.base + '/sessions/' + session + '/turns/hr1', {
+          headers: authHeaders,
+        })
+        Assert.equal(res.status, 200)
+        report = (await res.json()) as Record<string, unknown>
+        if (report.status === 'completed' || report.status === 'failed') break
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      Assert.equal(report.status, 'completed', JSON.stringify(report))
+      Assert.ok(JSON.stringify(report).includes('recovered-hand-ok'), JSON.stringify(report))
+      Assert.ok(!JSON.stringify(report).includes('not connected'), JSON.stringify(report))
+    } finally {
+      second.ws.close()
+    }
+  })
+
   test('GET /events preserves run.started route metadata both warm and after cold workerd restart', async () => {
     const session = 'run-config-cold-events'
     const turn = await postTurn(running.base, session, {

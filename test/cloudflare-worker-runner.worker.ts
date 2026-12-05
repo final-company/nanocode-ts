@@ -148,7 +148,16 @@ async function fakeModel(
   const id = 'msg_' + modelSeq
   const useTool = !toolResult && promptText.includes('USE_TOOL')
   const bash = !toolResult && /USE_BASH (.+)$/.exec(promptText)?.[1]
-  const execCode = !toolResult && /USE_EXEC (.+)$/.exec(promptText)?.[1]
+  const firstUserText =
+    messages
+      .map((message) => (message.role === 'user' ? textOf(message.content) : ''))
+      .find((value) => value.length > 0) ?? ''
+  const execCode = !toolResult
+    ? /USE_EXEC(?:_AFTER_CRASH)? (.+)$/.exec(promptText)?.[1]
+    : firstUserText.includes('USE_EXEC_AFTER_CRASH') &&
+        textOf(toolResult.content).includes('interrupted by a host crash')
+      ? /USE_EXEC_AFTER_CRASH (.+)$/.exec(firstUserText)?.[1]
+      : undefined
   const block: [unknown, unknown] = execCode
     ? [
         { id: 'toolu_' + modelSeq, input: {}, name: 'exec', type: 'tool_use' },

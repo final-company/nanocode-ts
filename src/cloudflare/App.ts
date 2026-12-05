@@ -1034,7 +1034,14 @@ export function compose<E extends Env>(
         const epoch = Lease.current(this.metadata)
         if (epoch !== request.epoch) return { epoch, kind: 'stale' as const }
         if (request.bind) {
-          for (const [key, value] of Object.entries(request.bind)) this.metadata.insert(key, value)
+          for (const [key, value] of Object.entries(request.bind)) {
+            if (key.startsWith('hand:')) {
+              if (value) this.metadata.set(key, value)
+              else this.metadata.delete(key)
+            } else {
+              this.metadata.insert(key, value)
+            }
+          }
         }
         this.ensureTable('pending_turns')
         this.ctx.storage.sql.exec(

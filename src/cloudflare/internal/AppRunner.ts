@@ -1909,7 +1909,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       return json({ error: 'session executor is immutable; create a new session' }, 409)
     const executor = (input.executor as string | undefined) ?? boundExecutor ?? ''
     descriptor.executor_id = executor || undefined
-    descriptor.hand = input.hand as string | undefined
+    descriptor.hand =
+      input.hand !== undefined
+        ? (input.hand as string | undefined)
+        : typeof input.prompt === 'string'
+          ? undefined
+          : metadata.hand || undefined
 
     const boundProvider =
       (metadata.model_provider as Contracts.ModelProvider | undefined) ??
@@ -1988,6 +1993,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     if (descriptor.model !== undefined) entries[`model:${scope}`] = descriptor.model
     if (descriptor.payer !== undefined) entries[`payer:${scope}`] = descriptor.payer
+    entries[`hand:${scope}`] = descriptor.hand ?? ''
     if (descriptor.subagents !== undefined)
       entries[`subagents:${scope}`] = String(descriptor.subagents)
     return entries
@@ -1999,11 +2005,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     hand: string,
     attached: Lease.AttachedHand[],
     waitMs: number,
+    lease?: { epoch: number; heartbeatMs: number },
   ): Promise<Lease.AttachedHand[]> {
     const deadline = Date.now() + waitMs
+    let lastHeartbeat = Date.now()
     let hands = attached
     while (!hands.some((entry) => entry.hand === hand) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50))
+      if (lease && Date.now() - lastHeartbeat >= lease.heartbeatMs) {
+        lastHeartbeat = Date.now()
+        await stub.heartbeat?.({ epoch: lease.epoch }).catch(() => undefined)
+      }
       hands = (await stub.handList({ scope })).hands
     }
     return hands
@@ -2256,6 +2268,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             selected,
             begun.attached_hands ?? [],
             policy(env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
+            {
+              epoch: begun.epoch,
+              heartbeatMs: Math.max(
+                500,
+                Math.floor(policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS') / 2),
+              ),
+            },
           )
     const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
     const legacy = await SessionMigration.prepareLegacy({ begun, stub })
@@ -2353,6 +2372,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       remoteSql.commitNext({
         bind: metadataBindEntries(scope, descriptor),
         session_id: begun.session_id,
+      })
+    } else if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? '')) {
+      remoteSql.commitNext({
+        bind: { [`hand:${scope}`]: descriptor.hand ?? '' },
       })
     }
 
