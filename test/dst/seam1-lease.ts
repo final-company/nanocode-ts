@@ -425,6 +425,151 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
     assert.equal(wrRes.status, 200)
     const wrBody = (await wrRes.json()) as { status: string }
     assert.equal(wrBody.status, 'completed')
+
+    // Competing WorkerRunners sharing one GateStore without pre-turn tip() RPC:
+    // runner1 warms session -> runner2 fences epoch -> runner1 detects fenced append,
+    // evicts, reopens, and completes turn 3 cleanly. Also verify /idle + single-RPC resume.
+    const runner1 = WorkerRunner.create({
+      authenticate: () => 'acct-1',
+      egress: () => ({
+        async fetch() {
+          return Response.json({ ok: true })
+        },
+      }),
+      idleMs: 60_000,
+      maxWarmSessions: 2,
+      wasm: {} as unknown as WebAssembly.Module,
+    })
+    const runner2 = WorkerRunner.create({
+      authenticate: () => 'acct-1',
+      egress: () => ({
+        async fetch() {
+          return Response.json({ ok: true })
+        },
+      }),
+      idleMs: 60_000,
+      maxWarmSessions: 2,
+      wasm: {} as unknown as WebAssembly.Module,
+    })
+    const wrSess = 'wr-race-' + seed
+    const wrPost = (r: ReturnType<typeof WorkerRunner.create>, reqId: string, prompt: string) =>
+      r.fetch(
+        new Request('https://wr.local/sessions/' + wrSess + '/turns', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ prompt, request_id: reqId }),
+        }),
+        wrEnv,
+      )
+    const r1t1 = await wrPost(runner1, 'r1t1-' + seed, 'turn one')
+    assert.equal(r1t1.status, 200)
+    assert.equal(((await r1t1.json()) as { status: string }).status, 'completed')
+
+    // Uncontested warm turn on runner1: verify zero extra tip() RPCs (mock does 2 appends: submit+drive).
+    const gsEntry = gateMap.get('acct-1\0' + wrSess)
+    assert.ok(gsEntry, 'gate store entry must exist')
+    const origTip = gsEntry.inst.tip.bind(gsEntry.inst)
+    let warmTipCalls = 0
+    gsEntry.inst.tip = (s) => {
+      warmTipCalls++
+      return origTip(s)
+    }
+    const rpcsBeforeWarm = gsEntry.inst.stats().rpc_calls
+    const r1t2 = await wrPost(runner1, 'r1t2-' + seed, 'turn two warm')
+    assert.equal(r1t2.status, 200)
+    assert.equal(((await r1t2.json()) as { status: string }).status, 'completed')
+    gsEntry.inst.tip = origTip
+    const rpcsWarmDelta = gsEntry.inst.stats().rpc_calls - rpcsBeforeWarm
+    assert.equal(warmTipCalls, 0, 'warm turn must make 0 tip() RPCs, got ' + warmTipCalls)
+    assert.ok(rpcsWarmDelta <= 2, 'warm turn must take <= 2 DO RPCs in mock, got ' + rpcsWarmDelta)
+
+    // runner2 takes over session (bumps epoch), then runner1 runs again and self-heals on fence.
+    const r2t3 = await wrPost(runner2, 'r2t3-' + seed, 'turn three fenced')
+    assert.equal(r2t3.status, 200)
+    assert.equal(((await r2t3.json()) as { status: string }).status, 'completed')
+
+    const r1t4 = await wrPost(runner1, 'r1t4-' + seed, 'turn four recover after fence')
+    assert.equal(r1t4.status, 200)
+    assert.equal(((await r1t4.json()) as { status: string }).status, 'completed')
+
+    // Idle eviction via /idle + cold resume on runner2.
+    const idleRes = await runner1.fetch(
+      new Request('https://wr.local/sessions/' + wrSess + '/idle', { method: 'POST' }),
+      wrEnv,
+    )
+    assert.equal(idleRes.status, 200)
+    await runner2.evict()
+    const r2t5 = await wrPost(runner2, 'r2t5-' + seed, 'turn five cold resume')
+    assert.equal(r2t5.status, 200)
+    assert.equal(((await r2t5.json()) as { status: string }).status, 'completed')
+    await runner1.evict()
+    await runner2.evict()
+    ops += 6
+
+    // Gap 5: Lease-safe alarm() during a long streaming turn (> 2x RECOVERY_DELAY_MS).
+    // Heartbeat keeps lease alive so alarm() re-arms instead of stealing epoch.
+    if (seed % 25 === 0) {
+      const longName = 'long-stream-' + seed
+      const longKey = JSON.stringify(['acct-1', longName])
+      const longEnv = { ...envA, RECOVERY_DELAY_MS: '60' }
+      const origHook = runtimeRegistry.faults.onBeforeTurnComplete
+      runtimeRegistry.faults.onBeforeTurnComplete = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+      }
+      let alarmFired = 0
+      let epochBefore = 0
+      let epochAfter = 0
+      try {
+        const longCtx = createExecutionContext(false)
+        const turnPromise = appA.fetch(
+          new Request('https://app.local/sessions/' + longName + '/turns', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: 'long streaming turn', request_id: 'ls-' + seed }),
+          }),
+          longEnv,
+          longCtx,
+        )
+        // Fire DO alarm twice mid-turn after the heartbeat interval (30ms) has fired.
+        await new Promise((resolve) => setTimeout(resolve, 55))
+        const longEntry = doMap.get(longKey)!
+        assert.ok(longEntry, 'long-stream DO entry must exist')
+        const longStub = (
+          envA.SESSIONS as unknown as {
+            idFromName(n: string): unknown
+            get(id: unknown): { alarm(): Promise<void> }
+          }
+        ).get((envA.SESSIONS as unknown as { idFromName(n: string): unknown }).idFromName(longKey))
+        epochBefore = Number(
+          longEntry.state.storage.sql
+            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .toArray()[0]?.value ?? 0,
+        )
+        await longStub.alarm()
+        alarmFired++
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        await longStub.alarm()
+        alarmFired++
+        const longRes = await turnPromise
+        assert.equal(longRes.status, 202)
+        await longCtx.flush()
+        epochAfter = Number(
+          longEntry.state.storage.sql
+            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .toArray()[0]?.value ?? 0,
+        )
+      } finally {
+        runtimeRegistry.faults.onBeforeTurnComplete = origHook
+      }
+      assert.ok(alarmFired >= 2, 'alarm must have fired during long turn')
+      assert.equal(
+        epochAfter,
+        epochBefore,
+        'alarm() stole lease during active heartbeated turn: ' + epochBefore + ' -> ' + epochAfter,
+      )
+      await appA.deleteSession(longEnv, { account: 'acct-1', name: longName })
+      ops += 2
+    }
     for (const e of gateMap.values()) e.state.close()
     gateState.close()
 

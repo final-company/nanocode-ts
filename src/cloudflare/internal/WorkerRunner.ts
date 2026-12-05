@@ -17,16 +17,13 @@ const defaultIdleMs = 5_000
 
 const defaultMaxWarmSessions = 1
 
-const defaultRetireBytes = 10 * 1024 * 1024
+const defaultRetireBytes = 24 * 1024 * 1024
 
-const defaultMaxMemoryBytes = 24 * 1024 * 1024
+const defaultMaxMemoryBytes = 64 * 1024 * 1024
 
 const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
 
-export function defaultEndpoint(
-  provider: Contracts.ModelProvider,
-  subscription = false,
-): string {
+export function defaultEndpoint(provider: Contracts.ModelProvider, subscription = false): string {
   if (provider === 'codex')
     return subscription ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1'
   if (provider === 'antigravity')
@@ -54,12 +51,25 @@ function isSnapshot(digest: Uint8Array, id: string): boolean {
   return true
 }
 
+function hexDigest(digest: Uint8Array): string {
+  let out = ''
+  for (let index = 0; index < digest.length; index++) {
+    const value = digest[index]!
+    out += (value < 16 ? '0' : '') + value.toString(16)
+  }
+  return out
+}
+
 type Prefetched = {
+  check: bigint | null
   claimed: boolean
+  claimedHead: Contracts.GateHead
   id: string
   live: Contracts.GateLive | null | undefined
-  opened: GateStore.Opened
+  liveAfter: number
+  liveHead: Contracts.GateHead | null
   snapshot: Uint8Array | null | undefined
+  templates: Map<string, Uint8Array> | undefined
 }
 
 function cached(store: () => GateStore.Client, options: cached.Options = {}): cached.ReturnType {
@@ -71,12 +81,21 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
   async function open(session: Contracts.GateSession): Promise<Prefetched> {
     opened = true
     const found = await store().open(session)
+    let templates: Map<string, Uint8Array> | undefined
+    if (found.templates && found.templates.length > 0) {
+      templates = new Map()
+      for (const entry of found.templates) templates.set(hexDigest(entry.digest), entry.body)
+    }
     prefetched = {
+      check: found.check,
       claimed: false,
+      claimedHead: found.claimed,
       id: session.id,
       live: found.live,
-      opened: found,
+      liveAfter: found.live_after ?? 0,
+      liveHead: found.live?.head ?? null,
       snapshot: found.snapshot,
+      templates,
     }
     return prefetched
   }
@@ -105,19 +124,25 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
     async claim(session) {
       const current = prefetched
       const found = current?.id === session.id && !current.claimed ? current : await open(session)
-      const head = found.opened.claimed
+      const head = found.claimedHead
       found.claimed = true
       if (found.live !== undefined) found.live = { gates: found.live?.gates ?? [], head }
-      known = { check: found.opened.check, head }
+      known = { check: found.check, head }
       onHead(head, session.key)
       return head
+    },
+    clearPrefetched() {
+      if (!prefetched) return
+      prefetched.live = undefined
+      prefetched.snapshot = undefined
+      prefetched.templates = undefined
     },
     known(tip) {
       known = tip ?? undefined
     },
     async live(session) {
       const found = await opening(session)
-      if (!found || found.live === undefined) return store().live(session)
+      if (!found || found.live === undefined || found.liveAfter > 0) return store().live(session)
 
       const live = found.live
       found.live = undefined
@@ -126,12 +151,13 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
     },
     async liveAfter(request) {
       const found = await opening(request.session)
-      if (!found || found.live === undefined) return store().liveAfter(request)
+      if (!found || found.live === undefined || request.after < found.liveAfter)
+        return store().liveAfter(request)
 
       const live = found.live
       found.live = undefined
       if (live === null) throw new Error('the session was never claimed')
-      const first = live.head.root === 0 ? 1 : live.head.root
+      const first = Math.max(live.head.root === 0 ? 1 : live.head.root, found.liveAfter + 1)
       const start = Math.max(0, request.after + 1 - first)
       const end =
         request.until === undefined ? live.gates.length : Math.max(start, request.until + 1 - first)
@@ -142,10 +168,16 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
     },
     template(digest) {
       const current = prefetched
-      if (current?.snapshot !== undefined && isSnapshot(digest, current.id)) {
-        const snapshot = current.snapshot
-        current.snapshot = undefined
-        return snapshot
+      if (current) {
+        if (current.snapshot !== undefined && isSnapshot(digest, current.id)) {
+          const snapshot = current.snapshot
+          current.snapshot = undefined
+          return snapshot
+        }
+        if (current.templates && digest.length === 32) {
+          const hit = current.templates.get(hexDigest(digest))
+          if (hit !== undefined) return hit
+        }
       }
       return store().template(digest)
     },
@@ -156,8 +188,7 @@ function cached(store: () => GateStore.Client, options: cached.Options = {}): ca
       if (!found) return store().tip(session)
       if (found.claimed) return known ?? store().tip(session)
 
-      const live = found.opened.live
-      return live === null ? null : { check: found.opened.check, head: live.head }
+      return found.liveHead === null ? null : { check: found.check, head: found.liveHead }
     },
   }
 }
@@ -168,6 +199,7 @@ declare namespace cached {
   }
 
   type ReturnType = Contracts.GateShard & {
+    clearPrefetched(): void
     known(tip: Contracts.GateTip | null | undefined): void
   }
 }
@@ -190,7 +222,9 @@ type WarmEntry = {
 }
 
 function grown(entry: WarmEntry, options: grown.Options): boolean {
-  return entry.fresh !== undefined && entry.runtime.memoryBytes - entry.fresh > options.retireBytes
+  const bytes = entry.runtime.memoryBytes
+  if (bytes > defaultMaxMemoryBytes && options.retireBytes <= defaultMaxMemoryBytes) return true
+  return entry.fresh !== undefined && bytes - entry.fresh > options.retireBytes
 }
 
 declare namespace grown {
@@ -242,8 +276,9 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
   const memoryBudget = options.memoryBudget ?? Sql.valueLimitBytes
   const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
     gate_shard: GateStore.shardHost(options.store),
+    ...(options.gateSnapshots ? { gate_snapshots: true } : {}),
     // A Worker holds no pending turns of its own: write each prompt before reporting it running.
-    log_acknowledge_started: true,
+    log_acknowledge_started: options.acknowledgeStarted ?? true,
     live: options.live ?? (() => {}),
     log_restarts: options.restarts ?? 4,
     log_retained_turns: options.retainedTurns,
@@ -295,11 +330,13 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
 
 export declare namespace runTurn {
   type Options = {
+    acknowledgeStarted?: boolean | undefined
     autoCompactWindowTokens?: number | undefined
     claudeOrchestration?: Contracts.ClaudeOrchestration | undefined
     codeMode?: boolean | undefined
     dispatch: Contracts.RuntimeOptions['dispatch']
     endpoint?: string | undefined
+    gateSnapshots?: boolean | undefined
     instructions?: string | undefined
     live?: Contracts.HostOptions['live'] | undefined
     logQuery?: boolean | undefined
@@ -353,6 +390,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const idleMs = options.idleMs ?? defaultIdleMs
   const maxWarmSessions = options.maxWarmSessions ?? defaultMaxWarmSessions
   const retireBytes = options.retireBytes ?? defaultRetireBytes
+  const gateSnapshots = options.gateSnapshots ?? true
+  const acknowledgeStarted = options.acknowledgeStarted ?? false
   const warm = new Map<string, { entry: WarmEntry; ref: DispatchRef; store: cached.ReturnType }>()
   const active = new Map<string, number>()
   const queues = new Map<string, Promise<void>>()
@@ -385,8 +424,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     await next
   }
 
-  async function evictOldest(): Promise<void> {
-    while (warm.size >= maxWarmSessions && warm.size > 0) {
+  async function evictOldest(limit = Math.max(0, maxWarmSessions - 1), env?: E): Promise<void> {
+    while (warm.size > limit && warm.size > 0) {
       let oldest: string | undefined
       for (const key of warm.keys()) {
         if (active.has(key)) continue
@@ -394,6 +433,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         break
       }
       if (oldest === undefined) break
+      if (env !== undefined) {
+        const entry = warm.get(oldest)
+        if (entry)
+          entry.ref.stub = GateStore.connect(env.GATE_STORE, { shards: options.shards }).get(oldest)
+      }
       await evict(oldest)
     }
   }
@@ -424,7 +468,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         warm_sessions: warm.size,
       })
 
-    const match = /^\/sessions\/([^/]+)(?:\/(turns|metrics|delete))?$/.exec(url.pathname)
+    const match = /^\/sessions\/([^/]+)(?:\/(turns|metrics|delete|idle))?$/.exec(url.pathname)
     if (!match) return json({ error: 'route not found' }, 404)
 
     let name: string
@@ -451,9 +495,18 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     }
 
     if (route === 'delete' && request.method === 'POST') {
+      const current = warm.get(sessionKey)
+      if (current) current.ref.stub = stub
       await evict(sessionKey)
       await stub.destroy()
       return json({ deleted: true })
+    }
+
+    if (route === 'idle' && request.method === 'POST') {
+      const current = warm.get(sessionKey)
+      if (current) current.ref.stub = stub
+      await evict(sessionKey)
+      return json({ idled: true })
     }
 
     if (route !== 'turns' || request.method !== 'POST')
@@ -593,24 +646,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
               if (!usable) {
                 await evict(sessionKey)
                 held = undefined
-              } else if (
-                held.entry.epoch !== undefined &&
-                held.entry.sessionKeyHash !== undefined
-              ) {
-                const currentTip = await stub.tip({ id: sessionId, key: held.entry.sessionKeyHash })
-                if (
-                  currentTip !== null &&
-                  (currentTip.head.epoch !== held.entry.epoch ||
-                    currentTip.head.last !== held.entry.last)
-                ) {
-                  await evict(sessionKey)
-                  held = undefined
-                } else held.store.known(currentTip)
               }
             }
 
             if (!held) {
-              await evictOldest()
+              await evictOldest(Math.max(0, maxWarmSessions - 1), env)
               await retiring
               const ref: DispatchRef = {
                 dispatch,
@@ -635,7 +675,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
               })
               const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
                 gate_shard: GateStore.shardHost(store),
-                log_acknowledge_started: true,
+                ...(gateSnapshots ? { gate_snapshots: true } : {}),
+                log_acknowledge_started: acknowledgeStarted,
                 live: (events) => ref.live?.(events),
                 log_restarts: 4,
                 log_retained_turns: options.retainedTurns,
@@ -676,6 +717,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                       : {}),
                   },
                 )
+                store.clearPrefetched()
               } catch (error) {
                 await runtime.dispose().catch(() => undefined)
                 throw error
@@ -726,6 +768,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           const next = (active.get(sessionKey) ?? 1) - 1
           if (next <= 0) active.delete(sessionKey)
           else active.set(sessionKey, next)
+          if (warm.size > maxWarmSessions) await evictOldest(maxWarmSessions, env)
         }
       })
     }
@@ -768,11 +811,20 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     })
   }
 
-  return { GateStore: StoreClass, fetch }
+  async function evictSession(sessionKey?: string): Promise<void> {
+    if (sessionKey !== undefined) {
+      await evict(sessionKey)
+      return
+    }
+    for (const key of Array.from(warm.keys())) await evict(key)
+  }
+
+  return { GateStore: StoreClass, evict: evictSession, fetch }
 }
 
 export declare namespace create {
   type Options<E extends Env> = {
+    acknowledgeStarted?: boolean | undefined
     authenticate(
       request: Request,
       env: E,
@@ -780,6 +832,7 @@ export declare namespace create {
     autoCompactWindowTokens?: number | undefined
     codeMode?: boolean | undefined
     egress(env: E): App.PrivateBinding
+    gateSnapshots?: boolean | undefined
     idleMs?: number | undefined
     instructions?: string | undefined
     logQuery?: boolean | undefined
@@ -800,6 +853,7 @@ export declare namespace create {
 
   type ReturnType<E extends Env> = {
     GateStore: new (ctx: DurableObjectState, env: unknown) => GateStore.Store
+    evict(sessionKey?: string): Promise<void>
     fetch(request: Request, env: E): Promise<Response>
   }
 }

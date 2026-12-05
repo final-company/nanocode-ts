@@ -373,6 +373,71 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
     for (const e of wrGates.values()) e.state.close()
     ops += 3
 
+    // 100+ simultaneous sessions scale test on WorkerRunner (bounded warm sessions + zero leaks)
+    if (seed % 10 === 0) {
+      const scaleGates = new Map<string, { state: SimDurableObjectState; inst: GateStore.Store }>()
+      const scaleRunner = WorkerRunner.create({
+        authenticate: () => 'acct-scale',
+        egress: () => ({
+          async fetch() {
+            return Response.json({ ok: true })
+          },
+        }),
+        idleMs: 5_000,
+        maxWarmSessions: 2,
+        wasm: {} as unknown as WebAssembly.Module,
+      })
+      const scaleEnv = {
+        GATE_STORE: {
+          idFromName(n: string) {
+            return { name: n, toString: () => n }
+          },
+          get(id: { name?: string; toString(): string }) {
+            const k = id.name ?? id.toString()
+            let e = scaleGates.get(k)
+            if (!e) {
+              const st = new SimDurableObjectState(k)
+              e = {
+                inst: new scaleRunner.GateStore(st as unknown as DurableObjectState, {}),
+                state: st,
+              }
+              scaleGates.set(k, e)
+            }
+            return e.inst
+          },
+        },
+        MODEL_AUTH: 'api_key',
+      } as unknown as WorkerRunner.Env
+      const count = 104
+      const results = await Promise.all(
+        Array.from({ length: count }, (_, idx) =>
+          scaleRunner.fetch(
+            new Request('https://wr.local/sessions/scale-' + seed + '-' + idx + '/turns', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ prompt: 'task ' + idx, request_id: 'sc-' + seed + '-' + idx }),
+            }),
+            scaleEnv,
+          ),
+        ),
+      )
+      for (const r of results) {
+        assert.equal(r.status, 200)
+        const b = (await r.json()) as { status: string }
+        assert.equal(b.status, 'completed')
+      }
+      const health = (await (
+        await scaleRunner.fetch(new Request('https://wr.local/health'), scaleEnv)
+      ).json()) as { warm_sessions: number }
+      assert.ok(
+        health.warm_sessions <= 2,
+        'warm_sessions exceeded cap under 104 concurrent sessions: ' + health.warm_sessions,
+      )
+      await scaleRunner.evict()
+      for (const e of scaleGates.values()) e.state.close()
+      ops += count
+    }
+
     for (const name of sessionNames) {
       const ctx = createExecutionContext(false)
       await app.deleteSession(appEnv, { account: 'acct-mem', name })

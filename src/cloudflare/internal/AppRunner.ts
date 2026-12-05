@@ -93,6 +93,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     session_id?: unknown
   }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }>
+  heartbeat?(request: { epoch: number }): Promise<Lease.Stale | { kind: 'ok' }>
   markGateStoreMigrated(request: {
     epoch: number
     session_id: string
@@ -839,8 +840,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
-  async function evictOldest(): Promise<void> {
-    while (warm.size >= defaultMaxWarmSessions && warm.size > 0) {
+  async function evictOldest(
+    retireBytes?: number,
+    limit = Math.max(0, defaultMaxWarmSessions - 1),
+  ): Promise<void> {
+    const overBudget = () => {
+      if (warm.size > limit) return true
+      if (retireBytes === undefined) return false
+      let total = 0
+      for (const [key, entry] of warm) {
+        if (driving.has(key) || reading.has(key)) continue
+        total += entry.runtime.memoryBytes
+      }
+      return total >= retireBytes
+    }
+    while (warm.size > 0 && overBudget()) {
       let oldestKey: string | undefined
       let oldestAt = Infinity
       for (const [key, entry] of warm) {
@@ -1523,6 +1537,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     })
     driving.set(activeKey, driveEntry)
 
+    const recoveryMs = policy(ref.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+    const heartbeatMs = Math.max(25, Math.floor(recoveryMs / 2))
+    const heartbeat = ref.stub.heartbeat
+      ? setInterval(() => {
+          void ref.stub
+            .heartbeat?.({ epoch: ref.epoch })
+            .then((res) => {
+              if (res.kind === 'stale') ref.abort.abort(new Error('runner lease moved'))
+            })
+            .catch(() => undefined)
+        }, heartbeatMs)
+      : undefined
+    if (heartbeat && typeof (heartbeat as unknown as { unref?: () => void }).unref === 'function') {
+      ;(heartbeat as unknown as { unref: () => void }).unref()
+    }
+
     try {
       for (;;) {
         const pending = await runtime.pending(scope)
@@ -1596,8 +1626,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void remoteSql
       return found.report
     } finally {
+      if (heartbeat !== undefined) clearInterval(heartbeat)
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
       resolveDone()
+      if (warm.size > defaultMaxWarmSessions) {
+        void evictOldest(
+          policy(ref.env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES') * 4,
+          defaultMaxWarmSessions,
+        )
+      }
     }
   }
 
@@ -1970,7 +2007,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     await evict(key)
-    await evictOldest()
+    await evictOldest(retireBytes)
     await retiring
 
     const ref: RunnerRef<E> = {
@@ -2375,6 +2412,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
           if (moved && attempt < 2) continue
           throw error
+        } finally {
+          bufferedEvents.length = 0
+          bufferedBytes.length = 0
         }
       }
       throw new Error('worker turn retries exhausted')

@@ -34,8 +34,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   const length = left.byteLength
   if (length !== right.byteLength) return false
   if (left === right) return true
-  const aligned =
-    (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0 ? length >>> 2 : 0
+  const aligned = (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0 ? length >>> 2 : 0
   if (aligned > 0) {
     const a = new Uint32Array(left.buffer, left.byteOffset, aligned)
     const b = new Uint32Array(right.buffer, right.byteOffset, aligned)
@@ -132,7 +131,14 @@ type BodyPusher = {
 
 function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8Array): BodyPusher {
   const chunks = new Map<number, Uint8Array>()
+  const maxPooledBytes = 2 * 1024 * 1024
+  let pool: Uint8Array | undefined
+  const poolCached = new Map<number, { length: number; offset: number }>()
+  let prefixEnd = 0
   type Slot = {
+    bytes: Uint8Array | undefined
+    offset: number
+    pooled: boolean
     parts: Uint8Array[]
     tail: Uint8Array | undefined
     tailLen: number
@@ -140,9 +146,31 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
   }
   const pushed = new Map<number, Slot>()
   const tailBlockBytes = 16384
-  const streamThresholdBytes = 256 * 1024
+  const streamThresholdBytes = 512 * 1024
+  const streamBlockBytes = 256 * 1024
 
   const key = (lo: number, hi: number) => (hi >>> 0) * 4294967296 + (lo >>> 0)
+
+  const invalidatePoolFrom = (offset: number) => {
+    if (offset >= prefixEnd) return
+    for (const [id, entry] of poolCached) {
+      if (entry.offset + entry.length > offset) poolCached.delete(id)
+    }
+    prefixEnd = offset
+  }
+
+  const ensurePool = (length: number) => {
+    if (pool && pool.byteLength >= length) return pool
+    const current = pool ? pool.byteLength : 0
+    const grown =
+      current === 0
+        ? Math.max(length, 16384)
+        : Math.min(maxPooledBytes, Math.max(length, current * 2))
+    const next = new Uint8Array(grown)
+    if (pool && prefixEnd > 0) next.set(pool.subarray(0, prefixEnd))
+    pool = next
+    return pool
+  }
 
   const flushTail = (slot: Slot) => {
     if (slot.tail && slot.tailLen > 0) {
@@ -152,9 +180,49 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     }
   }
 
+  const spillPooled = (slot: Slot) => {
+    if (!slot.pooled) return
+    slot.pooled = false
+    if (slot.bytes && slot.offset > 0) {
+      slot.parts.push(slot.bytes.slice(0, slot.offset))
+      slot.total = slot.offset
+    }
+    slot.bytes = undefined
+    slot.offset = 0
+    pool = undefined
+    poolCached.clear()
+    prefixEnd = 0
+  }
+
   return {
-    begin: (slot: number, _length: number) => {
-      pushed.set(slot, { parts: [], tail: undefined, tailLen: 0, total: 0 })
+    begin: (slot: number, length: number) => {
+      if (pushed.size === 0 && length > 0 && length <= maxPooledBytes) {
+        const backing = ensurePool(length)
+        pushed.set(slot, {
+          bytes: new Uint8Array(backing.buffer, 0, length),
+          offset: 0,
+          parts: [],
+          pooled: true,
+          tail: undefined,
+          tailLen: 0,
+          total: 0,
+        })
+        return
+      }
+      if (length > maxPooledBytes) {
+        pool = undefined
+        poolCached.clear()
+        prefixEnd = 0
+      }
+      pushed.set(slot, {
+        bytes: undefined,
+        offset: 0,
+        parts: [],
+        pooled: false,
+        tail: undefined,
+        tailLen: 0,
+        total: 0,
+      })
     },
     drop: (slot: number) => {
       pushed.delete(slot)
@@ -163,6 +231,21 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       const target = pushed.get(slot)
       if (!target || length === 0) return
       const src = readBytes(pointer, length)
+      if (target.pooled && target.bytes) {
+        const end = target.offset + length
+        if (end <= target.bytes.byteLength) {
+          if (end <= prefixEnd && bytesEqual(target.bytes.subarray(target.offset, end), src)) {
+            target.offset = end
+            return
+          }
+          invalidatePoolFrom(target.offset)
+          target.bytes.set(src, target.offset)
+          target.offset = end
+          if (end > prefixEnd) prefixEnd = end
+          return
+        }
+        spillPooled(target)
+      }
       target.total += length
       if (length >= tailBlockBytes) {
         flushTail(target)
@@ -180,6 +263,19 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     pushCache: (slot: number, lo: number, hi: number, pointer: number, length: number) => {
       const target = pushed.get(slot)
       if (!target || length === 0) return
+      if (target.pooled && target.bytes) {
+        const end = target.offset + length
+        if (end <= target.bytes.byteLength) {
+          const src = readBytes(pointer, length)
+          invalidatePoolFrom(target.offset)
+          target.bytes.set(src, target.offset)
+          poolCached.set(key(lo, hi), { length, offset: target.offset })
+          target.offset = end
+          if (end > prefixEnd) prefixEnd = end
+          return
+        }
+        spillPooled(target)
+      }
       flushTail(target)
       const copy = readBytes(pointer, length).slice()
       chunks.set(key(lo, hi), copy)
@@ -189,6 +285,18 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     pushCached: (slot: number, lo: number, hi: number) => {
       const target = pushed.get(slot)
       if (!target) return 0
+      if (target.pooled && target.bytes) {
+        const entry = poolCached.get(key(lo, hi))
+        if (
+          entry &&
+          entry.offset === target.offset &&
+          target.offset + entry.length <= target.bytes.byteLength
+        ) {
+          target.offset += entry.length
+          return entry.length
+        }
+        return 0
+      }
       const chunk = chunks.get(key(lo, hi))
       if (!chunk) return 0
       flushTail(target)
@@ -199,7 +307,11 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     take: (slot: number) => {
       const target = pushed.get(slot)
       pushed.delete(slot)
-      if (!target || target.total === 0) return new Uint8Array(0)
+      if (!target) return new Uint8Array(0)
+      if (target.pooled && target.bytes) {
+        return target.bytes.subarray(0, target.offset)
+      }
+      if (target.total === 0) return new Uint8Array(0)
       flushTail(target)
       if (target.parts.length === 1) return target.parts[0]!
       if (target.total <= streamThresholdBytes) {
@@ -215,11 +327,38 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       let index = 0
       return new ReadableStream<Uint8Array>({
         pull(controller) {
-          if (index < parts.length) {
-            controller.enqueue(parts[index++]!)
-          } else {
+          if (index >= parts.length) {
             controller.close()
+            return
           }
+          const first = parts[index]!
+          if (first.byteLength >= streamBlockBytes || index + 1 >= parts.length) {
+            index++
+            controller.enqueue(first)
+            return
+          }
+          let end = index
+          let size = 0
+          while (end < parts.length) {
+            const next = parts[end]!
+            if (size > 0 && size + next.byteLength > streamBlockBytes) break
+            size += next.byteLength
+            end++
+            if (size >= streamBlockBytes) break
+          }
+          if (end - index === 1) {
+            index++
+            controller.enqueue(first)
+            return
+          }
+          const merged = new Uint8Array(size)
+          let offset = 0
+          while (index < end) {
+            const part = parts[index++]!
+            merged.set(part, offset)
+            offset += part.byteLength
+          }
+          controller.enqueue(merged)
         },
       })
     },
@@ -243,6 +382,9 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     clear: () => {
       chunks.clear()
       pushed.clear()
+      pool = undefined
+      poolCached.clear()
+      prefixEnd = 0
     },
   }
 }
@@ -543,9 +685,7 @@ async function create(
     options.log_retained_turns === undefined
       ? { ...options, log_retained_turns: gateLogRetainedTurns }
       : options
-  const recycleBytes =
-    hostOptions.recycle_wasm_bytes ??
-    0
+  const recycleBytes = hostOptions.recycle_wasm_bytes ?? 0
   const compactRecycleBytes =
     hostOptions.recycle_wasm_bytes ??
     ((hostOptions.gate_shard !== undefined || soleWriter(sql)) && hostOptions.engine === undefined
@@ -1356,11 +1496,12 @@ async function create(
           return await internal.blobs().get(request.key)
         case 'gate_append': {
           const body: Uint8Array = request.body
+          const noChunks = request.gate === body.byteLength
           return await internal.shard(request.session.key).append({
-            chunks: body.slice(request.gate),
+            chunks: noChunks ? new Uint8Array(0) : body.slice(request.gate),
             compaction: request.compaction,
             epoch: request.epoch,
-            gate: body.slice(0, request.gate),
+            gate: noChunks ? body : body.slice(0, request.gate),
             head: request.head,
             seq: request.seq,
             session: internal.gateSession(request.session),

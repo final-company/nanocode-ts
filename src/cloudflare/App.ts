@@ -490,6 +490,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     private handVersion = 0
     private inAlarm = false
     private lastActivity: number | null = null
+    private leaseEpoch = 0
+    private leaseHeartbeatAt: number | null = null
     private readonly hands = new Map<
       string,
       Map<string, { connection: string; executor: HandExecutor; ready: boolean }>
@@ -579,6 +581,22 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           return
         }
       }
+      if (
+        !wasIdle &&
+        this.leaseHeartbeatAt !== null &&
+        this.metadata.get('child_notices') === undefined
+      ) {
+        const currentEpoch = Lease.current(this.metadata)
+        if (currentEpoch > 0 && currentEpoch === this.leaseEpoch) {
+          const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+          const due = this.leaseHeartbeatAt + recoveryMs
+          if (due > Date.now()) {
+            await this.writeAlarm(due)
+            return
+          }
+        }
+      }
+      this.leaseHeartbeatAt = null
       this.inAlarm = true
       try {
         await this.recover()
@@ -645,6 +663,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     // A finished turn drops its recovery alarm. With idle snapshots on, the alarm is kept as the
     // idle alarm instead, which costs the same one row as deleting it.
     private async releaseAlarm(): Promise<void> {
+      this.leaseHeartbeatAt = null
       const idleMs = this.idleMs()
       if (idleMs !== null && !this.inAlarm) {
         if (this.alarmIdle) return
@@ -663,6 +682,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.alarmAt = at
       this.alarmIdle = false
       await this.ctx.storage.setAlarm(at)
+    }
+
+    private touchLease(epoch: number): void {
+      this.leaseEpoch = epoch
+      this.leaseHeartbeatAt = Date.now()
     }
 
     async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
@@ -685,6 +709,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         if (notices !== undefined) this.metadata.delete('child_notices')
         return { epoch, notices, session_id: sessionId }
       })
+      this.leaseEpoch = leased.epoch
+      this.leaseHeartbeatAt = null
       const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
       return {
@@ -858,8 +884,21 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         )
         return { kind: 'queued' as const }
       })
-      if (stored.kind === 'queued') await this.writeAlarm(Date.now() + request.alarm_ms)
+      if (stored.kind === 'queued') {
+        this.leaseEpoch = request.epoch
+        this.leaseHeartbeatAt = null
+        await this.writeAlarm(Date.now() + request.alarm_ms)
+      }
       return stored
+    }
+
+    async heartbeat(request: { epoch: number }): Promise<Lease.Stale | { kind: 'ok' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const epoch = Lease.current(this.metadata)
+      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      this.touchLease(epoch)
+      return { kind: 'ok' }
     }
 
     async exportGateLog(request: {
@@ -2289,7 +2328,7 @@ export declare namespace create {
     codeMode?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
     }
-    driver?: 'object' | 'worker'
+    driver?: 'worker'
     durableSubagents?: boolean
     egress(env: E): PrivateBinding
     gateSnapshots?: boolean
