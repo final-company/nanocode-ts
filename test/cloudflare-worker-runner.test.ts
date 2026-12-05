@@ -499,6 +499,51 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('Cancelling and immediately deleting a session aborts its in-flight model request', async () => {
+    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-cancel-delete-'))
+    const worker = await startWorkerd(dir, { RECOVERY_DELAY_MS: '5000' })
+    try {
+      const session = 'cancel-delete-abort'
+      const stats = async () =>
+        (await (
+          await fetch(worker.base + '/test/requests?session=' + session, { headers: authHeaders })
+        ).json()) as { aborts: number; requests: unknown[] }
+
+      const queued = await postTurn(
+        worker.base,
+        session,
+        { prompt: 'HANG_BEFORE_HEADERS now', request_id: 'cd1' },
+        false,
+      )
+      Assert.equal(queued.status, 202, queued.body)
+      for (let poll = 0; poll < 100 && (await stats()).requests.length === 0; poll++)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      Assert.equal((await stats()).requests.length, 1)
+
+      const cancel = await fetch(worker.base + '/sessions/' + session + '/turns/cd1/cancel', {
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(cancel.status, 202, await cancel.text())
+      const del = await fetch(worker.base + '/test/delete-session', {
+        body: JSON.stringify({ session }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(del.status, 200, await del.text())
+      // By the time cancel + delete return, the in-flight model request must already be aborted.
+      const after = await stats()
+      Assert.equal(after.aborts, 1, 'expected in-flight model request to be aborted immediately')
+      Assert.ok(
+        !worker.log().includes('Uncaught Error: session deleted'),
+        'unexpected session deleted error in worker log: ' + worker.log(),
+      )
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(dir, { force: true, recursive: true })
+    }
+  })
+
   test('A stored Codex turn reads back with its model', async () => {
     const session = 'codex-report'
     const queued = await postTurn(

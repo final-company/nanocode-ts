@@ -26,6 +26,7 @@ type Env = App.Env & {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const recordedRequests = new Map<string, { messages: unknown[]; subscription: boolean }[]>()
+const recordedAborts = new Map<string, number>()
 
 function sse(events: readonly [string, unknown][]): Response {
   const body = events
@@ -134,6 +135,18 @@ async function fakeModel(
       .map((message) => (message.role === 'user' ? textOf(message.content) : ''))
       .find((value) => value.length > 0) ?? ''
 
+  if (!toolResult && promptText.includes('HANG_BEFORE_HEADERS'))
+    return await new Promise<Response>((_, reject) => {
+      const onAbort = () => {
+        recordedAborts.set(sessionName, (recordedAborts.get(sessionName) ?? 0) + 1)
+        reject(new Error('model request aborted'))
+      }
+      if (request.signal.aborted) {
+        onAbort()
+        return
+      }
+      request.signal.addEventListener('abort', onAbort, { once: true })
+    })
   if (!toolResult && promptText.includes('HANG_STREAM'))
     return new Response(new ReadableStream({ start() {} }), {
       headers: { 'content-type': 'text/event-stream' },
@@ -640,7 +653,10 @@ export default {
 
     if (url.pathname === '/test/requests') {
       const name = url.searchParams.get('session') ?? ''
-      return Response.json({ requests: recordedRequests.get(name) ?? [] })
+      return Response.json({
+        aborts: recordedAborts.get(name) ?? 0,
+        requests: recordedRequests.get(name) ?? [],
+      })
     }
 
     if (url.pathname === '/test/inspect') {

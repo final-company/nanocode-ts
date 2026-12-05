@@ -993,7 +993,7 @@ export function compose<E extends Env>(
     async deliverEvents(
       request: Lease.DeliverEventsRequest,
     ): Promise<Lease.Stale | { kind: 'delivered'; watched: boolean }> {
-      if (this.deleted) throw new Error('session deleted')
+      if (this.deleted) return { epoch: 0, kind: 'stale' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }

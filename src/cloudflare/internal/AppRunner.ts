@@ -199,9 +199,11 @@ const workspaceMemoryBytes = 48 * 1024 * 1024
 
 type ActiveDrive = {
   abort: AbortController
+  cancelApplied: Set<string>
   cancelled: Set<string>
   cancelRequested: Set<string>
   done: Promise<void>
+  evictApplied: boolean
   evicting: boolean
   requestId: string
   runtime: AgentRuntime.AgentRuntime
@@ -1247,6 +1249,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     options?: { deferActive?: boolean },
   ): Promise<void> {
     const prefix = `${account}\0${name}\0`
+    const deferred: [string, ActiveDrive][] = []
     const matches: string[] = []
     for (const key of warm.keys()) if (key.startsWith(prefix)) matches.push(key)
     for (const key of matches) {
@@ -1256,13 +1259,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (options?.deferActive && active && active.runtime === held.runtime) {
         warm.delete(key)
         active.evicting = true
+        deferred.push([key, active])
         continue
       }
       await evict(key)
     }
     if (options?.deferActive) {
       for (const [key, active] of driving) {
-        if (key.startsWith(prefix)) active.evicting = true
+        if (key.startsWith(prefix)) {
+          active.evicting = true
+          if (!deferred.some(([, entry]) => entry === active)) deferred.push([key, active])
+        }
+      }
+      for (let wait = 0; wait < 40; wait++) {
+        const pending = deferred.some(
+          ([key, active]) => driving.get(key) === active && !active.evictApplied,
+        )
+        if (!pending) break
+        await new Promise((resolve) => setTimeout(resolve, 5))
       }
     }
   }
@@ -2000,9 +2014,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const { activeKey, descriptor, ref, remoteSql, requestId, runtime, scope } = driveOptions
     const driveEntry: ActiveDrive = {
       abort: ref.abort,
+      cancelApplied: new Set<string>(),
       cancelled: ref.cancelled,
       cancelRequested: new Set<string>(),
       done: Promise.resolve(),
+      evictApplied: false,
       evicting: false,
       requestId,
       runtime,
@@ -2024,16 +2040,32 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (cancelling.has(id)) return
       cancelling.add(id)
       ref.cancelled.add(id)
-      await runtime.cancel(scope, id, {}).catch(() => undefined)
+      try {
+        await runtime.cancel(scope, id, {}).catch(() => undefined)
+      } finally {
+        driveEntry.cancelApplied.add(id)
+      }
+    }
+    let evictingStarted = false
+    const evictNow = () => {
+      if (!ref.abort.signal.aborted) ref.abort.abort(new Error('session evicted'))
+      if (evictingStarted) return
+      evictingStarted = true
+      void runtime
+        .dispose()
+        .catch(() => undefined)
+        .finally(() => {
+          driveEntry.evictApplied = true
+        })
     }
     const cancelPoll = setInterval(() => {
       if (driveEntry.evicting) {
-        if (!ref.abort.signal.aborted) ref.abort.abort(new Error('session evicted'))
+        evictNow()
         return
       }
       const id = driveEntry.requestId
       if (driveEntry.cancelRequested.has(id) && !cancelling.has(id)) void cancelNow(id)
-    }, 15)
+    }, 5)
     if (typeof (cancelPoll as unknown as { unref?: () => void }).unref === 'function') {
       ;(cancelPoll as unknown as { unref: () => void }).unref()
     }
@@ -2053,7 +2085,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             .catch((error) => {
               if (/session deleted/i.test(String(error))) {
                 driveEntry.evicting = true
-                if (!ref.abort.signal.aborted) ref.abort.abort(new Error('session deleted'))
+                evictNow()
               }
             })
         }, heartbeatMs)
@@ -2352,14 +2384,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let sideChain = Promise.resolve()
 
     const enqueuePublished = (events: Contracts.LoggedEvent[], bytes: number[]) => {
+      if (ref.abort.signal.aborted) return
       deliverChain = deliverChain
         .then(() =>
-          stub.deliverEvents({
-            epoch: ref.epoch,
-            published: events,
-            published_bytes: bytes,
-            scope,
-          }),
+          ref.abort.signal.aborted
+            ? ({ epoch: 0, kind: 'stale' } as const)
+            : stub.deliverEvents({
+                epoch: ref.epoch,
+                published: events,
+                published_bytes: bytes,
+                scope,
+              }),
         )
         .then((res) => {
           if (res.kind === 'delivered') ref.watched = res.watched
@@ -2415,7 +2450,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ref.live = (events) => {
       captureRunConfig(ref, events)
       extra?.onLive?.(events)
-      if (ref.watched) {
+      if (ref.watched && !ref.abort.signal.aborted) {
         void stub
           .deliverEvents({ epoch: ref.epoch, live: events, scope })
           .then((res) => {
@@ -3809,6 +3844,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const result = await stub.cancelTurn({ request_id: requestId, scope })
     if (active && active.requestId === requestId) {
       active.cancelRequested.add(requestId)
+      for (
+        let wait = 0;
+        wait < 40 &&
+        driving.get(key) === active &&
+        !active.cancelApplied.has(requestId) &&
+        !active.evictApplied;
+        wait++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
       return json({ request_id: requestId, status: 'cancelling' }, 202)
     }
     if (result.running) return json({ request_id: requestId, status: 'cancelling' }, 202)
