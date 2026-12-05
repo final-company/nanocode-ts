@@ -351,7 +351,14 @@ export function runtime<E extends App.Env>(
     ...(descriptor.project_instructions && !child
       ? { instructions: descriptor.project_instructions }
       : {}),
-    ...(mcp.store ? { mcp: { store: mcp.store } } : {}),
+    ...(mcp.store || mcp.waitUntil
+      ? {
+          mcp: {
+            ...(mcp.store ? { store: mcp.store } : {}),
+            ...(mcp.waitUntil ? { waitUntil: mcp.waitUntil } : {}),
+          },
+        }
+      : {}),
     fetch: (input, init, subagent) =>
       subagent ? options.fetch.guarded(subagent)(input, init) : options.fetch.cell(input, init),
     ...(app.remoteSubagents && !child
@@ -633,6 +640,7 @@ export declare namespace runtime {
       servers: Contracts.McpServer[]
       session: Fetch
       store: Contracts.McpStore | undefined
+      waitUntil?: ((promise: Promise<unknown>) => void) | undefined
     }
     outbound: {
       cancel(id: number): void

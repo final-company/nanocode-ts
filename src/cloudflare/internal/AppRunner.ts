@@ -231,6 +231,7 @@ type RunnerRef<E extends App.Env> = {
   steering: Set<Promise<void>>
   stub: AgentSessionStub
   takenSteers: Set<number>
+  waitUntil?: ((promise: Promise<unknown>) => void) | undefined
   watched: boolean
 }
 
@@ -1055,7 +1056,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const enabled = !!descriptor.executor_id || env.RUNNER_ENABLED === 'true'
     const handsMode =
       app.hands === 'always' || (app.hands === 'attached' && openOptions.attachedHands.length > 0)
-    const mcp = buildMcp(authority, env)
+    const mcp = {
+      ...buildMcp(authority, env),
+      waitUntil: (promise: Promise<unknown>) => {
+        if (ref.waitUntil) ref.waitUntil(promise)
+        else void promise
+      },
+    }
     const cellFetch = buildCellFetch(authority, env)
     const shell = openOptions.readOnly
       ? undefined
@@ -2187,6 +2194,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         })
         if (acquired.error) return { error: acquired.error }
         const session = acquired.session!
+        session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
         const ref = session.ref
         const bufferedEvents: Contracts.LoggedEvent[] = []
         const bufferedBytes: number[] = []
@@ -2366,6 +2374,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           })
           if (acquired.error) return acquired.error
           const session = acquired.session!
+          session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
           const ref = session.ref
           ref.published = (events, bytes) => {
             if (ref.watched)

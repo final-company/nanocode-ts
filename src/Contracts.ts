@@ -478,11 +478,7 @@ export type BlobHost = {
 }
 
 export type EngineHost = {
-  dispatch(
-    id: number,
-    request: Uint8Array,
-    body?: Uint8Array | ReadableStream<Uint8Array>,
-  ): void
+  dispatch(id: number, request: Uint8Array, body?: Uint8Array | ReadableStream<Uint8Array>): void
   cancel(id: number): void
   reply(id: number, bytes: Uint8Array): void
   panicked(bytes: Uint8Array): void
@@ -678,7 +674,13 @@ export type RuntimeOptions = {
   }
   workspace?: WorkspaceHost
   fetch?(input: string, init: RequestInit, subagent: Subagent | null): Promise<Response>
-  mcp?: { cacheMs?: number; failureMs?: number; staleMs?: number; store?: McpStore }
+  mcp?: {
+    cacheMs?: number
+    failureMs?: number
+    staleMs?: number
+    store?: McpStore
+    waitUntil?(promise: Promise<unknown>): void
+  }
   remote?: {
     failed?(): boolean
     execute(request: RemoteRequest, id: number): Promise<unknown>

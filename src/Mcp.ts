@@ -210,7 +210,7 @@ export function defer<R extends Request, A extends unknown[]>(
       if (Date.now() - at <= ttl || refreshing.has(url)) return
       refreshing.add(url)
       const started = Date.now()
-      void (async () => {
+      const refresh = (async () => {
         const response = await send(request, new AbortController().signal, ...rest)
         if (response.ok && response.headers.has('mcp-session-id')) {
           await response.body?.cancel()
@@ -229,13 +229,21 @@ export function defer<R extends Request, A extends unknown[]>(
         listings.set(url, entry)
         await policy.store?.put(await digest(url), JSON.stringify(entry), keep)
       })()
-        .catch((error: unknown) =>
+        .catch(async (error: unknown) => {
           console.warn('MCP listing revalidation failed', {
             server: key(request.endpoint),
             error: error instanceof Error ? error.message : String(error),
-          }),
-        )
+          })
+          const current = listings.get(url)
+          if (!current || current.stateful || current.init === undefined) return
+          current.at = Date.now()
+          if (!current.tools || !policy.store) return
+          const entry: Stored = { at: current.at, init: current.init, tools: current.tools }
+          await policy.store.put(await digest(url), JSON.stringify(entry), keep)
+        })
+        .catch(() => undefined)
         .finally(() => refreshing.delete(url))
+      policy.waitUntil?.(refresh)
     }
     switch (body?.method) {
       case 'initialize': {
