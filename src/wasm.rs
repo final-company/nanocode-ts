@@ -1603,6 +1603,7 @@ fn codex_harness(
     let compact_instructions = options.compact_instructions && endpoint.instructions.is_none();
     let harness = harness.configure(move |codex| {
         let codex = codex
+            .per_session_prompt_cache_key()
             .persist_finish(persist_finish)
             .lean_custom_tool_arguments(options.lean_tool_arguments)
             .verification_requested(options.verification_requested)
