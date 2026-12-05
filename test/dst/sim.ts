@@ -1,5 +1,32 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import * as nodeCrypto from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+
+export type ActorKind = 'worker' | 'do'
+
+export const actorContext = new AsyncLocalStorage<ActorKind>()
+
+export function runInDoActor<T>(fn: () => T): T {
+  return actorContext.run('do', fn)
+}
+
+export function runInWorkerActor<T>(fn: () => T): T {
+  return actorContext.run('worker', fn)
+}
+
+export function wrapDoActor<T extends object>(instance: T): T {
+  return new Proxy(instance, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver)
+      if (typeof value !== 'function') return value
+      return function (this: unknown, ...args: unknown[]) {
+        return actorContext.run('do', () =>
+          (value as (...a: unknown[]) => unknown).apply(target, args),
+        )
+      }
+    },
+  })
+}
 import type * as Contracts from '../../src/Contracts.ts'
 
 export class Rng {
@@ -593,6 +620,8 @@ export class SimRuntimeRegistry {
   useAfterDisposes = 0
   concurrentDrives = 0
   disposedWhileInUse = 0
+  doWasmInstantiations = 0
+  doModelFetches = 0
   faults: SimRuntimeFaults = {
     baseMemoryBytes: 8 * 1024 * 1024,
     memoryGrowthPerTurn: 0,
@@ -611,6 +640,8 @@ export class SimRuntimeRegistry {
     this.useAfterDisposes = 0
     this.concurrentDrives = 0
     this.disposedWhileInUse = 0
+    this.doWasmInstantiations = 0
+    this.doModelFetches = 0
     this.faults = {
       baseMemoryBytes: 8 * 1024 * 1024,
       memoryGrowthPerTurn: 0,

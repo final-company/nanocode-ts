@@ -65,14 +65,14 @@ export function create<E extends Env.Env = Env.Env>(options: create.Options<E> =
     ...rest,
   })
 
-  async function fetch(request: Request, env: E): Promise<Response> {
+  async function fetch(request: Request, env: E, ctx?: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url)
     const relayed = Keys.relay(request, pathname)
     if (relayed) return relayed
     if (request.method === 'GET' && pathname.startsWith('/api/github/')) return archive(pathname)
     if (pathname.startsWith('/v1/')) return serve(handlers, request, env, pathname)
     if (pathname.startsWith('/sessions/') || pathname === '/health')
-      return nanocode.fetch(request, env)
+      return nanocode.fetch(request, env, ctx)
     if (fallback) return fallback(request, env)
     return env.ASSETS ? env.ASSETS.fetch(request) : json({ error: 'not_found' }, 404)
   }

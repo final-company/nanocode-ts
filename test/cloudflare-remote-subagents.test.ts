@@ -89,6 +89,7 @@ function configure(dir: string, modules: readonly string[], vars: Record<string,
       '  modules = [' + modules.join(', ') + '],',
       '  compatibilityDate = "2026-10-16",',
       '  bindings = [',
+      '    (name = "SELF", service = "main"),',
       '    (name = "SESSIONS", durableObjectNamespace = "AgentSession"),',
       ...Object.entries(all).map(
         ([name, value]) =>

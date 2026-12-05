@@ -46,6 +46,7 @@ export type Env = {
   REMOTE_TIMEOUT_MS: string
   RUNNER_ENABLED?: string
   RUNTIME_MEMORY_BUDGET_BYTES: string
+  SELF?: Fetcher
   SESSION_LOCATION_HINT?: DurableObjectLocationHint
   SESSION_POOL?: DurableObjectNamespace<Pool.SessionPool>
   SESSION_POOL_BINDING_CACHE_S?: string
@@ -91,6 +92,20 @@ export type SessionAuthority = {
   executor_id?: string
   session_id: string
   session_name?: string
+}
+
+export type SelfTicket = {
+  action: 'cancel' | 'recover' | 'turn' | 'warm'
+  alarm_at?: number | undefined
+  call: {
+    account: string
+    descriptor: SessionDescriptor
+    name: string
+    object: string
+    scope: string
+  }
+  expires_at: number
+  payload?: unknown
 }
 
 export type SessionDescriptor = SessionAuthority & {
@@ -449,7 +464,10 @@ function gateCheckSigned(body: Uint8Array): string {
 export function compose<E extends Env>(
   options: create.Options<E>,
   makeRunner: (options: Omit<AppRunner.create.Options<E>, 'app'>) => AppRunner.create.ReturnType<E>,
+  composeOptions?: { remoteRunner?: boolean },
 ): create.ReturnType<E> {
+  const remoteRunner = composeOptions?.remoteRunner === true
+  const selfPrefix = (options.selfPathPrefix ?? '').replace(/\/+$/, '')
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
   const runner = makeRunner({
     session: async (env, target) =>
@@ -499,6 +517,7 @@ export function compose<E extends Env>(
     private leaseEpoch = 0
     private leaseHeartbeatAt: number | null = null
     private readonly observesPublished: boolean
+    private readonly selfTickets = new Map<string, SelfTicket>()
     private readonly hands = new Map<
       string,
       Map<string, { connection: string; executor: HandExecutor; ready: boolean }>
@@ -614,6 +633,81 @@ export function compose<E extends Env>(
       }
     }
 
+    async armRecoveryAlarm(request: { delay_ms: number }): Promise<void> {
+      if (this.deleted) return
+      this.counts.rpcs++
+      await this.writeAlarm(Date.now() + request.delay_ms)
+    }
+
+    async claimSelfTicket(ticket: string): Promise<SelfTicket | null> {
+      if (this.deleted) return null
+      this.counts.rpcs++
+      const now = Date.now()
+      for (const [key, entry] of this.selfTickets) {
+        if (entry.expires_at <= now) this.selfTickets.delete(key)
+      }
+      const found = this.selfTickets.get(ticket)
+      if (!found) return null
+      this.selfTickets.delete(ticket)
+      return found
+    }
+
+    async clearRecoveryAlarm(request: { expected_alarm_at: number }): Promise<void> {
+      if (this.deleted) return
+      this.counts.rpcs++
+      if (this.alarmAt === request.expected_alarm_at && !this.alarmIdle) {
+        await this.releaseAlarm()
+      }
+    }
+
+    private mintSelfTicket(entry: Omit<SelfTicket, 'expires_at'>): string {
+      const now = Date.now()
+      for (const [key, existing] of this.selfTickets) {
+        if (existing.expires_at <= now) this.selfTickets.delete(key)
+      }
+      const ticket = crypto.randomUUID()
+      this.selfTickets.set(ticket, { ...entry, expires_at: now + 30_000 })
+      return ticket
+    }
+
+    private async dispatchSelf(
+      route: 'recover' | 'watch-rpc',
+      entry: Omit<SelfTicket, 'expires_at'>,
+    ): Promise<Response> {
+      if (!this.env.SELF) {
+        throw new Error(
+          'AgentSession requires env.SELF service binding to dispatch ' +
+            route +
+            ' to the stateless Worker (in-DO runner execution is disabled)',
+        )
+      }
+      const ticket = this.mintSelfTicket(entry)
+      const url =
+        'https://nanocode.internal' +
+        selfPrefix +
+        '/sessions/' +
+        encodeURIComponent(entry.call.name) +
+        '/' +
+        route
+      try {
+        const response = await this.env.SELF.fetch(
+          new Request(url, {
+            body: JSON.stringify({ object: entry.call.object }),
+            headers: {
+              'content-type': 'application/json',
+              'x-nanocode-self-ticket': ticket,
+            },
+            method: 'POST',
+          }),
+        )
+        if (!response.ok) this.selfTickets.delete(ticket)
+        return response
+      } catch (error) {
+        this.selfTickets.delete(ticket)
+        throw error
+      }
+    }
+
     private async recover(): Promise<void> {
       const authorityRaw = this.metadata.get('authority')
       if (!authorityRaw) return
@@ -629,21 +723,42 @@ export function compose<E extends Env>(
         session_name: authority.session_name,
         subscription: this.env.MODEL_AUTH === 'subscription',
       }
-      let state: 'busy' | 'done' = 'done'
-      try {
-        state = await runner.resumeSession(this.env, {
+      const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+      if (remoteRunner) {
+        let state: 'busy' | 'done' = 'done'
+        try {
+          state = await runner.resumeSession(this.env, {
+            account: authority.account_id,
+            descriptor,
+            name: authority.session_name,
+            scope: ownerScope,
+            stub: this,
+          })
+          if (state === 'busy') await this.writeAlarm(Date.now() + recoveryMs)
+        } finally {
+          if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
+        }
+        return
+      }
+      // Arm a safety recovery alarm before dispatching to the stateless Worker so that if the
+      // Worker dies after returning 202 before acquiring a lease, the DO still retries recovery.
+      const safetyAlarmAt = Date.now() + recoveryMs
+      await this.writeAlarm(safetyAlarmAt)
+      const response = await this.dispatchSelf('recover', {
+        action: 'recover',
+        alarm_at: safetyAlarmAt,
+        call: {
           account: authority.account_id,
           descriptor,
           name: authority.session_name,
+          object: this.ctx.id.toString(),
           scope: ownerScope,
-          stub: this,
-        })
-        if (state === 'busy') {
-          const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-          await this.writeAlarm(Date.now() + recoveryMs)
-        }
-      } finally {
-        if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
+        },
+      })
+      const status = response.status
+      await response.body?.cancel()
+      if (status < 200 || status >= 300) {
+        throw new Error('SELF recovery dispatch failed with status ' + status)
       }
     }
 
@@ -2095,26 +2210,35 @@ export function compose<E extends Env>(
         socket.send(JSON.stringify({ error: 'messages must be JSON', type: 'error' }))
         return
       }
-      const params: AppRunner.SessionParams = {
+      const call = {
         account: watcher.descriptor.account_id,
         descriptor: watcher.descriptor,
         name: watcher.descriptor.session_name,
+        object: this.ctx.id.toString(),
         scope: watcher.scope,
+      }
+      const params: AppRunner.SessionParams = {
+        account: call.account,
+        descriptor: call.descriptor,
+        name: call.name,
+        scope: call.scope,
         stub: this,
       }
       if (input.type === 'turn') {
         const turn: Record<string, unknown> = { ...input }
         delete turn.type
-        const response = await runner.handleTurn(
-          new Request('https://session.internal/internal/turns', {
-            body: JSON.stringify(turn),
-            headers: { 'content-type': 'application/json' },
-            method: 'POST',
-          }),
-          this.env,
-          undefined,
-          params,
-        )
+        const response = remoteRunner
+          ? await runner.handleTurn(
+              new Request('https://session.internal/internal/turns', {
+                body: JSON.stringify(turn),
+                headers: { 'content-type': 'application/json' },
+                method: 'POST',
+              }),
+              this.env,
+              undefined,
+              params,
+            )
+          : await this.dispatchSelf('watch-rpc', { action: 'turn', call, payload: turn })
         socket.send(
           JSON.stringify({
             body: await response.json(),
@@ -2124,7 +2248,13 @@ export function compose<E extends Env>(
           }),
         )
       } else if (input.type === 'cancel' && typeof input.request_id === 'string') {
-        const response = await runner.handleCancel(input.request_id, this.env, params)
+        const response = remoteRunner
+          ? await runner.handleCancel(input.request_id, this.env, params)
+          : await this.dispatchSelf('watch-rpc', {
+              action: 'cancel',
+              call,
+              payload: input.request_id,
+            })
         socket.send(
           JSON.stringify({
             body: await response.json(),
@@ -2134,15 +2264,18 @@ export function compose<E extends Env>(
           }),
         )
       } else if (input.type === 'warm') {
-        const response = await runner.handleWarm(
-          new Request('https://session.internal/internal/warm', {
-            body: '{}',
-            headers: { 'content-type': 'application/json' },
-            method: 'POST',
-          }),
-          this.env,
-          params,
-        )
+        const response = remoteRunner
+          ? await runner.handleWarm(
+              new Request('https://session.internal/internal/warm', {
+                body: '{}',
+                headers: { 'content-type': 'application/json' },
+                method: 'POST',
+              }),
+              this.env,
+              params,
+            )
+          : await this.dispatchSelf('watch-rpc', { action: 'warm', call })
+        await response.body?.cancel()
         socket.send(JSON.stringify({ type: 'warm', warmed: response.ok }))
       } else {
         socket.send(JSON.stringify({ error: 'unknown message type', type: 'error' }))
@@ -2155,6 +2288,89 @@ export function compose<E extends Env>(
     const url = new URL(request.url)
     const planned = await plans?.routes(request, env as E & Plans.Env)
     if (planned) return planned
+
+    const selfRoute =
+      request.method === 'POST'
+        ? /^\/sessions\/([^/]+)\/(recover|watch-rpc)$/.exec(url.pathname)
+        : null
+    if (selfRoute) {
+      const ticket = request.headers.get('x-nanocode-self-ticket')
+      if (!ticket) return json({ error: 'forbidden' }, 403)
+      let body: { object?: unknown }
+      try {
+        body = (await request.json()) as { object?: unknown }
+      } catch {
+        return json({ error: 'invalid json' }, 400)
+      }
+      if (typeof body.object !== 'string' || !body.object)
+        return json({ error: 'missing object id' }, 400)
+      const stub = env.SESSIONS.get(env.SESSIONS.idFromString(body.object), {
+        locationHint: env.SESSION_LOCATION_HINT,
+      }) as unknown as AppRunner.AgentSessionStub
+      const claimed = await stub.claimSelfTicket(ticket)
+      if (!claimed) return json({ error: 'forbidden' }, 403)
+      const kind = selfRoute[2]
+      const params: AppRunner.SessionParams = {
+        account: claimed.call.account,
+        descriptor: claimed.call.descriptor,
+        name: claimed.call.name,
+        scope: claimed.call.scope,
+        stub,
+      }
+      if (kind === 'recover') {
+        if (claimed.action !== 'recover') return json({ error: 'forbidden' }, 403)
+        const work = async (): Promise<'busy' | 'done'> => {
+          let state: 'busy' | 'done' = 'done'
+          try {
+            state = await runner.resumeSession(env, params)
+            if (state === 'busy') {
+              const recoveryMs = policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
+              await stub.armRecoveryAlarm({ delay_ms: recoveryMs }).catch(() => undefined)
+            } else if (typeof claimed.alarm_at === 'number') {
+              await stub
+                .clearRecoveryAlarm({ expected_alarm_at: claimed.alarm_at })
+                .catch(() => undefined)
+            }
+          } finally {
+            if (state !== 'busy') await runner.evict(claimed.call.account, claimed.call.name)
+          }
+          return state
+        }
+        if (ctx) {
+          ctx.waitUntil(work())
+          return json({ dispatched: true }, 202)
+        }
+        const state = await work()
+        return json({ dispatched: true, state }, 200)
+      }
+      if (claimed.action === 'turn') {
+        return runner.handleTurn(
+          new Request('https://session.internal/internal/turns', {
+            body: JSON.stringify(claimed.payload ?? {}),
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
+          }),
+          env,
+          undefined,
+          params,
+        )
+      }
+      if (claimed.action === 'cancel' && typeof claimed.payload === 'string') {
+        return runner.handleCancel(claimed.payload, env, params)
+      }
+      if (claimed.action === 'warm') {
+        return runner.handleWarm(
+          new Request('https://session.internal/internal/warm', {
+            body: '{}',
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
+          }),
+          env,
+          params,
+        )
+      }
+      return json({ error: 'forbidden' }, 403)
+    }
 
     const minted = HandToken.pattern.exec(Remote.bearerToken(request) ?? '')
     const handing =
@@ -2403,6 +2619,7 @@ export declare namespace create {
     remoteSubagents?: boolean
     retainedTurns?: number
     rootRegion?: boolean
+    selfPathPrefix?: string
     streamToolInput?: boolean
     subagentBudgets?: boolean
     subagentPageLimit?: number

@@ -118,7 +118,7 @@ export function getContainer(namespace, name) {
   const wasmStubSource = `export default { __simWasm: true }`
 
   const simAgentRuntimeSource = `
-import { runtimeRegistry, yieldTicks } from '${simPath}'
+import { actorContext, runtimeRegistry, yieldTicks } from '${simPath}'
 
 export function encodeError(error) {
   return { message: error instanceof Error ? error.message : String(error) }
@@ -129,6 +129,7 @@ export function sharedEngineFactory(module) {
 }
 
 export async function instantiate(_wasm, sql, options = {}) {
+  if (actorContext.getStore() === 'do') runtimeRegistry.doWasmInstantiations++
   const id = runtimeRegistry.nextId++
   const inst = {
     id,

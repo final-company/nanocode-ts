@@ -12,6 +12,7 @@ import {
   runtimeRegistry,
   yieldTicks,
 } from './sim.ts'
+import { actorContext, wrapDoActor } from './sim.ts'
 import type { SeamResult } from './seam1-lease.ts'
 
 type ModelEntry =
@@ -239,6 +240,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       authenticate: async () => 'acct-hand',
       egress: () => ({
         async fetch() {
+          if (actorContext.getStore() === 'do') runtimeRegistry.doModelFetches++
           return Response.json({ ok: true })
         },
       }),
@@ -279,7 +281,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       webSocketError(ws: WebSocket): Promise<void>
       webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer): Promise<void>
     }
-    let session = new AgentDO(doState, env)
+    let session = wrapDoActor(new AgentDO(doState, env))
 
     const attachHand = async (handName: string, runtimeId: string) => {
       const descriptor = {
@@ -449,6 +451,8 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       'unflushed queued frame f2 was lost when rebind next.send threw!',
     )
     await exec.dispose()
+    assert.equal(runtimeRegistry.doWasmInstantiations, 0)
+    assert.equal(runtimeRegistry.doModelFetches, 0)
     ops += 2
   } finally {
     doState.close()

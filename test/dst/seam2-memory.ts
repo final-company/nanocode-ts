@@ -6,8 +6,11 @@ import {
   Rng,
   SimDurableObjectState,
   VirtualClock,
+  actorContext,
   createExecutionContext,
+  runInWorkerActor,
   runtimeRegistry,
+  wrapDoActor,
   yieldTicks,
 } from './sim.ts'
 import type { SeamResult } from './seam1-lease.ts'
@@ -27,6 +30,7 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
     authenticate: async () => 'acct-mem',
     egress: () => ({
       async fetch() {
+        if (actorContext.getStore() === 'do') runtimeRegistry.doModelFetches++
         return Response.json({ ok: true })
       },
     }),
@@ -44,19 +48,32 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
     REMOTE_TIMEOUT_MS: '500',
     RUNTIME_MEMORY_BUDGET_BYTES: String(budgetBytes),
   }
+  env.SELF = {
+    fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const request = input instanceof Request ? input : new Request(input, init)
+      return runInWorkerActor(() => app.fetch(request, env as unknown as App.Env))
+    },
+  }
   env.SESSIONS = {
     idFromName(name: string) {
       return { name, toString: () => 'do:' + name }
     },
+    idFromString(raw: string) {
+      const name = raw.startsWith('do:') ? raw.slice(3) : raw
+      return { name, toString: () => 'do:' + name }
+    },
     get(id: { name?: string; toString(): string }) {
-      const key = id.name ?? id.toString()
+      const raw = id.name ?? id.toString()
+      const key = raw.startsWith('do:') ? raw.slice(3) : raw
       let entry = doMap.get(key)
       if (!entry) {
         const state = new SimDurableObjectState(key)
-        const instance = new (app.AgentSession as unknown as new (
-          ctx: unknown,
-          env: unknown,
-        ) => unknown)(state, env)
+        const instance = wrapDoActor(
+          new (app.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown)(
+            state,
+            env,
+          ) as object,
+        )
         entry = { instance, state }
         doMap.set(key, entry)
       }
@@ -468,6 +485,16 @@ export async function runSeam2(seed: number): Promise<SeamResult> {
       runtimeRegistry.concurrentDrives,
       0,
       'concurrent drives on same runtime: ' + runtimeRegistry.concurrentDrives,
+    )
+    assert.equal(
+      runtimeRegistry.doWasmInstantiations,
+      0,
+      'WASM instantiated inside DO actor: ' + runtimeRegistry.doWasmInstantiations,
+    )
+    assert.equal(
+      runtimeRegistry.doModelFetches,
+      0,
+      'model fetch invoked inside DO actor: ' + runtimeRegistry.doModelFetches,
     )
   } finally {
     runtimeRegistry.faults.driveYieldMs = 0

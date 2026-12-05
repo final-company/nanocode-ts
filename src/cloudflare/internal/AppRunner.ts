@@ -46,7 +46,10 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     ids: readonly number[]
   }): Promise<Lease.Stale | { kind: 'acked' }>
+  armRecoveryAlarm(request: { delay_ms: number }): Promise<void>
   begin(request: Lease.BeginRequest): Promise<Lease.Begun>
+  claimSelfTicket(ticket: string): Promise<App.SelfTicket | null>
+  clearRecoveryAlarm(request: { expected_alarm_at: number }): Promise<void>
   cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult>
   childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }>
   childPending(): Promise<ChildPending | null>

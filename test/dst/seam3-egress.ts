@@ -5,6 +5,7 @@ import * as CoreEgress from '../../src/plans/Egress.ts'
 import type * as Plans from '../../src/plans/Plans.ts'
 import * as CfEgress from '../../src/plans/cloudflare/Egress.ts'
 import { SimDurableObjectState, createExecutionContext, runtimeRegistry } from './sim.ts'
+import { actorContext, runInWorkerActor, wrapDoActor } from './sim.ts'
 import type { SeamResult } from './seam1-lease.ts'
 
 function trackedStreamResponse(
@@ -254,6 +255,7 @@ export async function runSeam3(seed: number): Promise<SeamResult> {
     egress: () =>
       Forward.create({
         async fetch(request) {
+          if (actorContext.getStore() === 'do') runtimeRegistry.doModelFetches++
           await new Promise((resolve) => setImmediate(resolve))
           if (request.signal.aborted) throw new Error('egress aborted by early 202 return')
           egressCompletedInBg = true
@@ -273,19 +275,32 @@ export async function runSeam3(seed: number): Promise<SeamResult> {
     REMOTE_TIMEOUT_MS: '500',
     RUNTIME_MEMORY_BUDGET_BYTES: String(64 * 1024 * 1024),
   }
+  env.SELF = {
+    fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const request = input instanceof Request ? input : new Request(input, init)
+      return runInWorkerActor(() => app.fetch(request, env as unknown as App.Env))
+    },
+  }
   env.SESSIONS = {
     idFromName(name: string) {
       return { name, toString: () => 'do:' + name }
     },
+    idFromString(raw: string) {
+      const name = raw.startsWith('do:') ? raw.slice(3) : raw
+      return { name, toString: () => 'do:' + name }
+    },
     get(id: { name?: string; toString(): string }) {
-      const key = id.name ?? id.toString()
+      const raw = id.name ?? id.toString()
+      const key = raw.startsWith('do:') ? raw.slice(3) : raw
       let entry = doMap.get(key)
       if (!entry) {
         const state = new SimDurableObjectState(key)
-        const instance = new (app.AgentSession as unknown as new (
-          ctx: unknown,
-          env: unknown,
-        ) => unknown)(state, env)
+        const instance = wrapDoActor(
+          new (app.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown)(
+            state,
+            env,
+          ) as object,
+        )
         entry = { instance, state }
         doMap.set(key, entry)
       }
@@ -339,6 +354,8 @@ export async function runSeam3(seed: number): Promise<SeamResult> {
     )
     await app.deleteSession(appEnv, { account: 'acct-202', name: 'early202-' + seed })
     assert.equal(runtimeRegistry.liveCount, 0)
+    assert.equal(runtimeRegistry.doWasmInstantiations, 0)
+    assert.equal(runtimeRegistry.doModelFetches, 0)
     ops++
   } finally {
     runtimeRegistry.faults.onDriveStep = undefined

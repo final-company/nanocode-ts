@@ -125,6 +125,7 @@ function writeCapnp(
       '  modules = [' + modules.join(', ') + '],',
       '  compatibilityDate = "2026-10-16",',
       '  bindings = [',
+      '    (name = "SELF", service = "main"),',
       '    (name = "SESSIONS", durableObjectNamespace = ' + JSON.stringify(sessionClass) + '),',
       '    (name = "GATE_STORE", durableObjectNamespace = "GateStoreObject"),',
       ...Object.entries(vars).map(

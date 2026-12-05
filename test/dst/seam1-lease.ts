@@ -3,13 +3,22 @@ import * as App from '../../src/cloudflare/internal/AppEntry.ts'
 import * as GateStore from '../../src/cloudflare/internal/GateStore.ts'
 import * as Lease from '../../src/cloudflare/internal/Lease.ts'
 import * as WorkerRunner from '../../src/cloudflare/internal/WorkerRunner.ts'
-import { Rng, SimDurableObjectState, createExecutionContext, runtimeRegistry } from './sim.ts'
+import {
+  Rng,
+  SimDurableObjectState,
+  actorContext,
+  createExecutionContext,
+  runInWorkerActor,
+  runtimeRegistry,
+  wrapDoActor,
+} from './sim.ts'
 
 export type SeamResult = { ops: number; invariants: string[]; digest?: string }
 
 function baseEnv(
   doMap: Map<string, { state: SimDurableObjectState; instance: unknown }>,
   AgentSessionClass: new (ctx: unknown, env: unknown) => unknown,
+  selfFetch?: (request: Request, env: App.Env) => Promise<Response>,
   overrides: Record<string, string> = {},
 ): App.Env {
   const env: Record<string, unknown> = {
@@ -25,16 +34,29 @@ function baseEnv(
     RUNTIME_MEMORY_BUDGET_BYTES: String(64 * 1024 * 1024),
     ...overrides,
   }
+  if (selfFetch) {
+    env.SELF = {
+      fetch(input: RequestInfo | URL, init?: RequestInit) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        return runInWorkerActor(() => selfFetch(request, env as unknown as App.Env))
+      },
+    }
+  }
   env.SESSIONS = {
     idFromName(name: string) {
       return { name, toString: () => 'do:' + name }
     },
+    idFromString(raw: string) {
+      const name = raw.startsWith('do:') ? raw.slice(3) : raw
+      return { name, toString: () => 'do:' + name }
+    },
     get(id: { name?: string; toString(): string }) {
-      const key = id.name ?? id.toString()
+      const raw = id.name ?? id.toString()
+      const key = raw.startsWith('do:') ? raw.slice(3) : raw
       let entry = doMap.get(key)
       if (!entry) {
         const state = new SimDurableObjectState(key)
-        const instance = new AgentSessionClass(state, env)
+        const instance = wrapDoActor(new AgentSessionClass(state, env) as object)
         entry = { instance, state }
         doMap.set(key, entry)
       }
@@ -52,7 +74,7 @@ function restartDO(
 ): unknown {
   const entry = doMap.get(key)
   if (!entry) return undefined
-  const fresh = new AgentSessionClass(entry.state, env)
+  const fresh = wrapDoActor(new AgentSessionClass(entry.state, env) as object)
   entry.instance = fresh
   return fresh
 }
@@ -67,6 +89,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
     authenticate: async () => 'acct-1',
     egress: () => ({
       async fetch() {
+        if (actorContext.getStore() === 'do') runtimeRegistry.doModelFetches++
         return Response.json({ ok: true })
       },
     }),
@@ -75,6 +98,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
     authenticate: async () => 'acct-1',
     egress: () => ({
       async fetch() {
+        if (actorContext.getStore() === 'do') runtimeRegistry.doModelFetches++
         return Response.json({ ok: true })
       },
     }),
@@ -83,6 +107,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
   const envA = baseEnv(
     doMap,
     appA.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
+    (request, env) => appA.fetch(request, env),
   )
   const envB = { ...envA, SESSIONS: envA.SESSIONS } as App.Env
   const sessionName = 'sess-' + seed
@@ -593,7 +618,12 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         }
       }
       const obsDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
-      const obsEnvA = baseEnv(obsDoMap, ObservedAgentSession, { RECOVERY_DELAY_MS: '500' })
+      const obsEnvA = baseEnv(
+        obsDoMap,
+        ObservedAgentSession,
+        (request, env) => appA.fetch(request, env),
+        { RECOVERY_DELAY_MS: '500' },
+      )
       const obsEnvB = { ...obsEnvA, SESSIONS: obsEnvA.SESSIONS } as App.Env
       const origHook = runtimeRegistry.faults.onBeforeTurnComplete
       let releaseTurn!: () => void
@@ -686,9 +716,126 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       0,
       'leaked runtimes in seam1: ' + runtimeRegistry.liveCount,
     )
+    // Zero-WASM-in-DO alarm() recovery via SELF with ctx.waitUntil(202), safety re-arm on
+    // cancelled Worker ctx, forged ticket rejection (403), and strict error when env.SELF is absent.
+    if (seed % 20 === 0) {
+      const selfName = 'self-alarm-' + seed
+      const selfKey = JSON.stringify(['acct-1', selfName])
+      const selfDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
+      let selfCtx = createExecutionContext(true)
+      let selfDispatches = 0
+      const selfEnv = baseEnv(
+        selfDoMap,
+        appA.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
+        async (request, env) => {
+          selfDispatches++
+          return appA.fetch(request, env, selfCtx as unknown as ExecutionContext)
+        },
+        { RECOVERY_DELAY_MS: '500' },
+      )
+      try {
+        // Forged /recover without valid ticket must be rejected with 403.
+        const forged = await appA.fetch(
+          new Request('https://nanocode.internal/sessions/' + selfName + '/recover', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-nanocode-self-ticket': 'forged' },
+            body: JSON.stringify({ object: 'do:' + selfKey }),
+          }),
+          selfEnv,
+        )
+        assert.equal(forged.status, 403)
+
+        // Enqueue a turn whose waitUntil is cancelled (simulating Worker crash after 202).
+        const crashCtx = createExecutionContext(true)
+        const postRes = await appA.fetch(
+          new Request('https://test.local/sessions/' + selfName + '/turns', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: 'recover via SELF', request_id: 'self-rec-' + seed }),
+          }),
+          selfEnv,
+          crashCtx as unknown as ExecutionContext,
+        )
+        assert.equal(postRes.status, 202)
+        const selfStub = (
+          selfEnv.SESSIONS as unknown as {
+            idFromName(n: string): unknown
+            get(id: unknown): { alarm(): Promise<void> }
+          }
+        ).get(
+          (selfEnv.SESSIONS as unknown as { idFromName(n: string): unknown }).idFromName(selfKey),
+        )
+
+        // First alarm dispatches to SELF, whose ctx is cancelled -> safety alarm must remain armed!
+        await selfStub.alarm()
+        assert.equal(selfDispatches, 1)
+        const selfEntry = selfDoMap.get(selfKey)!
+        assert.ok(
+          (await selfEntry.state.storage.getAlarm()) !== null,
+          'safety alarm must remain armed when SELF recovery waitUntil is cancelled',
+        )
+
+        // Second alarm dispatches to SELF with a healthy ctx -> 202 + waitUntil completes recovery.
+        selfCtx = createExecutionContext(false)
+        await selfStub.alarm()
+        assert.equal(selfDispatches, 2)
+        await selfCtx.flush()
+
+        const readRes = await appA.fetch(
+          new Request('https://test.local/sessions/' + selfName + '/turns/self-rec-' + seed),
+          selfEnv,
+        )
+        assert.equal(readRes.status, 200)
+        assert.equal(((await readRes.json()) as { status: string }).status, 'completed')
+
+        // Missing env.SELF must throw explicitly (never fall back to in-DO WASM!).
+        const noSelfDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
+        const noSelfEnv = baseEnv(
+          noSelfDoMap,
+          appA.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
+        )
+        const noSelfCrash = createExecutionContext(true)
+        await appA.fetch(
+          new Request('https://test.local/sessions/noself-' + seed + '/turns', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: 'no self', request_id: 'ns-' + seed }),
+          }),
+          noSelfEnv,
+          noSelfCrash as unknown as ExecutionContext,
+        )
+        const noSelfStub = (
+          noSelfEnv.SESSIONS as unknown as {
+            idFromName(n: string): unknown
+            get(id: unknown): { alarm(): Promise<void> }
+          }
+        ).get(
+          (noSelfEnv.SESSIONS as unknown as { idFromName(n: string): unknown }).idFromName(
+            JSON.stringify(['acct-1', 'noself-' + seed]),
+          ),
+        )
+        await assert.rejects(() => noSelfStub.alarm(), /requires env.SELF/)
+        for (const e of noSelfDoMap.values()) e.state.close()
+      } finally {
+        await appA.deleteSession(selfEnv, { account: 'acct-1', name: selfName })
+        for (const e of selfDoMap.values()) e.state.close()
+      }
+      ops += 4
+    }
+
     assert.equal(runtimeRegistry.concurrentDrives, 0, 'concurrent drives on same runtime')
     assert.equal(runtimeRegistry.useAfterDisposes, 0, 'use after dispose detected')
     assert.equal(runtimeRegistry.disposedWhileInUse, 0, 'runtime disposed while in use')
+    assert.equal(
+      runtimeRegistry.doWasmInstantiations,
+      0,
+      'WASM instantiated inside DO actor: ' + runtimeRegistry.doWasmInstantiations,
+    )
+    assert.equal(
+      runtimeRegistry.doModelFetches,
+      0,
+      'model fetch invoked inside DO actor: ' + runtimeRegistry.doModelFetches,
+    )
   } finally {
     for (const entry of doMap.values()) entry.state.close()
   }
@@ -710,6 +857,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       'non-streaming 202 StaleLeaseError recovery & driven.retry reopen',
       'exact crash/restart/alarm durability parity',
       'zero leaked runtimes, zero concurrent drives, zero use-after-dispose',
+      'zero WASM instantiations and zero model fetches inside Durable Objects (alarm/watch via SELF)',
     ],
   }
 }

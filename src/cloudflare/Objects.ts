@@ -37,8 +37,10 @@ export type Options<E extends App.Env> = Pick<
 export function create<E extends App.Env>(
   options: Options<E>,
 ): Pick<App.create.ReturnType<E>, 'AgentSession'> {
-  const { AgentSession } = App.compose(options as unknown as App.create.Options<E>, () =>
-    remote(options.runner),
+  const { AgentSession } = App.compose(
+    options as unknown as App.create.Options<E>,
+    () => remote(options.runner),
+    { remoteRunner: true },
   )
   return { AgentSession }
 }
