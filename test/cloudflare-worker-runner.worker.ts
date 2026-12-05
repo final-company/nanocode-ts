@@ -405,6 +405,7 @@ const trackedRpcs = [
   'handList',
   'handRecord',
   'handRecover',
+  'leaseHeld',
   'markGateStoreMigrated',
   'markRecorded',
   'readMeta',

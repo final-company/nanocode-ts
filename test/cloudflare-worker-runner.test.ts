@@ -937,6 +937,20 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       Assert.equal(turn.status, 200)
       Assert.ok(!turn.body.includes('event: error'), turn.body.slice(-600))
       Assert.match(turn.body, /"type":"result","request_id":"[^"]+","status":"completed"/)
+      Assert.equal(turn.body.split('"type":"queued"').length - 1, 1, turn.body)
+      const ids = [...turn.body.matchAll(/^id: (\d+)$/gm)].map((match) => Number(match[1]))
+      Assert.ok(ids.length > 0, turn.body)
+      for (let index = 1; index < ids.length; index++)
+        Assert.ok(ids[index]! > ids[index - 1]!, 'event ids go backwards: ' + ids.join(' '))
+
+      const requests = (await (
+        await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
+      ).json()) as { requests: { messages: { content: unknown; role: string }[] }[] }
+      const calls = requests.requests.filter((request) => {
+        const last = request.messages.at(-1)
+        return last?.role === 'user' && JSON.stringify(last.content).includes('after ' + requestId)
+      })
+      Assert.equal(calls.length, 1, 'model calls for ' + requestId + ': ' + calls.length)
 
       const read = await fetch(running.base + '/sessions/' + session + '/turns/' + requestId, {
         headers: authHeaders,

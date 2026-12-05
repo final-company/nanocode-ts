@@ -49,6 +49,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult>
   childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }>
   childPending(): Promise<ChildPending | null>
+  leaseHeld(request: { epoch: number }): Promise<{ held: boolean }>
   clearCancelled(request: {
     epoch: number
     request_id: string
@@ -1787,6 +1788,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ) {
       const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
       if (boundError) return { error: boundError }
+      const held = stub
+        .leaseHeld({ epoch: existing.epoch })
+        .then((result) => result.held)
+        .catch(() => false)
       shapeTurn(descriptor, input)
       descriptor.thinking = input.thinking as Contracts.Thinking | undefined
       descriptor.web_search = input.web_search as boolean | undefined
@@ -1819,7 +1824,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
         existing.attachedHands,
       )
-      if (existing.configKey === nextConfigKey) {
+      if (existing.configKey === nextConfigKey && (await held)) {
         existing.ref.abort = new AbortController()
         existing.ref.descriptor = descriptor
         existing.ref.env = env

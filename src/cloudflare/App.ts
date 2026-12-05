@@ -1106,6 +1106,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       })
     }
 
+    async leaseHeld(request: { epoch: number }): Promise<{ held: boolean }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return { held: request.epoch > 0 && Lease.current(this.metadata) === request.epoch }
+    }
+
     async readMeta(request: { scope: string }): Promise<AppRunner.ReadMeta> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
