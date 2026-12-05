@@ -61,6 +61,10 @@
       "types": "./dist/cloudflare/Limit.d.ts",
       "default": "./dist/cloudflare/Limit.js"
     },
+    "./cloudflare/objects": {
+      "types": "./dist/cloudflare/Objects.d.ts",
+      "default": "./dist/cloudflare/Objects.js"
+    },
     "./cloudflare/pool": {
       "types": "./dist/cloudflare/Pool.d.ts",
       "default": "./dist/cloudflare/Pool.js"

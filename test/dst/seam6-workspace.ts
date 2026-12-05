@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict'
 import * as SqlFileSystem from '../../src/bash/SqlFileSystem.ts'
-import * as App from '../../src/cloudflare/App.ts'
+import * as App from '../../src/cloudflare/internal/AppEntry.ts'
 import * as Lease from '../../src/cloudflare/internal/Lease.ts'
 import * as Remote from '../../src/Remote.ts'
 import type * as Contracts from '../../src/Contracts.ts'

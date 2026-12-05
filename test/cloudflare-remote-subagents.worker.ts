@@ -1,5 +1,5 @@
 import * as Remote from '../src/Remote.ts'
-import * as App from '../src/cloudflare/App.ts'
+import * as App from '../src/cloudflare/internal/AppEntry.ts'
 import * as Forward from '../src/cloudflare/Forward.ts'
 
 type Env = App.Env & { ACCESS_TOKEN: string }

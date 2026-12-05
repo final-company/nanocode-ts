@@ -7,7 +7,7 @@ import * as Contracts from '../Contracts.ts'
 import * as EventHub from '../EventHub.ts'
 import * as Remote from '../Remote.ts'
 import type * as Handoff from './Handoff.ts'
-import * as AppRunner from './internal/AppRunner.ts'
+import type * as AppRunner from './internal/AppRunner.ts'
 import * as Blobs from './internal/Blobs.ts'
 import * as Checkpoints from './internal/Checkpoints.ts'
 import * as Executor from './internal/Executor.ts'
@@ -443,10 +443,15 @@ function gateCheckSigned(body: Uint8Array): string {
   return BigInt.asIntN(64, view.getBigUint64(0, true)).toString()
 }
 
-export function create<E extends Env>(options: create.Options<E>): create.ReturnType<E> {
+// Builds the session object class and the Worker's routes around a runner. App.create passes the
+// Worker runner; Objects.create passes one that calls it over a service binding, so this module
+// never imports the runner and its wasm.
+export function compose<E extends Env>(
+  options: create.Options<E>,
+  makeRunner: (options: Omit<AppRunner.create.Options<E>, 'app'>) => AppRunner.create.ReturnType<E>,
+): create.ReturnType<E> {
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
-  const runner = AppRunner.create<E>({
-    app: options,
+  const runner = makeRunner({
     session: async (env, target) =>
       (await sessionObject(env, {
         account: target.account,

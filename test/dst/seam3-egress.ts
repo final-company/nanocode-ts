@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict'
-import * as App from '../../src/cloudflare/App.ts'
+import * as App from '../../src/cloudflare/internal/AppEntry.ts'
 import * as Forward from '../../src/cloudflare/Forward.ts'
 import * as CoreEgress from '../../src/plans/Egress.ts'
 import type * as Plans from '../../src/plans/Plans.ts'

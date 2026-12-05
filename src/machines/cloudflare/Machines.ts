@@ -1,4 +1,4 @@
-import * as App from '../../cloudflare/App.ts'
+import * as App from '../../cloudflare/internal/AppEntry.ts'
 import { json } from '../Account.ts'
 import * as Payment from '../Payment.ts'
 import * as Egress from './Egress.ts'

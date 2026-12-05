@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict'
-import * as App from '../../src/cloudflare/App.ts'
+import * as App from '../../src/cloudflare/internal/AppEntry.ts'
 import * as GateStore from '../../src/cloudflare/internal/GateStore.ts'
 import * as Lease from '../../src/cloudflare/internal/Lease.ts'
 import * as WorkerRunner from '../../src/cloudflare/internal/WorkerRunner.ts'

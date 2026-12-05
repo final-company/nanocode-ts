@@ -1,7 +1,7 @@
 import wasm from 'nanocode-ts/nanocode_wasm.wasm'
 import type * as Contracts from '../src/Contracts.ts'
 import * as Remote from '../src/Remote.ts'
-import * as App from '../src/cloudflare/App.ts'
+import * as App from '../src/cloudflare/internal/AppEntry.ts'
 import * as Forward from '../src/cloudflare/Forward.ts'
 import * as GateStore from '../src/cloudflare/internal/GateStore.ts'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'

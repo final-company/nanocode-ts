@@ -38,3 +38,37 @@ test('a Cloudflare app that passes no python module bundles no python.wasm', asy
     [],
   )
 })
+
+test('a script holding only the session objects bundles no wasm', async () => {
+  const modules: string[] = []
+  await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:*', 'node:*'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'neutral',
+    plugins: [
+      {
+        name: 'wasm-modules',
+        setup(build) {
+          build.onResolve({ filter: /\.wasm$/ }, (args) => {
+            modules.push(args.path)
+            return { external: true, path: args.path }
+          })
+        },
+      },
+    ],
+    stdin: {
+      contents:
+        "import * as Objects from 'nanocode-ts/cloudflare/objects'\n" +
+        'export const { AgentSession } = Objects.create({ runner: (env) => env.RUNNER })\n' +
+        "export { HandRelay, McpListings, PlanVault, PublicLimit, RelayContainer, SessionPool } from 'nanocode-ts/cloudflare/objects'\n",
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+
+  assert.deepEqual(modules, [])
+})
