@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { delimiter, join } from "node:path";
-import { arch, platform } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { arch, homedir, platform } from "node:os";
 import { fetchCrates, fingerprint as wasmFingerprint, manifest, manifestName } from "./wasm.mjs";
 import { build as buildPsh } from "./psh.mjs";
 import { bake as bakePython, build as buildPython } from "./python.mjs";
@@ -12,6 +12,11 @@ function fields(path, start, pattern) {
   const body = source.slice(source.indexOf(start) + start.length);
   return new Set([...body.slice(0, body.indexOf("\n}")).matchAll(pattern)].map(match => match[1]));
 }
+const sysroot = spawnSync("rustc", ["--print", "sysroot"], { encoding: "utf8" }).stdout.trim();
+const remap = [[resolve("."), "/nanocode-ts"], [resolve("../nanocodex"), "/nanocodex"], [process.env.CARGO_HOME || join(homedir(), ".cargo"), "/cargo"], [sysroot, "/rust"]]
+  .filter(([from]) => from)
+  .map(([from, to]) => "--remap-path-prefix=" + from + "=" + to);
+const rustflags = (...flags) => [process.env.RUSTFLAGS, ...remap, ...flags].filter(Boolean).join(" ");
 const rust = fields("src/wasm.rs", "struct Configuration {", /^\s+(\w+):/gm);
 const typescript = fields("src/Contracts.ts", "export type AgentConfiguration = {", /^\s+(\w+)\??:/gm);
 for (const field of ["runtime_id", "started_ms", "code_mode"]) typescript.add(field);
@@ -120,7 +125,7 @@ const fileDigest = (path) => createHash("sha256").update(readFileSync(path)).dig
 let built = false;
 if (previousBuild?.inputs !== fingerprint || !existsSync(artifact) || previousBuild.artifact !== fileDigest(artifact)) {
   fetchCrates(".");
-  const result = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, "-C link-arg=-zstack-size=" + gatesStackBytes].filter(Boolean).join(" ") } });
+  const result = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("-C link-arg=-zstack-size=" + gatesStackBytes) } });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
   built = true;
@@ -136,7 +141,7 @@ let previous;
 try { previous = readFileSync("dist/nanocode_wasm.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previous?.equals(bytes)) writeFileSync("dist/nanocode_wasm.wasm", bytes);
 
-const gates = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "gates", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, "--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes].filter(Boolean).join(" ") } });
+const gates = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "gates", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
 if (gates.error) throw gates.error;
 if (gates.status !== 0) process.exit(gates.status ?? 1);
 optimize("target/gates/wasm32-unknown-unknown/gates/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/gates/nanocode_wasm_gates.opt.wasm", ["-Oz"]);
@@ -145,7 +150,7 @@ let previousGates;
 try { previousGates = readFileSync("dist/nanocode_wasm_gates.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousGates?.equals(gatesBytes)) writeFileSync("dist/nanocode_wasm_gates.wasm", gatesBytes);
 
-const board = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit" });
+const board = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
 if (board.error) throw board.error;
 if (board.status !== 0) process.exit(board.status ?? 1);
 optimize("target/board/wasm32-unknown-unknown/board/nanocode_wasm.wasm", "target/board/wasm32-unknown-unknown/board/nanocode_board.opt.wasm", ["-Oz"]);
@@ -155,7 +160,7 @@ try { previousBoard = readFileSync("dist/nanocode_board.wasm"); } catch (error) 
 if (!previousBoard?.equals(boardBytes)) writeFileSync("dist/nanocode_board.wasm", boardBytes);
 
 fetchCrates("interpreter");
-const interpreter = spawnSync("cargo", ["build", "--locked", "--offline", "--release", "--target", "wasm32-unknown-unknown", "--target-dir", "../target/interpreter"], { cwd: "interpreter", stdio: "inherit" });
+const interpreter = spawnSync("cargo", ["build", "--locked", "--offline", "--release", "--target", "wasm32-unknown-unknown", "--target-dir", "../target/interpreter"], { cwd: "interpreter", stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
 if (interpreter.error) throw interpreter.error;
 if (interpreter.status !== 0) process.exit(interpreter.status ?? 1);
 optimize("target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.wasm", "target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.opt.wasm");
