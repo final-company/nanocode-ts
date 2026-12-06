@@ -296,6 +296,7 @@ async function fake(request: Request, env: Env): Promise<Response> {
   const body = JSON.parse(raw) as {
     messages: { role: string; content: unknown }[]
     model: string
+    tool_choice?: { type?: string }
     tools?: { name?: string }[]
   }
   const codeMode = body.tools?.some((tool) => tool.name === 'exec') ?? false
@@ -308,6 +309,7 @@ async function fake(request: Request, env: Env): Promise<Response> {
         (block) => block.type === 'tool_result',
       )
     : undefined
+  const answers = result !== undefined || body.tool_choice?.type === 'none'
   let k = -1
   for (let index = body.messages.length - 1; index >= 0 && k < 0; index--) {
     const message = body.messages[index]!
@@ -316,7 +318,7 @@ async function fake(request: Request, env: Env): Promise<Response> {
     if (found) k = Number(found[1])
   }
   const id = 'msg_' + model.requests
-  const block: [unknown, unknown] = result
+  const block: [unknown, unknown] = answers
     ? [
         { type: 'text', text: '' },
         { type: 'text_delta', text: ('answer ' + k + ' ').padEnd(500, 'a') },
@@ -362,7 +364,7 @@ async function fake(request: Request, env: Env): Promise<Response> {
       'message_delta',
       {
         type: 'message_delta',
-        delta: { stop_reason: result ? 'end_turn' : 'tool_use', stop_sequence: null },
+        delta: { stop_reason: answers ? 'end_turn' : 'tool_use', stop_sequence: null },
         usage: { output_tokens: 4 },
       },
     ],
