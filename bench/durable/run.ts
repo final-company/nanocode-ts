@@ -240,6 +240,37 @@ async function stats(worker: Worker, detail = false) {
   return (await response.json()) as { database_bytes: number; stats: Record<string, any> }
 }
 
+async function readback(worker: Worker) {
+  const counts: Record<string, number> = {}
+  const missing: number[] = []
+  for (let k = 1; k <= N; k++) {
+    const { status } = await report(worker, k)
+    counts[String(status)] = (counts[String(status)] ?? 0) + 1
+    if (status !== 'completed' && missing.length < 10) missing.push(k)
+  }
+  return missing.length ? { ...counts, first_missing: missing } : counts
+}
+
+async function repost(worker: Worker, k: number) {
+  const before = (await stats(worker)).stats.model.requests
+  const response = await fetch(worker.base + '/sessions/' + session + '/turns', {
+    body: JSON.stringify({
+      claude_orchestration: orchestration,
+      model: 'claude-haiku-5-5',
+      prompt: userText(k),
+      provider: 'claude',
+      request_id: 't' + k,
+    }),
+    headers: { ...headers, accept: 'text/event-stream' },
+    method: 'POST',
+  })
+  await response.text()
+  return {
+    status: response.status,
+    model_requests: (await stats(worker)).stats.model.requests - before,
+  }
+}
+
 async function report(worker: Worker, k: number) {
   const response = await fetch(worker.base + '/sessions/' + session + '/turns/t' + k, { headers })
   return response.ok
@@ -351,11 +382,7 @@ if (tracer) {
   }
 }
 const last = await stats(worker, true)
-const statuses = new Map<string, number>()
-for (const k of [1, Math.ceil(N / 2), N]) {
-  const found = await report(worker, k)
-  statuses.set(String(found.status), (statuses.get(String(found.status)) ?? 0) + 1)
-}
+const statuses = await readback(worker)
 const diskOpen = du(storageDir)
 const sum = (key: string) => per.reduce((total, entry) => total + (entry[key] ?? 0), 0)
 const firstTen = per.slice(0, 10)
@@ -442,7 +469,7 @@ const result: Record<string, unknown> = {
   model_last_messages: per.at(-1)?.model?.last_messages,
   model_requests: per.at(-1)?.model?.requests,
   tool_result_bytes: per.at(-1)?.model?.tool_result_bytes,
-  statuses: Object.fromEntries(statuses),
+  statuses,
   queries_last: last.stats.queries,
   ...(traced ? { strace_turns: traced } : {}),
 }
@@ -486,6 +513,8 @@ if (resume && storageKind === 'disk') {
   const r2 = io(worker.proc.pid!)
   const after = await stats(worker)
   const final = await report(worker, N + 1)
+  const resumeStatuses = await readback(worker)
+  const reposts = [await repost(worker, 1), await repost(worker, Math.ceil(N / 2))]
   Object.assign(result, {
     resume_launch_ms: r3(launchMs),
     resume_warm_status: warm.status,
@@ -498,6 +527,8 @@ if (resume && storageKind === 'disk') {
     resume_turn_rows_read: after.stats.rows_read,
     resume_turn_rchar: r2.rchar! - r1.rchar!,
     resume_turn_status: final.status,
+    resume_statuses: resumeStatuses,
+    resume_reposts: reposts,
     resume_model_last_messages: after.stats.model.last_messages,
     resume_peak_rss_mb: r3(status(worker.proc.pid!, 'VmHWM')),
   })
