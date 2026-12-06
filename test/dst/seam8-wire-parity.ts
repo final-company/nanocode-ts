@@ -2,7 +2,6 @@ import * as assert from 'node:assert/strict'
 import * as Fs from 'node:fs'
 import * as Path from 'node:path'
 import * as ServerEvents from '../../src/client/ServerEvents.ts'
-import { defaultEndpoint } from '../../src/cloudflare/internal/WorkerRunner.ts'
 import * as SessionOptions from '../../src/cloudflare/internal/SessionOptions.ts'
 import type * as App from '../../src/cloudflare/App.ts'
 import type * as Contracts from '../../src/Contracts.ts'
@@ -26,12 +25,6 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
   let ops = 0
 
   ops++
-  assert.equal(defaultEndpoint('codex', false), 'https://api.openai.com/v1')
-  assert.equal(defaultEndpoint('codex', true), 'https://chatgpt.com/backend-api/codex')
-  assert.equal(defaultEndpoint('claude', false), 'https://api.anthropic.com/v1/messages')
-  assert.equal(defaultEndpoint('claude', true), 'https://api.anthropic.com/v1/messages?beta=true')
-  assert.equal(defaultEndpoint('antigravity', false), 'https://generativelanguage.googleapis.com')
-  assert.equal(defaultEndpoint('antigravity', true), 'https://daily-cloudcode-pa.googleapis.com')
 
   const sep = rng() < 0.5 ? '\r\n' : '\n'
   const count = 3 + Math.floor(rng() * 5)
@@ -199,7 +192,7 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
       codexEndpoint: 'https://api.openai.com/v1',
       date: () => '2026-12-05',
       enabled: false,
-      env: { EVENT_COALESCE_MS: '0', RUNTIME_MEMORY_BUDGET_BYTES: '67108864' } as App.Env,
+      env: {} as App.Env,
       hands: false,
       limits: undefined,
       mcpServers: [],
@@ -224,7 +217,6 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
 
   return {
     invariants: [
-      'WorkerRunner defaultEndpoint matches canonical Claude/Codex/Antigravity API-key and subscription URLs',
       'ServerEvents.parse handles CRLF, multi-line data, leading whitespace, chunk splits, and EOF flush',
       'Vercel plan egress maps DestinationError to 403 and NotSignedInError to 401',
       'WASM codex_harness enables per_session_prompt_cache_key and forwards git_status into ClaudeEnvironment',

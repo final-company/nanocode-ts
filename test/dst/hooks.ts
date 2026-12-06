@@ -406,6 +406,10 @@ export async function instantiate(_wasm, sql, options = {}) {
       checkLive()
       return true
     },
+    async snapshot() {
+      checkLive()
+      return { snapshot: false }
+    },
     async turn(scope, requestId) {
       checkLive()
       inst.activeReads++

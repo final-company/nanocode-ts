@@ -48,7 +48,6 @@ export function create<E extends Env.Env = Env.Env>(options: create.Options<E> =
     egress: Egress.create,
     tools: { call: Tools.call, definitions: Tools.definitions },
     subagents: true,
-    streamToolInput: true,
     codeMode:
       paid === 'tempo'
         ? { fetch: (authority, env) => Env.paying(env, { account: authority.account_id }) }

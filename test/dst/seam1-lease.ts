@@ -1,8 +1,6 @@
 import * as assert from 'node:assert/strict'
 import * as App from '../../src/cloudflare/internal/AppEntry.ts'
-import * as GateStore from '../../src/cloudflare/internal/GateStore.ts'
 import * as Lease from '../../src/cloudflare/internal/Lease.ts'
-import * as WorkerRunner from '../../src/cloudflare/internal/WorkerRunner.ts'
 import {
   Rng,
   SimDurableObjectState,
@@ -22,16 +20,6 @@ function baseEnv(
   overrides: Record<string, string> = {},
 ): App.Env {
   const env: Record<string, unknown> = {
-    EVENT_COALESCE_MS: '0',
-    EVENT_PAGE_SIZE: '50',
-    EVENT_TAIL_BYTES: '65536',
-    EVENT_STREAM_KEEPALIVE_MS: '60000',
-    MODEL_AUTH: 'api_key',
-    MODEL_SOCKET_LINGER_MS: '0',
-    RECOVERY_DELAY_MS: '500',
-    REMOTE_MAX_FRAME_BYTES: '1048576',
-    REMOTE_TIMEOUT_MS: '500',
-    RUNTIME_MEMORY_BUDGET_BYTES: String(64 * 1024 * 1024),
     ...overrides,
   }
   if (selfFetch) {
@@ -380,163 +368,12 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       'expected openReadOnlyRuntime to be exercised during post-restart reads',
     )
 
-    const gateState = new SimDurableObjectState('gate-' + seed)
-    const { GateStore: GateDO } = GateStore.create()
-    const gateInstance = new GateDO(gateState as unknown as DurableObjectState, {})
-    const session = { id: 'gs-' + seed, key: BigInt(seed) }
-    const opened = await gateInstance.open(session)
-    let head = opened.claimed
-    const r1 = await gateInstance.append({
-      chunks: new Uint8Array(0),
-      compaction: false,
-      epoch: head.epoch,
-      gate: new TextEncoder().encode(JSON.stringify({ kind: 'step', n: 1 })),
-      head,
-      seq: head.last + 1,
-      session,
-    })
-    assert.equal(r1.status, 'committed')
-    if (r1.status === 'committed') head = r1.head
-    const staleAppend = await gateInstance.append({
-      chunks: new Uint8Array(0),
-      compaction: false,
-      epoch: head.epoch - 1,
-      gate: new TextEncoder().encode(JSON.stringify({ kind: 'stale', n: 2 })),
-      head,
-      seq: head.last + 1,
-      session,
-    })
-    assert.notEqual(staleAppend.status, 'committed', 'GateStore accepted stale generation')
-    ops += 2
-
-    const runner = WorkerRunner.create({
-      authenticate: async () => 'acct-1',
-      egress: () => ({
-        async fetch() {
-          return Response.json({ ok: true })
-        },
-      }),
-      idleMs: 0,
-      maxWarmSessions: 2,
-      wasm: {} as unknown as WebAssembly.Module,
-    })
-    const gateMap = new Map<string, { state: SimDurableObjectState; inst: GateStore.Store }>()
-    const wrEnv = {
-      GATE_STORE: {
-        idFromName(n: string) {
-          return { name: n, toString: () => n }
-        },
-        get(id: { name?: string; toString(): string }) {
-          const k = id.name ?? id.toString()
-          let e = gateMap.get(k)
-          if (!e) {
-            const st = new SimDurableObjectState(k)
-            e = { inst: new runner.GateStore(st as unknown as DurableObjectState, {}), state: st }
-            gateMap.set(k, e)
-          }
-          return e.inst
-        },
-      },
-      MODEL_AUTH: 'api_key',
-    } as unknown as WorkerRunner.Env
-    const wrRes = await runner.fetch(
-      new Request('https://wr.local/sessions/wr-' + seed + '/turns', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: 'worker runner check', request_id: 'wr-' + seed }),
-      }),
-      wrEnv,
-    )
-    assert.equal(wrRes.status, 200)
-    const wrBody = (await wrRes.json()) as { status: string }
-    assert.equal(wrBody.status, 'completed')
-
-    // Competing WorkerRunners sharing one GateStore without pre-turn tip() RPC:
-    // runner1 warms session -> runner2 fences epoch -> runner1 detects fenced append,
-    // evicts, reopens, and completes turn 3 cleanly. Also verify /idle + single-RPC resume.
-    const runner1 = WorkerRunner.create({
-      authenticate: () => 'acct-1',
-      egress: () => ({
-        async fetch() {
-          return Response.json({ ok: true })
-        },
-      }),
-      idleMs: 60_000,
-      maxWarmSessions: 2,
-      wasm: {} as unknown as WebAssembly.Module,
-    })
-    const runner2 = WorkerRunner.create({
-      authenticate: () => 'acct-1',
-      egress: () => ({
-        async fetch() {
-          return Response.json({ ok: true })
-        },
-      }),
-      idleMs: 60_000,
-      maxWarmSessions: 2,
-      wasm: {} as unknown as WebAssembly.Module,
-    })
-    const wrSess = 'wr-race-' + seed
-    const wrPost = (r: ReturnType<typeof WorkerRunner.create>, reqId: string, prompt: string) =>
-      r.fetch(
-        new Request('https://wr.local/sessions/' + wrSess + '/turns', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ prompt, request_id: reqId }),
-        }),
-        wrEnv,
-      )
-    const r1t1 = await wrPost(runner1, 'r1t1-' + seed, 'turn one')
-    assert.equal(r1t1.status, 200)
-    assert.equal(((await r1t1.json()) as { status: string }).status, 'completed')
-
-    // Uncontested warm turn on runner1: verify zero extra tip() RPCs (mock does 2 appends: submit+drive).
-    const gsEntry = gateMap.get('acct-1\0' + wrSess)
-    assert.ok(gsEntry, 'gate store entry must exist')
-    const origTip = gsEntry.inst.tip.bind(gsEntry.inst)
-    let warmTipCalls = 0
-    gsEntry.inst.tip = (s) => {
-      warmTipCalls++
-      return origTip(s)
-    }
-    const rpcsBeforeWarm = gsEntry.inst.stats().rpc_calls
-    const r1t2 = await wrPost(runner1, 'r1t2-' + seed, 'turn two warm')
-    assert.equal(r1t2.status, 200)
-    assert.equal(((await r1t2.json()) as { status: string }).status, 'completed')
-    gsEntry.inst.tip = origTip
-    const rpcsWarmDelta = gsEntry.inst.stats().rpc_calls - rpcsBeforeWarm
-    assert.equal(warmTipCalls, 0, 'warm turn must make 0 tip() RPCs, got ' + warmTipCalls)
-    assert.ok(rpcsWarmDelta <= 2, 'warm turn must take <= 2 DO RPCs in mock, got ' + rpcsWarmDelta)
-
-    // runner2 takes over session (bumps epoch), then runner1 runs again and self-heals on fence.
-    const r2t3 = await wrPost(runner2, 'r2t3-' + seed, 'turn three fenced')
-    assert.equal(r2t3.status, 200)
-    assert.equal(((await r2t3.json()) as { status: string }).status, 'completed')
-
-    const r1t4 = await wrPost(runner1, 'r1t4-' + seed, 'turn four recover after fence')
-    assert.equal(r1t4.status, 200)
-    assert.equal(((await r1t4.json()) as { status: string }).status, 'completed')
-
-    // Idle eviction via /idle + cold resume on runner2.
-    const idleRes = await runner1.fetch(
-      new Request('https://wr.local/sessions/' + wrSess + '/idle', { method: 'POST' }),
-      wrEnv,
-    )
-    assert.equal(idleRes.status, 200)
-    await runner2.evict()
-    const r2t5 = await wrPost(runner2, 'r2t5-' + seed, 'turn five cold resume')
-    assert.equal(r2t5.status, 200)
-    assert.equal(((await r2t5.json()) as { status: string }).status, 'completed')
-    await runner1.evict()
-    await runner2.evict()
-    ops += 6
-
     // Gap 5: Lease-safe alarm() during a long streaming turn (> 2x RECOVERY_DELAY_MS).
     // Heartbeat keeps lease alive so alarm() re-arms instead of stealing epoch.
     if (seed % 25 === 0) {
       const longName = 'long-stream-' + seed
       const longKey = JSON.stringify(['acct-1', longName])
-      const longEnv = { ...envA, RECOVERY_DELAY_MS: '60' }
+      const longEnv = { ...envA }
       const origHook = runtimeRegistry.faults.onBeforeTurnComplete
       runtimeRegistry.faults.onBeforeTurnComplete = async () => {
         await new Promise((resolve) => setTimeout(resolve, 120))
@@ -622,7 +459,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         obsDoMap,
         ObservedAgentSession,
         (request, env) => appA.fetch(request, env),
-        { RECOVERY_DELAY_MS: '500' },
+        {},
       )
       const obsEnvB = { ...obsEnvA, SESSIONS: obsEnvA.SESSIONS } as App.Env
       const origHook = runtimeRegistry.faults.onBeforeTurnComplete
@@ -706,8 +543,6 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       }
       ops += 4
     }
-    for (const e of gateMap.values()) e.state.close()
-    gateState.close()
 
     await appA.deleteSession(envA, { account: 'acct-1', name: sessionName })
     await appB.deleteSession(envB, { account: 'acct-1', name: sessionName })
@@ -731,7 +566,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
           selfDispatches++
           return appA.fetch(request, env, selfCtx as unknown as ExecutionContext)
         },
-        { RECOVERY_DELAY_MS: '500' },
+        {},
       )
       try {
         // Forged /recover without valid ticket must be rejected with 403.

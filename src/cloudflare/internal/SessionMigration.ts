@@ -1,5 +1,3 @@
-import type * as Contracts from '../../Contracts.ts'
-import type * as GateStore from './GateStore.ts'
 import type * as Lease from './Lease.ts'
 import * as RemoteSql from './RemoteSql.ts'
 
@@ -204,14 +202,6 @@ export type Status =
 export type Stub = RemoteSql.Stub & {
   begin(request: Lease.BeginRequest): Promise<Lease.Begun>
   clearPartialGates(request: { epoch: number }): Promise<Lease.Stale | { kind: 'cleared' }>
-  exportGateLog(request: {
-    epoch: number
-    scope: string
-  }): Promise<Lease.Stale | { data: Lease.ExportedGateLog | null; kind: 'exported' }>
-  markGateStoreMigrated(request: {
-    epoch: number
-    session_id: string
-  }): Promise<Lease.Stale | { kind: 'marked' }>
   setMigrating(request: {
     active: boolean
     epoch: number
@@ -286,135 +276,4 @@ export declare namespace prepareLegacy {
 export function sessionKeyHash(sessionId: string): bigint {
   const words = blake3(encoder.encode(sessionId))
   return (BigInt(words[1] ?? 0) << 32n) | BigInt(words[0] ?? 0)
-}
-
-export async function toGateStore(options: toGateStore.Options): Promise<toGateStore.ReturnType> {
-  const { gateStore, scope, stub } = options
-  const begun = await stub.begin({
-    ...(options.reuseEpoch === undefined ? {} : { reuse_epoch: options.reuseEpoch }),
-    scope,
-  })
-  if (begun.kind === 'busy') throw new BusyError({ scope })
-
-  if (begun.has_legacy_log && begun.has_gates && !begun.migrated && !begun.migrating) {
-    return {
-      epoch: begun.epoch,
-      session_id: begun.session_id,
-      status: 'split_brain_preserved',
-    }
-  }
-
-  if (begun.metadata.gatestore_migrated === '1') {
-    const existing = await gateStore.tip({
-      id: begun.session_id,
-      key: sessionKeyHash(begun.session_id),
-    })
-    if (existing !== null) {
-      return {
-        epoch: begun.epoch,
-        session_id: begun.session_id,
-        status: 'already_migrated',
-      }
-    }
-  }
-
-  let drained = false
-  if (options.drain !== undefined) {
-    const remoteSql = RemoteSql.create(stub, {
-      epoch: begun.epoch,
-      ...(options.onSideband === undefined ? {} : { onSideband: options.onSideband }),
-      valueLimit: begun.value_limit,
-    })
-    drained = (await options.drain({ begun, remoteSql })) === true
-  }
-
-  const exported = await stub.exportGateLog({ epoch: begun.epoch, scope })
-  if (exported.kind === 'stale')
-    throw new RemoteSql.StaleLeaseError({ current: exported.epoch, epoch: begun.epoch })
-
-  const data = exported.data
-  if (data === null || data.gates.length === 0) {
-    if ((!begun.has_legacy_log || begun.migrated) && begun.metadata.gatestore_migrated !== '1') {
-      const marked = await stub.markGateStoreMigrated({
-        epoch: begun.epoch,
-        session_id: begun.session_id,
-      })
-      if (marked.kind === 'stale')
-        throw new RemoteSql.StaleLeaseError({ current: marked.epoch, epoch: begun.epoch })
-    }
-    return {
-      epoch: begun.epoch,
-      session_id: begun.session_id,
-      status: 'not_needed',
-    }
-  }
-
-  let lastSeq = 0
-  for (const gate of data.gates) {
-    if (gate.seq > lastSeq) lastSeq = gate.seq
-  }
-
-  const session: Contracts.GateSession = {
-    id: data.session_id,
-    key: BigInt.asUintN(64, BigInt(data.session_key)),
-  }
-  const imported = await gateStore.importSession({
-    gates: data.gates,
-    root: data.root,
-    session,
-    spills: data.spills,
-    templates: data.templates,
-  })
-
-  const verified = await gateStore.tip(session)
-  if (verified === null || verified.head.last < lastSeq) {
-    throw new Error(
-      `gate store verification failed for session ${data.session_id}: expected last seq >= ${lastSeq}, got ${verified === null ? 'null' : String(verified.head.last)}`,
-    )
-  }
-
-  const marked = await stub.markGateStoreMigrated({
-    epoch: begun.epoch,
-    session_id: begun.session_id,
-  })
-  if (marked.kind === 'stale')
-    throw new RemoteSql.StaleLeaseError({ current: marked.epoch, epoch: begun.epoch })
-
-  return {
-    epoch: begun.epoch,
-    gates: data.gates.length,
-    head: imported.head,
-    session_id: begun.session_id,
-    status: drained ? 'unfinished_drained_and_migrated' : 'migrated',
-  }
-}
-
-export declare namespace toGateStore {
-  type DrainContext = {
-    begun: Leased
-    remoteSql: RemoteSql.Host
-  }
-
-  type Options = {
-    drain?: ((context: DrainContext) => boolean | void | Promise<boolean | void>) | undefined
-    gateStore: GateStore.Client
-    onSideband?: ((sideband: Lease.Sideband) => void) | undefined
-    reuseEpoch?: number | undefined
-    scope: string
-    stub: Pick<Stub, 'begin' | 'exportGateLog' | 'markGateStoreMigrated' | 'sqlTransaction'>
-  }
-
-  type ReturnType =
-    | {
-        epoch: number
-        gates: number
-        head: Contracts.GateHead
-        session_id: string
-        status: 'migrated' | 'unfinished_drained_and_migrated'
-      }
-    | {
-        epoch: number
-        session_id: string
-        status: 'already_migrated' | 'not_needed' | 'split_brain_preserved'
-      }
 }

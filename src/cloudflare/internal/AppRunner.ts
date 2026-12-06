@@ -15,7 +15,6 @@ import * as Files from '../../internal/Files.ts'
 import type * as App from '../App.ts'
 import * as Plans from '../Plans.ts'
 import * as Executor from './Executor.ts'
-import type * as GateStore from './GateStore.ts'
 import { headerJson, json } from './Http.ts'
 import {
   captureCodexCalls,
@@ -27,7 +26,19 @@ import * as Lease from './Lease.ts'
 import * as RemoteSql from './RemoteSql.ts'
 import * as SessionMigration from './SessionMigration.ts'
 import * as SessionOptions from './SessionOptions.ts'
-import { codexSwitches, duration, finishLevers, policy, workersAiModel } from './SessionOptions.ts'
+import {
+  codexSwitches,
+  eventPageSize,
+  eventStreamKeepaliveMs,
+  finishLevers,
+  modelSocketLingerMs,
+  recoveryDelayMs,
+  remoteMaxFrameBytes,
+  remoteTimeoutMs,
+  runtimeMemoryBudgetBytes,
+  snapshotGates,
+  workersAiModel,
+} from './SessionOptions.ts'
 
 export type ReadMeta = {
   attached_hands: Lease.AttachedHand[]
@@ -80,10 +91,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
     request_id: string
     scope: string
   }): Promise<Lease.Stale | { kind: 'queued' }>
-  exportGateLog(request: {
-    epoch: number
-    scope: string
-  }): Promise<Lease.Stale | { data: Lease.ExportedGateLog | null; kind: 'exported' }>
   fetch(request: Request): Promise<Response>
   handAllowed(request: {
     connection: string
@@ -108,10 +115,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   heartbeat?(request: {
     epoch: number
   }): Promise<Lease.Stale | { cancelled?: string[]; kind: 'ok' }>
-  markGateStoreMigrated(request: {
-    epoch: number
-    session_id: string
-  }): Promise<Lease.Stale | { kind: 'marked' }>
   markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta>
   readOpen(request: { request_id?: string | undefined; scope: string }): Promise<ReadMeta>
@@ -821,7 +824,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (!ref.childAlarm) {
       ref.childAlarm = true
       await ref.stub.setAlarm({
-        delay_ms: policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
+        delay_ms: recoveryDelayMs,
         epoch: ref.epoch,
       })
     }
@@ -998,8 +1001,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return (
       session.attachedHands.length > 0 ||
       app.hands === 'always' ||
-      !!session.ref.descriptor.executor_id ||
-      session.ref.env.RUNNER_ENABLED === 'true'
+      !!session.ref.descriptor.executor_id
     )
   }
 
@@ -1044,33 +1046,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await active.done.catch(() => undefined)
     }
     await retireRuntime(held.ref, held.runtime)
-  }
-
-  // With gate snapshots and GATE_SNAPSHOT_GATES set, a runner writes the fold snapshot at the end
-  // of each turn once that many gates (or GATE_SNAPSHOT_BYTES gate bytes) were appended since the
-  // last one, so a reopen reads the snapshot instead of folding every gate since the last compaction.
-  function turnEndSnapshot(env: E): { bytes: number; gates: number } | undefined {
-    if (!app.gateSnapshots || env.GATE_SNAPSHOT_GATES === undefined) return undefined
-    return {
-      bytes:
-        env.GATE_SNAPSHOT_BYTES === undefined
-          ? 0
-          : policy(env.GATE_SNAPSHOT_BYTES, 'GATE_SNAPSHOT_BYTES'),
-      gates: policy(env.GATE_SNAPSHOT_GATES, 'GATE_SNAPSHOT_GATES'),
-    }
-  }
-
-  // The idle alarm's snapshot when turns write their own: a session warm in this isolate writes one
-  // if it is due, and a cold one is not opened, since its last turn already wrote it.
-  async function snapshotWarm(account: string, name: string, env: E): Promise<boolean> {
-    const due = turnEndSnapshot(env)
-    if (!due) return false
-    const prefix = account + '\0' + name + '\0'
-    for (const [key, held] of warm) {
-      if (!key.startsWith(prefix) || driving.has(key)) continue
-      await held.runtime.snapshot(due).catch(() => undefined)
-    }
-    return true
   }
 
   async function evictAccountSession(
@@ -1204,8 +1179,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     authority: App.SessionAuthority,
     cellFetch: typeof fetch,
   ): Promise<Bash.Bash | undefined> {
-    const executorEnabled = !!descriptor.executor_id || env.RUNNER_ENABLED === 'true'
-    if (app.workspace === false || executorEnabled) return undefined
+    if (app.workspace === false || descriptor.executor_id) return undefined
     const workspace = app.workspace
     const storage = SqlFileSystem.create(sql, {
       maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
@@ -1231,11 +1205,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const python =
       pythonModule || sci || workspace?.pythonUnavailable
         ? {
-            cpuMs:
-              workspace?.pythonCpuMs ??
-              (env.PYTHON_CPU_MS === undefined
-                ? pythonCpuMs
-                : policy(env.PYTHON_CPU_MS, 'PYTHON_CPU_MS')),
+            cpuMs: workspace?.pythonCpuMs ?? pythonCpuMs,
             data: workspace?.pythonData ? () => workspace.pythonData!(env) : () => assetData(env),
             module: pythonModule,
             ...sciOption(sci),
@@ -1387,7 +1357,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           env,
         )
       : undefined
-    const enabled = !!descriptor.executor_id || env.RUNNER_ENABLED === 'true'
+    const enabled = !!descriptor.executor_id
     const handsMode =
       app.hands === 'always' || (app.hands === 'attached' && openOptions.attachedHands.length > 0)
     const mcp = {
@@ -1405,15 +1375,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       provider === 'codex' && descriptor.subscription
         ? 'https://chatgpt.com/backend-api/codex'
         : 'https://api.openai.com/v1'
-    const lingerMs = duration(env.MODEL_SOCKET_LINGER_MS, 'MODEL_SOCKET_LINGER_MS')
+    const lingerMs = modelSocketLingerMs
 
     let outboundFailed = false
     const outboundConnecting = enabled
       ? Executor.connect(egress(env), {
           authority,
           policy: {
-            max_frame_bytes: policy(env.REMOTE_MAX_FRAME_BYTES, 'REMOTE_MAX_FRAME_BYTES'),
-            timeout_ms: policy(env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
+            max_frame_bytes: remoteMaxFrameBytes,
+            timeout_ms: remoteTimeoutMs,
           },
         }).then((connected) => {
           void connected.closed.then(() => {
@@ -1617,19 +1587,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return recovered.frame === null ? null : { frame: recovered.frame }
         },
       },
-      async headed(dispatch, body, signal) {
-        return egress(ref.env).fetch(
-          new Request('https://egress.internal/model', {
-            body,
-            headers: {
-              'content-type': 'application/octet-stream',
-              'x-nanocode-model': headerJson(dispatch),
-            },
-            method: 'POST',
-            signal,
-          }),
-        )
-      },
       modelStarted() {},
       parent: {
         async subagent() {
@@ -1651,12 +1608,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       },
     }
 
-    const memoryBudget = policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
+    const memoryBudget = runtimeMemoryBudgetBytes
     const runtime = await AgentRuntime.instantiate(wasm, sql, {
       ...(openOptions.readOnly
         ? {}
         : { blobs: RemoteSql.blobs(() => ref.stub, { epoch: openOptions.epoch }) }),
-      ...(app.gateSnapshots ? { gate_snapshots: true } : {}),
+      gate_snapshots: true,
       live: (events) => ref.live(events),
       log_migrate_unfinished: true,
       ...(openOptions.readOnly ? { log_migrated: true } : {}),
@@ -1681,14 +1638,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       published: (events, bytes) => ref.published(events, bytes),
       resume: true,
       wake() {},
-      ...(env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX === undefined
-        ? {}
-        : {
-            websocket_message_bytes_max: policy(
-              env.MODEL_WEBSOCKET_MESSAGE_BYTES_MAX,
-              'MODEL_WEBSOCKET_MESSAGE_BYTES_MAX',
-            ),
-          }),
     })
 
     const cfg = SessionOptions.config(descriptor, {
@@ -1871,8 +1820,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     })
     driving.set(activeKey, driveEntry)
 
-    const recoveryMs = policy(ref.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-    const heartbeatMs = Math.max(25, Math.floor(recoveryMs / 2))
+    const heartbeatMs = Math.max(25, Math.floor(recoveryDelayMs / 2))
     // A cancel for the running turn reaches this drive through the heartbeat, so the runtime's own
     // cancel, which ends a model call still streaming, runs in the request context that drives it.
     const cancelling = new Set<string>()
@@ -2011,8 +1959,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
 
       if (driveEntry.evicting) throw new Error('session evicted')
-      const due = turnEndSnapshot(ref.env)
-      if (due) await runtime.snapshot(due).catch(() => undefined)
+      await runtime.snapshot({ gates: snapshotGates }).catch(() => undefined)
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
@@ -2028,10 +1975,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await retireRuntime(ref, runtime)
       }
       if (warm.size > defaultMaxWarmSessions) {
-        void evictOldest(
-          policy(ref.env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES') * 4,
-          defaultMaxWarmSessions,
-        )
+        void evictOldest(runtimeMemoryBudgetBytes * 4, defaultMaxWarmSessions)
       }
     }
   }
@@ -2367,7 +2311,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (!active) break
       await active.done.catch(() => undefined)
     }
-    const retireBytes = policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
+    const retireBytes = runtimeMemoryBudgetBytes
     const needsHandSync = input.hand !== undefined || app.hands === 'always'
     const existing = warm.get(key)
 
@@ -2487,20 +2431,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const attachedHands =
       selected === undefined
         ? (begun.attached_hands ?? [])
-        : await attachedWith(
-            stub,
-            scope,
-            selected,
-            begun.attached_hands ?? [],
-            policy(env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
-            {
-              epoch: begun.epoch,
-              heartbeatMs: Math.max(
-                25,
-                Math.floor(policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS') / 2),
-              ),
-            },
-          )
+        : await attachedWith(stub, scope, selected, begun.attached_hands ?? [], remoteTimeoutMs, {
+            epoch: begun.epoch,
+            heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+          })
     const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
     const legacy = await SessionMigration.prepareLegacy({ begun, stub })
 
@@ -2789,7 +2723,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (!unfinishedStatuses.has(report.status)) return json(report, 200)
     if (prep.submitted!.submitted === 'accepted') {
       const queued = await stub.enqueueTurn({
-        alarm_ms: policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS'),
+        alarm_ms: recoveryDelayMs,
         bind: metadataBindEntries(scope, descriptor),
         epoch: session.epoch,
         input: body,
@@ -2882,8 +2816,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const streaming = request.headers.get('accept')?.includes('text/event-stream') ?? false
-    const retireBytes = policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
-    const keepaliveMs = policy(env.EVENT_STREAM_KEEPALIVE_MS, 'EVENT_STREAM_KEEPALIVE_MS')
+    const retireBytes = runtimeMemoryBudgetBytes
+    const keepaliveMs = eventStreamKeepaliveMs
 
     const runWithRetry = async (
       onPublished: (events: Contracts.LoggedEvent[], bytes: number[]) => void,
@@ -3154,9 +3088,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             const submitted = prep.submitted!
             const unfinished = unfinishedStatuses.has(submitted.turn.report.status)
             if (unfinished) {
-              const recoveryMs = policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
               const queued = await stub.enqueueTurn({
-                alarm_ms: recoveryMs,
+                alarm_ms: recoveryDelayMs,
                 bind: metadataBindEntries(scope, descriptor),
                 epoch: session.epoch,
                 input: body,
@@ -3404,7 +3337,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await evict(key)
         })
       await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
-      const retireBytes = policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES')
+      const retireBytes = runtimeMemoryBudgetBytes
       if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
         await evict(key, session)
       return 'done'
@@ -3493,7 +3426,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): Promise<Response> {
     const { account, name, scope, stub } = params
     const key = warmKey(account, name, scope)
-    const pageSize = policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
+    const pageSize = eventPageSize
     const active = driving.get(key)
     if (active) {
       const found = await active.runtime.turn(scope, requestId).catch(() => null)
@@ -3581,7 +3514,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       Number(url.searchParams.get('after') ?? '0'),
       Number(request.headers.get('last-event-id') ?? '0'),
     )
-    const maxPage = policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
+    const maxPage = eventPageSize
     const limit = Number(url.searchParams.get('limit') ?? String(maxPage))
     if (
       !Number.isSafeInteger(after) ||
@@ -3891,7 +3824,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const limitParam = url.searchParams.get('limit')
       const afterParam = url.searchParams.get('after')
       if (id === undefined && (limitParam !== null || afterParam !== null)) {
-        const pageLimit = limitParam === null ? (app.subagentPageLimit ?? 100) : Number(limitParam)
+        const pageLimit = limitParam === null ? 100 : Number(limitParam)
         const afterId = afterParam === null ? undefined : Number(afterParam)
         if (!Number.isSafeInteger(pageLimit) || pageLimit <= 0)
           return json({ error: 'limit must be a positive integer' }, 400)
@@ -3951,7 +3884,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     if (request.method === 'GET' && action === 'events' && id !== undefined) {
       const after = Number(url.searchParams.get('after') ?? '0')
-      const maxPage = policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE')
+      const maxPage = eventPageSize
       const limit = Number(url.searchParams.get('limit') ?? String(maxPage))
       const subtree = url.searchParams.get('subtree') === '1'
       const held = warm.get(key)
@@ -4115,18 +4048,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
-  async function migrateToGateStore(migrateOptions: {
-    gateStore: GateStore.Client
-    scope: string
-    stub: AgentSessionStub
-  }): Promise<SessionMigration.toGateStore.ReturnType> {
-    return SessionMigration.toGateStore({
-      gateStore: migrateOptions.gateStore,
-      scope: migrateOptions.scope,
-      stub: migrateOptions.stub,
-    })
-  }
-
   return {
     evict: evictAccountSession,
     handleCancel,
@@ -4137,10 +4058,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     handleSubagents,
     handleTurn,
     handleWarm,
-    migrateToGateStore,
     plans,
     resumeSession,
-    snapshotWarm,
     warmCount: () => warm.size,
   }
 }
@@ -4154,7 +4073,6 @@ export declare namespace create {
 
   type ReturnType<E extends App.Env> = {
     evict(account: string, name: string, options?: { deferActive?: boolean }): Promise<void>
-    snapshotWarm(account: string, name: string, env: E): Promise<boolean>
     handleCancel(requestId: string, env: E, params: SessionParams): Promise<Response>
     handleEvents(request: Request, env: E, params: SessionParams): Promise<Response>
     handleFiles(request: Request, env: E, params: SessionParams, rest: string): Promise<Response>
@@ -4180,11 +4098,6 @@ export declare namespace create {
       params: SessionParams,
     ): Promise<Response>
     handleWarm(request: Request, env: E, params: SessionParams): Promise<Response>
-    migrateToGateStore(options: {
-      gateStore: GateStore.Client
-      scope: string
-      stub: AgentSessionStub
-    }): Promise<SessionMigration.toGateStore.ReturnType>
     plans: Plans.create.ReturnType<E & Plans.Env> | undefined
     resumeSession(env: E, params: SessionParams): Promise<'busy' | 'done'>
     warmCount(): number

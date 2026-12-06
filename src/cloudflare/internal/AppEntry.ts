@@ -44,9 +44,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 }
 
 function params(env: App.Env, call: Objects.Call): AppRunner.SessionParams {
-  const stub = env.SESSIONS.get(env.SESSIONS.idFromString(call.object), {
-    locationHint: env.SESSION_LOCATION_HINT,
-  }) as unknown as AppRunner.AgentSessionStub
+  const stub = env.SESSIONS.get(
+    env.SESSIONS.idFromString(call.object),
+    {},
+  ) as unknown as AppRunner.AgentSessionStub
   return {
     account: call.account,
     descriptor: call.descriptor,

@@ -8,9 +8,6 @@ type Env = App.Env & {
   PAYLOAD: string
 }
 
-// run.ts defines this at bundle time: BENCH_GATE_SNAPSHOTS=1 or BENCH_IDLE_MS turns gate snapshots on.
-declare const BENCH_GATE_SNAPSHOTS: boolean
-
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const stats = {
@@ -50,14 +47,12 @@ const rpcMethods = [
   'clearPartialGates',
   'deliverEvents',
   'enqueueSteer',
-  'exportGateLog',
   'handAllowed',
   'handCancel',
   'handExecute',
   'handList',
   'handRecord',
   'handRecover',
-  'markGateStoreMigrated',
   'readMeta',
   'readOpen',
   'setAlarm',
@@ -379,7 +374,6 @@ export const nanocode = App.create<Env>({
   authenticate: (request, env) =>
     request.headers.get('authorization') === 'Bearer ' + env.ACCESS_TOKEN ? 'bench' : null,
   egress: (env) => Forward.create({ fetch: (request) => fake(request, env) }),
-  gateSnapshots: BENCH_GATE_SNAPSHOTS,
   hands: 'attached',
   subagents: false,
   tools: {

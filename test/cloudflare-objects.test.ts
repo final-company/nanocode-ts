@@ -69,18 +69,7 @@ async function bundle(dir: string, input: string, prefix: string): Promise<strin
 
 const vars: Record<string, string> = {
   ACCESS_TOKEN: token,
-  EVENT_COALESCE_MS: '50',
-  EVENT_PAGE_SIZE: '128',
-  EVENT_STREAM_KEEPALIVE_MS: '5000',
-  EVENT_TAIL_BYTES: '4194304',
-  MODEL_AUTH: 'api_key',
   MODEL_DELAY_FIXED_MS: '0',
-  MODEL_SOCKET_LINGER_MS: '30000',
-  RECOVERY_BACKOFF_MS: '3600000',
-  RECOVERY_DELAY_MS: '300',
-  REMOTE_MAX_FRAME_BYTES: '1048576',
-  REMOTE_TIMEOUT_MS: '30000',
-  RUNTIME_MEMORY_BUDGET_BYTES: '67108864',
   SUBSCRIBED: '0',
 }
 

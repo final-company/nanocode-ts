@@ -1046,7 +1046,7 @@ export function report(
           budget.cpuMs +
           ' ms of CPU at ' +
           budget.stepsPerMs +
-          " steps per ms; the host raises it with Python's cpuMs option, on Cloudflare with the PYTHON_CPU_MS variable or workspace.pythonCpuMs)") +
+          " steps per ms; the host raises it with Python's cpuMs option, on Cloudflare with workspace.pythonCpuMs)") +
       '; split the work into shorter runs that save their progress to a file and continue from it',
     124,
   )

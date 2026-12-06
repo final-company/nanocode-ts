@@ -1,7 +1,7 @@
 import * as Cc from '../../Cc.ts'
 import type { FileSystem } from '../../FileSystem.ts'
 import { encode, parentOf } from '../Fs.ts'
-import { CommandError, type CommandContext, type CommandHandler } from '../Shell.ts'
+import { CommandError, type CommandHandler } from '../Shell.ts'
 import { mkdirs } from './files.ts'
 
 const WS_PREFIX = '__ws'

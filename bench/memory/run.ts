@@ -890,19 +890,8 @@ function configFile(
 ) {
   return config(dir, modules, {
     ACCESS_TOKEN: token,
-    EVENT_COALESCE_MS: '100',
-    EVENT_PAGE_SIZE: '128',
-    EVENT_STREAM_KEEPALIVE_MS: '5000',
-    EVENT_TAIL_BYTES: '4194304',
-    MODEL_AUTH: 'api_key',
-    MODEL_SOCKET_LINGER_MS: '30000',
     MODEL_URL: options.url,
     ...(options.budget === null ? {} : { OBJECT_MEMORY_BUDGET_BYTES: String(options.budget) }),
-    RECOVERY_BACKOFF_MS: '3600000',
-    RECOVERY_DELAY_MS: '5000',
-    REMOTE_MAX_FRAME_BYTES: '1048576',
-    REMOTE_TIMEOUT_MS: '30000',
-    RUNTIME_MEMORY_BUDGET_BYTES: String(runtimeBudget),
   })
 }
 

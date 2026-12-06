@@ -47,13 +47,6 @@ async function bundle(dir: string) {
       alias: { 'nanocode-ts-bench-app': Path.join(root, 'src', 'cloudflare', 'index.ts') },
       conditionNames: ['workerd', 'worker', 'import', 'default'],
     },
-    transform: {
-      define: {
-        BENCH_GATE_SNAPSHOTS: String(
-          process.env.BENCH_GATE_SNAPSHOTS === '1' || process.env.BENCH_IDLE_MS !== undefined,
-        ),
-      },
-    },
   })
   const { output: chunks } = await made.generate({ format: 'esm' })
   await made.close()
@@ -93,24 +86,12 @@ function config(dir: string, modules: readonly string[]) {
   storageDir = storage
   const vars: Record<string, string> = {
     ACCESS_TOKEN: token,
-    EVENT_COALESCE_MS: process.env.BENCH_COALESCE_MS ?? '100',
-    EVENT_PAGE_SIZE: '128',
-    EVENT_STREAM_KEEPALIVE_MS: '5000',
-    EVENT_TAIL_BYTES: '4194304',
-    MODEL_AUTH: 'api_key',
-    MODEL_SOCKET_LINGER_MS: '30000',
     PAYLOAD: payload,
-    RECOVERY_BACKOFF_MS: '3600000',
-    ...(process.env.BENCH_IDLE_MS ? { GATE_SNAPSHOT_IDLE_MS: process.env.BENCH_IDLE_MS } : {}),
-    RECOVERY_DELAY_MS: process.env.BENCH_RECOVERY_DELAY_MS ?? '5000',
     ...(process.env.BENCH_KILL_LOG_URL ? { KILL_LOG_URL: process.env.BENCH_KILL_LOG_URL } : {}),
     ...(delay > 0 ? { MODEL_DELAY_FIXED_MS: String(delay) } : {}),
     ...(process.env.BENCH_MODEL_DELAY_MS
       ? { MODEL_DELAY_MS: process.env.BENCH_MODEL_DELAY_MS }
       : {}),
-    REMOTE_MAX_FRAME_BYTES: '1048576',
-    REMOTE_TIMEOUT_MS: '30000',
-    RUNTIME_MEMORY_BUDGET_BYTES: '67108864',
   }
   const file = Path.join(dir, 'config-' + storageKind + '.capnp')
   Fs.writeFileSync(

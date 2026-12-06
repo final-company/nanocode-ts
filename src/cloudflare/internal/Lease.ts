@@ -62,33 +62,6 @@ export type DeliverEventsRequest = {
   scope: string
 }
 
-export type ExportedGate = {
-  body: Uint8Array
-  check_word: string
-  chunks: Uint8Array | null
-  seq: number
-}
-
-export type ExportedGateLog = {
-  gates: ExportedGate[]
-  root: number
-  session_id: string
-  session_key: string
-  spills: ExportedSpill[]
-  templates: ExportedTemplate[]
-}
-
-export type ExportedSpill = {
-  body: Uint8Array
-  piece: number
-  seq: number
-}
-
-export type ExportedTemplate = {
-  body: Uint8Array
-  digest: Uint8Array
-}
-
 export type HandExecuteRequest = {
   connection: string
   epoch: number

@@ -247,18 +247,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       }),
       hands: 'attached',
     })
-    const env: Record<string, unknown> = {
-      EVENT_COALESCE_MS: '0',
-      EVENT_PAGE_SIZE: '50',
-      EVENT_TAIL_BYTES: '65536',
-      EVENT_STREAM_KEEPALIVE_MS: '60000',
-      MODEL_AUTH: 'api_key',
-      MODEL_SOCKET_LINGER_MS: '0',
-      RECOVERY_DELAY_MS: '500',
-      REMOTE_MAX_FRAME_BYTES: '1048576',
-      REMOTE_TIMEOUT_MS: '500',
-      RUNTIME_MEMORY_BUDGET_BYTES: String(64 * 1024 * 1024),
-    }
+    const env: Record<string, unknown> = {}
     const AgentDO = app.AgentSession as unknown as new (
       ctx: unknown,
       env: unknown,

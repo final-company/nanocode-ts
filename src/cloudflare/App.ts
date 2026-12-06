@@ -7,18 +7,25 @@ import type * as Python from '../bash/Python.ts'
 import * as Contracts from '../Contracts.ts'
 import * as EventHub from '../EventHub.ts'
 import * as Remote from '../Remote.ts'
-import type * as Handoff from './Handoff.ts'
 import type * as AppRunner from './internal/AppRunner.ts'
 import * as Blobs from './internal/Blobs.ts'
 import * as Checkpoints from './internal/Checkpoints.ts'
 import * as Executor from './internal/Executor.ts'
-import type * as GateStore from './internal/GateStore.ts'
 import * as HandToken from './internal/HandToken.ts'
 import { headerJson, json } from './internal/Http.ts'
 import * as Lease from './internal/Lease.ts'
 import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
-import { codexSwitches, finishLevers, policy } from './internal/SessionOptions.ts'
+import {
+  codexSwitches,
+  eventPageSize,
+  eventStreamKeepaliveMs,
+  eventTailBytes,
+  finishLevers,
+  recoveryDelayMs,
+  remoteMaxFrameBytes,
+  remoteTimeoutMs,
+} from './internal/SessionOptions.ts'
 import type * as Plans from './Plans.ts'
 import * as Pool from './Pool.ts'
 import * as Relay from './Relay.ts'
@@ -26,34 +33,8 @@ import * as Sql from './Sql.ts'
 
 export type Env = {
   CLAUDE_MODEL?: string
-  EVENT_COALESCE_MS: string
-  EVENT_PAGE_SIZE: string
-  EVENT_STREAM_KEEPALIVE_MS: string
-  EVENT_TAIL_BYTES: string
-  GATE_SNAPSHOT_IDLE_MS?: string
-  GATE_SNAPSHOT_GATES?: string
-  GATE_SNAPSHOT_BYTES?: string
-  GATE_STORE?: DurableObjectNamespace<GateStore.Store>
-  MODEL_AUTH?: string
-  MODEL_HANDOFF?: Handoff.Producer
-  MODEL_HANDOFF_DEADLINE_MS?: string
-  MODEL_PRIME_IDLE_MS?: string
-  MODEL_SOCKET_LINGER_MS: string
-  MODEL_WEBSOCKET_MESSAGE_BYTES_MAX?: string
-  OBJECT_MEMORY_BUDGET_BYTES?: string
-  PROMPT_CACHE_PRIME_MS?: string
-  PYTHON_CPU_MS?: string
-  RECOVERY_BACKOFF_MS?: string
-  RECOVERY_DELAY_MS: string
-  REMOTE_MAX_FRAME_BYTES: string
-  REMOTE_TIMEOUT_MS: string
-  RUNNER_ENABLED?: string
-  RUNTIME_MEMORY_BUDGET_BYTES: string
   SELF?: Fetcher
-  SESSION_LOCATION_HINT?: DurableObjectLocationHint
   SESSION_POOL?: DurableObjectNamespace<Pool.SessionPool>
-  SESSION_POOL_BINDING_CACHE_S?: string
-  SESSION_POOL_CACHED_NAMES?: string
   SESSIONS: DurableObjectNamespace
   WORKERS_AI_ACCOUNT_ID?: string
 }
@@ -236,8 +217,6 @@ const decoder = new TextDecoder()
 
 const encoder = new TextEncoder()
 
-const gateSlotSpan = 4294967296n
-
 const handReplaced = 'another hand attached under this name'
 
 const handTag = 'hand'
@@ -343,8 +322,12 @@ function sessionKey(options: Pick<Binding, 'account' | 'name'>): string {
   return JSON.stringify([options.account, options.name])
 }
 
+const boundNames = 10_000
+
+const bindingCacheSeconds = 86_400
+
 function bindingCache(env: Env, options: Binding): Request | undefined {
-  if (!env.SESSION_POOL || !env.SESSION_POOL_BINDING_CACHE_S) return undefined
+  if (!env.SESSION_POOL) return undefined
   return new Request(
     `https://${options.host}/_nanocode/session-pool/${encodeURIComponent(sessionKey(options))}`,
   )
@@ -374,14 +357,14 @@ function remember(
   const key = sessionKey(options)
   options.bound.delete(key)
   options.bound.set(key, value.id)
-  const cap = env.SESSION_POOL_CACHED_NAMES ? Number(env.SESSION_POOL_CACHED_NAMES) : 1024
-  while (options.bound.size > cap) options.bound.delete(options.bound.keys().next().value!)
-  if (value.shared && env.SESSION_POOL_BINDING_CACHE_S) {
-    const ttl = Number(env.SESSION_POOL_BINDING_CACHE_S)
+  while (options.bound.size > boundNames) options.bound.delete(options.bound.keys().next().value!)
+  if (value.shared) {
     void caches.default
       .put(
         value.shared,
-        new Response(value.id, { headers: { 'cache-control': `public, max-age=${ttl}` } }),
+        new Response(value.id, {
+          headers: { 'cache-control': `public, max-age=${bindingCacheSeconds}` },
+        }),
       )
       .catch(() => undefined)
   }
@@ -395,12 +378,11 @@ async function sessionObject(env: Env, options: Binding): Promise<DurableObjectS
 
     const resolved = await Pool.resolve(env.SESSION_POOL, {
       key: sessionKey(options),
-      locationHint: env.SESSION_LOCATION_HINT,
     })
     remember(env, options, { id: resolved, shared: bindingCache(env, options) })
     return env.SESSIONS.idFromString(resolved)
   })()
-  return env.SESSIONS.get(id, { locationHint: env.SESSION_LOCATION_HINT })
+  return env.SESSIONS.get(id)
 }
 
 async function sessionFetch(
@@ -420,16 +402,13 @@ async function sessionFetch(
   if (cached)
     return {
       resolved,
-      response: await env.SESSIONS.get(env.SESSIONS.idFromString(cached), {
-        locationHint: env.SESSION_LOCATION_HINT,
-      }).fetch(options.request),
+      response: await env.SESSIONS.get(env.SESSIONS.idFromString(cached)).fetch(options.request),
       route: 'object',
     }
 
   options.request.headers.set(Pool.sentHeader, String(Date.now()))
   const forwarded = await Pool.forward(pool, {
     key: sessionKey(options),
-    locationHint: env.SESSION_LOCATION_HINT,
     request: options.request,
   })
   const id = forwarded.headers.get(Pool.objectHeader)
@@ -451,18 +430,6 @@ async function sessionFetch(
     }),
     route: 'pool',
   }
-}
-
-function toBytes(value: unknown): Uint8Array {
-  if (value instanceof Uint8Array) return value
-  if (value instanceof ArrayBuffer) return new Uint8Array(value)
-  throw new Error('expected blob bytes from SQLite')
-}
-
-function gateCheckSigned(body: Uint8Array): string {
-  if (body.length < 8) throw new Error('a gate body is shorter than its check word')
-  const view = new DataView(body.buffer, body.byteOffset + body.byteLength - 8, 8)
-  return BigInt.asIntN(64, view.getBigUint64(0, true)).toString()
 }
 
 // Builds the session object class and the Worker's routes around a runner. App.create passes the
@@ -508,7 +475,6 @@ export function compose<E extends Env>(
       rpcs: 0,
     }
     private alarmAt: number | null | undefined = undefined
-    private alarmIdle = false
     private deleted = false
     private readonly eventHub: EventHub.EventHub
     private readonly handAuthority = new Map<string, SessionDescriptor>()
@@ -519,8 +485,6 @@ export function compose<E extends Env>(
     private readonly handSockets = new Map<WebSocket, HandExecutor>()
     private readonly handUpdates = new Map<string, { bytes: number; frames: string[] }>()
     private handVersion = 0
-    private inAlarm = false
-    private lastActivity: number | null = null
     private leaseActiveAt: number | null = null
     private leaseEpoch = 0
     private leaseHeartbeatAt: number | null = null
@@ -575,8 +539,8 @@ export function compose<E extends Env>(
       this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
       this.observesPublished = this.published !== AgentSession.prototype.published
       this.eventHub = EventHub.create(
-        () => policy(env.EVENT_PAGE_SIZE, 'EVENT_PAGE_SIZE'),
-        () => policy(env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
+        () => eventPageSize,
+        () => eventTailBytes,
       )
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
       this.restoreHands()
@@ -604,28 +568,11 @@ export function compose<E extends Env>(
     override async alarm(): Promise<void> {
       if (this.deleted) return
       this.counts.alarms++
-      const wasIdle = this.alarmIdle
       this.alarmAt = null
-      this.alarmIdle = false
-      const idleMs = this.idleMs()
-      if (wasIdle && idleMs !== null && this.lastActivity !== null) {
-        const due = this.lastActivity + idleMs
-        if (due > Date.now()) {
-          this.alarmAt = due
-          this.alarmIdle = true
-          await this.ctx.storage.setAlarm(due)
-          return
-        }
-      }
-      if (
-        !wasIdle &&
-        this.leaseHeartbeatAt !== null &&
-        this.metadata.get('child_notices') === undefined
-      ) {
+      if (this.leaseHeartbeatAt !== null && this.metadata.get('child_notices') === undefined) {
         const currentEpoch = Lease.current(this.metadata)
         if (currentEpoch > 0 && currentEpoch === this.leaseEpoch) {
-          const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-          const due = this.leaseHeartbeatAt + recoveryMs
+          const due = this.leaseHeartbeatAt + recoveryDelayMs
           if (due > Date.now()) {
             await this.writeAlarm(due)
             return
@@ -634,12 +581,7 @@ export function compose<E extends Env>(
       }
       this.leaseHeartbeatAt = null
       this.leaseActiveAt = null
-      this.inAlarm = true
-      try {
-        await this.recover(wasIdle)
-      } finally {
-        this.inAlarm = false
-      }
+      await this.recover()
     }
 
     async armRecoveryAlarm(request: { delay_ms: number }): Promise<void> {
@@ -664,7 +606,7 @@ export function compose<E extends Env>(
     async clearRecoveryAlarm(request: { expected_alarm_at: number }): Promise<void> {
       if (this.deleted) return
       this.counts.rpcs++
-      if (this.alarmAt === request.expected_alarm_at && !this.alarmIdle) {
+      if (this.alarmAt === request.expected_alarm_at) {
         await this.releaseAlarm()
       }
     }
@@ -717,7 +659,7 @@ export function compose<E extends Env>(
       }
     }
 
-    private async recover(idle = false): Promise<void> {
+    private async recover(): Promise<void> {
       const authorityRaw = this.metadata.get('authority')
       if (!authorityRaw) return
       let authority: { account_id: string; session_name: string }
@@ -726,20 +668,12 @@ export function compose<E extends Env>(
       } catch {
         return
       }
-      if (
-        idle &&
-        (await runner.snapshotWarm(authority.account_id, authority.session_name, this.env))
-      ) {
-        await runner.evict(authority.account_id, authority.session_name)
-        return
-      }
       const descriptor: SessionDescriptor = {
         account_id: authority.account_id,
         session_id: this.metadata.get('session_id') ?? '',
         session_name: authority.session_name,
-        subscription: this.env.MODEL_AUTH === 'subscription',
+        subscription: false,
       }
-      const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
       if (remoteRunner) {
         let state: 'busy' | 'done' = 'done'
         try {
@@ -750,7 +684,7 @@ export function compose<E extends Env>(
             scope: ownerScope,
             stub: this,
           })
-          if (state === 'busy') await this.writeAlarm(Date.now() + recoveryMs)
+          if (state === 'busy') await this.writeAlarm(Date.now() + recoveryDelayMs)
         } finally {
           if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
         }
@@ -758,7 +692,7 @@ export function compose<E extends Env>(
       }
       // Arm a safety recovery alarm before dispatching to the stateless Worker so that if the
       // Worker dies after returning 202 before acquiring a lease, the DO still retries recovery.
-      const safetyAlarmAt = Date.now() + recoveryMs
+      const safetyAlarmAt = Date.now() + recoveryDelayMs
       await this.writeAlarm(safetyAlarmAt)
       const response = await this.dispatchSelf('recover', {
         action: 'recover',
@@ -778,50 +712,16 @@ export function compose<E extends Env>(
       }
     }
 
-    private idleMs(): number | null {
-      if (!options.gateSnapshots || this.env.GATE_SNAPSHOT_IDLE_MS === undefined) return null
-      return policy(this.env.GATE_SNAPSHOT_IDLE_MS, 'GATE_SNAPSHOT_IDLE_MS')
-    }
-
-    // Arms the idle alarm once per busy period. It never moves an alarm that is already set, so
-    // a recovery alarm keeps its earlier time, and when the idle alarm fires early because the
-    // session stayed busy, alarm() re-arms it once from the last write. Each setAlarm is billed
-    // as a row written.
-    private async armIdle(): Promise<void> {
-      const idleMs = this.idleMs()
-      if (idleMs === null || this.inAlarm || this.alarmIdle) return
-      if (this.alarmAt === undefined) {
-        const stored = await this.ctx.storage.getAlarm()
-        if (this.alarmAt === undefined) this.alarmAt = stored
-      }
-      if (this.alarmAt !== null || this.alarmIdle) return
-      this.alarmAt = Date.now() + idleMs
-      this.alarmIdle = true
-      await this.ctx.storage.setAlarm(this.alarmAt)
-    }
-
-    // A finished turn drops its recovery alarm. With idle snapshots on, the alarm is kept as the
-    // idle alarm instead, which costs the same one row as deleting it.
     private async releaseAlarm(): Promise<void> {
       this.leaseHeartbeatAt = null
       this.leaseActiveAt = null
-      const idleMs = this.idleMs()
-      if (idleMs !== null && !this.inAlarm) {
-        if (this.alarmIdle) return
-        this.alarmAt = Date.now() + idleMs
-        this.alarmIdle = true
-        await this.ctx.storage.setAlarm(this.alarmAt)
-        return
-      }
       if (this.alarmAt === null) return
       this.alarmAt = null
-      this.alarmIdle = false
       await this.ctx.storage.deleteAlarm()
     }
 
     private async writeAlarm(at: number): Promise<void> {
       this.alarmAt = at
-      this.alarmIdle = false
       await this.ctx.storage.setAlarm(at)
     }
 
@@ -829,8 +729,7 @@ export function compose<E extends Env>(
       if (this.leaseActiveAt === null) return false
       const currentEpoch = Lease.current(this.metadata)
       if (currentEpoch <= 0 || currentEpoch !== this.leaseEpoch) return false
-      const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-      return this.leaseActiveAt + recoveryMs > Date.now()
+      return this.leaseActiveAt + recoveryDelayMs > Date.now()
     }
 
     private touchLease(epoch: number): void {
@@ -888,7 +787,6 @@ export function compose<E extends Env>(
         kind: 'leased',
         metadata: {
           ...Lease.bound(this.metadata, request),
-          ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
         },
         marked: this.tables.has('nanocode_gatelog_migrated'),
         migrated: this.logMigrated(request.scope),
@@ -1083,97 +981,6 @@ export function compose<E extends Env>(
         : { kind: 'ok' }
     }
 
-    async exportGateLog(request: {
-      epoch: number
-      scope: string
-    }): Promise<Lease.Stale | { data: Lease.ExportedGateLog | null; kind: 'exported' }> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      return this.ctx.storage.transactionSync(() => {
-        const epoch = Lease.current(this.metadata)
-        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-        if (!this.tables.has('mws_root') || !this.tables.has('mws_gate'))
-          return { data: null, kind: 'exported' }
-        const sessionId = this.metadata.get(this.sessionKey(request.scope))
-        const rootRow = sessionId
-          ? this.ctx.storage.sql
-              .exec(
-                'SELECT CAST(session AS TEXT), CAST(slot AS TEXT), CAST(root AS TEXT), id FROM mws_root WHERE id = ?1 LIMIT 1',
-                sessionId,
-              )
-              .raw()
-              .next()
-          : this.ctx.storage.sql
-              .exec(
-                'SELECT CAST(session AS TEXT), CAST(slot AS TEXT), CAST(root AS TEXT), id FROM mws_root LIMIT 1',
-              )
-              .raw()
-              .next()
-        if (rootRow.done || !rootRow.value) return { data: null, kind: 'exported' }
-        const sessionSigned = BigInt(String(rootRow.value[0]))
-        const slot = BigInt(String(rootRow.value[1]))
-        const root = Number(rootRow.value[2])
-        const id = String(rootRow.value[3])
-        const lower = slot * gateSlotSpan
-        const upper = (slot + 1n) * gateSlotSpan
-
-        const gates: Lease.ExportedGate[] = []
-        for (const row of this.ctx.storage.sql
-          .exec(
-            'SELECT CAST(id - CAST(?1 AS INTEGER) AS TEXT), body, chunks FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER) ORDER BY id',
-            lower.toString(),
-            upper.toString(),
-          )
-          .raw()) {
-          const seq = Number(row[0])
-          const body = toBytes(row[1])
-          const chunks = row[2] === null || row[2] === undefined ? null : toBytes(row[2])
-          gates.push({ body, check_word: gateCheckSigned(body), chunks, seq })
-        }
-
-        const spills: Lease.ExportedSpill[] = []
-        if (this.tables.has('mws_spill')) {
-          for (const row of this.ctx.storage.sql
-            .exec(
-              'SELECT CAST(gate - CAST(?1 AS INTEGER) AS TEXT), piece, body FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER) ORDER BY gate, piece',
-              lower.toString(),
-              upper.toString(),
-            )
-            .raw()) {
-            spills.push({
-              body: toBytes(row[2]),
-              piece: Number(row[1]),
-              seq: Number(row[0]),
-            })
-          }
-        }
-
-        const templates: Lease.ExportedTemplate[] = []
-        if (this.tables.has('mws_template')) {
-          for (const row of this.ctx.storage.sql
-            .exec('SELECT digest, body FROM mws_template')
-            .raw()) {
-            templates.push({
-              body: toBytes(row[1]),
-              digest: toBytes(row[0]),
-            })
-          }
-        }
-
-        return {
-          data: {
-            gates,
-            root,
-            session_id: id,
-            session_key: BigInt.asUintN(64, sessionSigned).toString(),
-            spills,
-            templates,
-          },
-          kind: 'exported',
-        }
-      })
-    }
-
     override async fetch(request: Request): Promise<Response> {
       this.counts.requests++
       const started = performance.now()
@@ -1328,12 +1135,8 @@ export function compose<E extends Env>(
       if (connectedNow !== undefined && runtimeOf(connectedNow.executor.catalog) !== row.runtime)
         return { frame: null, kind: 'recovered' }
       const key = handRequestKey(row.hand, row.runtime, row.id)
-      const deadline = Math.max(
-        row.deadline,
-        Date.now() + policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
-      )
-      const recoveryMs = policy(this.env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-      const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryMs / 2)))
+      const deadline = Math.max(row.deadline, Date.now() + remoteTimeoutMs)
+      const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryDelayMs / 2)))
       return new Promise((resolve) => {
         const waiters = this.handReplies.get(key) ?? new Set()
         this.handReplies.set(key, waiters)
@@ -1372,29 +1175,6 @@ export function compose<E extends Env>(
             connected !== undefined && runtimeOf(connected.executor.catalog) !== row.runtime
           if (restarted || Date.now() > deadline) finish({ frame: null, kind: 'recovered' })
         }, tickMs)
-      })
-    }
-
-    async handoffBody(_dispatch: string): Promise<Uint8Array | null> {
-      return null
-    }
-
-    async handoffDeliver(_part: Handoff.Part): Promise<Handoff.Receipt> {
-      return 'dropped'
-    }
-
-    async markGateStoreMigrated(request: {
-      epoch: number
-      session_id: string
-    }): Promise<Lease.Stale | { kind: 'marked' }> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      return this.metadata.transaction(() => {
-        const epoch = Lease.current(this.metadata)
-        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-        this.metadata.set('gatestore_migrated', '1')
-        this.metadata.set('gatestore_session_id', request.session_id)
-        return { kind: 'marked' }
       })
     }
 
@@ -1459,7 +1239,6 @@ export function compose<E extends Env>(
         lease_fresh: this.isLeaseActive(),
         metadata: {
           ...Lease.bound(this.metadata, request),
-          ...(this.metadata.get('gatestore_migrated') === '1' ? { gatestore_migrated: '1' } : {}),
         },
         migrated: this.logMigrated(request.scope),
         migrating: this.metadata.get('migrating_to_gatelog') === '1',
@@ -1638,10 +1417,6 @@ export function compose<E extends Env>(
           if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
           else if (request.alarm_ms !== undefined)
             void this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
-          if (!this.inAlarm) {
-            this.lastActivity = Date.now()
-            if (request.alarm_ms === undefined) void this.armIdle().catch(() => undefined)
-          }
         }
         return {
           kind: 'rows',
@@ -1825,7 +1600,6 @@ export function compose<E extends Env>(
       this.hands.clear()
       this.connections.clear()
       this.alarmAt = null
-      this.alarmIdle = false
       await this.ctx.storage.deleteAlarm()
       await this.ctx.storage.deleteAll()
       this.metadata.reset()
@@ -1870,9 +1644,9 @@ export function compose<E extends Env>(
 
     private handLimits() {
       return {
-        max_frame_bytes: policy(this.env.REMOTE_MAX_FRAME_BYTES, 'REMOTE_MAX_FRAME_BYTES'),
+        max_frame_bytes: remoteMaxFrameBytes,
         resumes: true,
-        timeout_ms: policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS'),
+        timeout_ms: remoteTimeoutMs,
       }
     }
 
@@ -2050,7 +1824,7 @@ export function compose<E extends Env>(
       if (!identity?.runtime) return
       const refused = new Set(request.refused ?? [])
       const now = Date.now()
-      const timeout = policy(this.env.REMOTE_TIMEOUT_MS, 'REMOTE_TIMEOUT_MS')
+      const timeout = remoteTimeoutMs
       const rows: { call_id: string; deadline: number; id: number; session_id: string }[] = []
       for (const [index, frame] of (request.frames ?? []).entries()) {
         if (refused.has(index) || !frame.includes('"type":"request"')) continue
@@ -2365,7 +2139,7 @@ export function compose<E extends Env>(
           Number(url.searchParams.get('after') ?? '0'),
           Number(request.headers.get('last-event-id') ?? '0'),
         )
-        const keepalive = policy(this.env.EVENT_STREAM_KEEPALIVE_MS, 'EVENT_STREAM_KEEPALIVE_MS')
+        const keepalive = eventStreamKeepaliveMs
         const live = url.searchParams.get('live') === '1'
         this.sseWatchers++
         const response = this.eventHub.stream(
@@ -2565,9 +2339,9 @@ export function compose<E extends Env>(
       }
       if (typeof body.object !== 'string' || !body.object)
         return json({ error: 'missing object id' }, 400)
-      const stub = env.SESSIONS.get(env.SESSIONS.idFromString(body.object), {
-        locationHint: env.SESSION_LOCATION_HINT,
-      }) as unknown as AppRunner.AgentSessionStub
+      const stub = env.SESSIONS.get(
+        env.SESSIONS.idFromString(body.object),
+      ) as unknown as AppRunner.AgentSessionStub
       const claimed = await stub.claimSelfTicket(ticket)
       if (!claimed) return json({ error: 'forbidden' }, 403)
       const kind = selfRoute[2]
@@ -2585,8 +2359,7 @@ export function compose<E extends Env>(
           try {
             state = await runner.resumeSession(env, params)
             if (state === 'busy') {
-              const recoveryMs = policy(env.RECOVERY_DELAY_MS, 'RECOVERY_DELAY_MS')
-              await stub.armRecoveryAlarm({ delay_ms: recoveryMs }).catch(() => undefined)
+              await stub.armRecoveryAlarm({ delay_ms: recoveryDelayMs }).catch(() => undefined)
             } else if (typeof claimed.alarm_at === 'number') {
               await stub
                 .clearRecoveryAlarm({ expected_alarm_at: claimed.alarm_at })
@@ -2645,7 +2418,6 @@ export function compose<E extends Env>(
     const claude = env.CLAUDE_MODEL ?? 'claude-opus-5-5'
     if (url.pathname === '/health')
       return json({
-        auth: env.MODEL_AUTH ?? 'api_key',
         mode: 'worker-runner',
         model: claude,
         models: { claude, codex: 'gpt-6.1-sol' },
@@ -2690,8 +2462,7 @@ export function compose<E extends Env>(
     if (Number(request.headers.get('content-length') ?? 0) > valueLimit)
       return json({ error: tooLarge }, 413)
 
-    const subscribes = plans?.subscription ?? options.subscription
-    const subscription = !subscribes && env.MODEL_AUTH === 'subscription'
+    const subscription = false
     const caller = typeof principal === 'object' ? principal : undefined
     const descriptor: SessionDescriptor = {
       account_id: account,
@@ -2841,17 +2612,13 @@ export declare namespace create {
       request: Request,
       env: E,
     ): Promise<string | Principal | null> | string | Principal | null
-    cellInterruptChecks?: number
-    cellMemoryBytes?: number
     cellYieldMs?: number
     chaos?: boolean
     codeMode?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
     }
-    driver?: 'worker'
     durableSubagents?: boolean
     egress(env: E): PrivateBinding
-    gateSnapshots?: boolean
     github?: {
       token?(
         env: E,
@@ -2861,14 +2628,10 @@ export declare namespace create {
     handInstructions?: string
     hands?: 'always' | 'attached'
     harnesses?: 'both' | 'session'
-    headless?: boolean
     hedge?: Contracts.AgentConfiguration['hedge']
     instructions?: string
     limits?(session: Session, env: E): Limits | undefined | Promise<Limits | undefined>
-    liveDeltas?: boolean
-    logQuery?: boolean
     maxConcurrentSubagents?: number
-    maxResidentSubagents?: number
     mcp?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
       servers:
@@ -2879,14 +2642,10 @@ export declare namespace create {
     payers?: readonly Contracts.Payer[]
     plans?: Plans.Options<E>
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
-    remoteCoordinators?: boolean
     remoteSubagents?: boolean
     retainedTurns?: number
-    rootRegion?: boolean
     selfPathPrefix?: string
-    streamToolInput?: boolean
     subagentBudgets?: boolean
-    subagentPageLimit?: number
     subagents?: boolean
     subscription?(
       account: string,
@@ -2942,7 +2701,6 @@ export declare namespace create {
             | { cwd?: string; env?: Record<string, string> }
             | Promise<{ cwd?: string; env?: Record<string, string> }>
         }
-    workspaceTools?: Contracts.AgentConfiguration['workspace_tools']
   }
 
   type ReturnType<E extends Env> = {

@@ -45,11 +45,6 @@ export type Host = {
     record(connection: string, request: Contracts.RemoteRequest): Promise<void> | void
     recover(request: { call_id?: unknown; session_id?: unknown }): Promise<{ frame: string } | null>
   }
-  headed(
-    dispatch: App.ModelDispatch,
-    body: Uint8Array<ArrayBuffer>,
-    signal: AbortSignal,
-  ): Promise<Response>
   modelStarted(): void
   parent: {
     subagent(): Promise<Contracts.Subagent | null>
@@ -94,7 +89,16 @@ export const finishLevers = [
 
 const cellInterruptChecks = 500
 
-const parentSubmit = 'parent__submit_result'
+export const recoveryDelayMs = 5_000
+export const eventPageSize = 128
+export const eventTailBytes = 4 * 1024 * 1024
+export const eventCoalesceMs = 100
+export const eventStreamKeepaliveMs = 5_000
+export const modelSocketLingerMs = 30_000
+export const remoteMaxFrameBytes = 1024 * 1024
+export const remoteTimeoutMs = 30_000
+export const runtimeMemoryBudgetBytes = 64 * 1024 * 1024
+export const snapshotGates = 8
 
 export function codexOptions(
   descriptor: App.SessionDescriptor,
@@ -180,9 +184,7 @@ export function config<E extends App.Env>(
     remote: enabled,
     executor: descriptor.executor_id,
     ...(child
-      ? app.remoteCoordinators
-        ? { child_lineage: child.spec.lineage }
-        : { subagents: false, child_lineage: child.spec.lineage }
+      ? { subagents: false, child_lineage: child.spec.lineage }
       : (descriptor.subagents ?? app.subagents) === undefined
         ? {}
         : { subagents: descriptor.subagents ?? app.subagents }),
@@ -192,21 +194,15 @@ export function config<E extends App.Env>(
     (descriptor.subagents ?? app.subagents) !== false
       ? { subagent_facts: 'resume' as const }
       : {}),
-    ...(app.rootRegion ? { root_region: true } : {}),
     ...(app.hedge ? { hedge: app.hedge } : {}),
-    ...(app.maxResidentSubagents === undefined
-      ? {}
-      : { max_resident_subagents: app.maxResidentSubagents }),
     ...(app.maxConcurrentSubagents === undefined
       ? !child && descriptor.provider === 'codex'
         ? { max_concurrent_subagents: 3 }
         : {}
       : { max_concurrent_subagents: app.maxConcurrentSubagents }),
     ...(app.subagentBudgets ? { subagent_budgets: true } : {}),
-    cell_interrupt_checks: app.cellInterruptChecks ?? cellInterruptChecks,
-    cell_memory_bytes:
-      app.cellMemoryBytes ??
-      Math.floor(policy(env.RUNTIME_MEMORY_BUDGET_BYTES, 'RUNTIME_MEMORY_BUDGET_BYTES') / 2),
+    cell_interrupt_checks: cellInterruptChecks,
+    cell_memory_bytes: Math.floor(runtimeMemoryBudgetBytes / 2),
     ...(app.cellYieldMs === undefined ? {} : { cell_yield_ms: app.cellYieldMs }),
     ...(descriptor.claude_orchestration === undefined
       ? {}
@@ -250,25 +246,15 @@ export function config<E extends App.Env>(
     hands,
     attached_hands: attached,
     ...(descriptor.hand === undefined ? {} : { prompt_hand: descriptor.hand }),
-    event_coalesce_ms: duration(env.EVENT_COALESCE_MS, 'EVENT_COALESCE_MS'),
-    live_deltas: app.liveDeltas ?? true,
+    event_coalesce_ms: eventCoalesceMs,
+    live_deltas: true,
     ...(descriptor.web_search === undefined ? {} : { web_search: descriptor.web_search }),
-    stream_tool_input: app.streamToolInput ?? true,
-    ...(app.headless ? { headless: true } : {}),
-    ...(app.logQuery ? { log_query: true } : {}),
+    stream_tool_input: true,
     tools: child
-      ? [
-          ...(app.tools?.definitions ?? []),
-          ...(app.remoteCoordinators
-            ? child.spec.tools
-                .filter((tool) => tool.name === 'submit_result')
-                .map((tool) => ({ ...tool, name: parentSubmit }))
-            : child.spec.tools),
-        ]
+      ? [...(app.tools?.definitions ?? []), ...child.spec.tools]
       : app.tools?.definitions,
     ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
     ...(shell ? { workspace: shell.cwd } : {}),
-    ...(shell && app.workspaceTools ? { workspace_tools: app.workspaceTools } : {}),
     ...((descriptor.provider === 'codex' || both) && app.workspace !== false
       ? {
           environment: {
@@ -303,13 +289,6 @@ export declare namespace config {
   }
 }
 
-export function duration(value: string, name: string): number {
-  const number = Number(value)
-  if (!Number.isSafeInteger(number) || number < 0)
-    throw new Error(`${name} must be a nonnegative integer`)
-  return number
-}
-
 export function modelBody(request: {
   body: Uint8Array | ReadableStream<Uint8Array>
   length: number
@@ -317,13 +296,6 @@ export function modelBody(request: {
   return request.body instanceof Uint8Array
     ? (request.body as Uint8Array<ArrayBuffer>)
     : request.body
-}
-
-export function policy(value: string, name: string): number {
-  const number = Number(value)
-  if (!Number.isSafeInteger(number) || number <= 0)
-    throw new Error(`${name} must be a positive integer`)
-  return number
 }
 
 export function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -389,14 +361,8 @@ export function runtime<E extends App.Env>(
       : {}),
     ...(child
       ? {
-          childTool: async (name: string, input: unknown, context: unknown) => {
-            if (
-              name === parentSubmit &&
-              (context as { session_id?: string } | null)?.session_id !== child.spec.session_id
-            )
-              throw new Error('only the coordinator session reports to its parent')
-            return host.parent.tool(name === parentSubmit ? 'submit_result' : name, input, context)
-          },
+          childTool: (name: string, input: unknown, context: unknown) =>
+            host.parent.tool(name, input, context),
           childSubagent: () => host.parent.subagent(),
         }
       : {}),
@@ -532,31 +498,17 @@ export function runtime<E extends App.Env>(
         ...(descriptor.payer ? { payer: descriptor.payer } : {}),
       }
       host.modelStarted()
-      const headable =
-        (request.subagent ?? null) === null &&
-        !request.headers.some(([name]) => name.toLowerCase() === 'x-nanocode-hedge')
-      const body =
-        headable &&
-        env.MODEL_HANDOFF !== undefined &&
-        dispatch.provider === 'claude' &&
-        !(request.body instanceof Uint8Array) &&
-        request.length <= options.valueLimit
-          ? await collected(request.body, request.length)
-          : modelBody(request)
-      const responding =
-        body instanceof Uint8Array && headable
-          ? host.headed(dispatch, body, signal)
-          : host.egress().fetch(
-              new Request('https://egress.internal/model', {
-                method: 'POST',
-                signal,
-                headers: {
-                  'content-type': 'application/octet-stream',
-                  'x-nanocode-model': headerJson(dispatch),
-                },
-                body,
-              }),
-            )
+      const responding = host.egress().fetch(
+        new Request('https://egress.internal/model', {
+          method: 'POST',
+          signal,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'x-nanocode-model': headerJson(dispatch),
+          },
+          body: modelBody(request),
+        }),
+      )
       host.dispatching()
       const response = await responding
       const diagnostic = response.headers.get('x-nanocode-model-diagnostic')
@@ -673,21 +625,6 @@ function attributed(request: Contracts.RemoteRequest): Contracts.RemoteRequest {
     frames[entry.index] = `${frame.slice(0, -1)},"subagent":${JSON.stringify(entry.subagent)}}`
   }
   return { ...request, frames }
-}
-
-async function collected(
-  stream: ReadableStream<Uint8Array>,
-  length: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  const body = new Uint8Array(length)
-  let at = 0
-  for await (const chunk of stream) {
-    if (at + chunk.byteLength > length) throw new Error('a model request body outgrew its length')
-    body.set(chunk, at)
-    at += chunk.byteLength
-  }
-  if (at !== length) throw new Error('a model request body ended before its length')
-  return body
 }
 
 function withHand(

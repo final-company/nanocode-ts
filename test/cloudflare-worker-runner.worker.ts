@@ -3,18 +3,15 @@ import type * as Contracts from '../src/Contracts.ts'
 import * as Remote from '../src/Remote.ts'
 import * as App from '../src/cloudflare/internal/AppEntry.ts'
 import * as Forward from '../src/cloudflare/Forward.ts'
-import * as GateStore from '../src/cloudflare/internal/GateStore.ts'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
 import * as SessionMigration from '../src/cloudflare/internal/SessionMigration.ts'
-import * as WorkerRunner from '../src/cloudflare/internal/WorkerRunner.ts'
 
 type Env = App.Env & {
   ACCESS_TOKEN: string
   BEGIN_DELAY_MS?: string
   CHILD_DELAY_MS?: string
   CHILD_FINAL_DELAY_MS?: string
-  GATE_STORE: DurableObjectNamespace<GateStore.Store>
   LOG_URL?: string
   MODEL_DELAY_FIXED_MS?: string
   PYTHON_SCI?: string
@@ -522,9 +519,6 @@ export const nanocode = App.create<Env>({
   },
 })
 
-const gateStoreFactory = GateStore.create()
-export const GateStoreObject = gateStoreFactory.GateStore
-
 const BaseSession = nanocode.AgentSession
 
 const trackedRpcs = [
@@ -539,7 +533,6 @@ const trackedRpcs = [
   'deliverEvents',
   'enqueueSteer',
   'enqueueTurn',
-  'exportGateLog',
   'handAllowed',
   'handCancel',
   'handExecute',
@@ -547,7 +540,6 @@ const trackedRpcs = [
   'handRecord',
   'handRecover',
   'leaseHeld',
-  'markGateStoreMigrated',
   'markRecorded',
   'readMeta',
   'readOpen',
@@ -772,11 +764,6 @@ export default {
       })
       const staleBlobGet = await stub.blobGet({ epoch: a.epoch, key: 'k1' })
       const staleDeliver = await stub.deliverEvents({ epoch: a.epoch, scope: 'owner' })
-      const staleExport = await stub.exportGateLog({ epoch: a.epoch, scope: 'owner' })
-      const staleMark = await stub.markGateStoreMigrated({
-        epoch: a.epoch,
-        session_id: a.session_id,
-      })
 
       let remoteSqlThrewStale = false
       const staleHost = RemoteSql.create(stub, { epoch: a.epoch, valueLimit: a.value_limit })
@@ -800,168 +787,10 @@ export default {
         stale_blob_get: staleBlobGet.kind,
         stale_blob_put: staleBlobPut.kind,
         stale_deliver: staleDeliver.kind,
-        stale_export: staleExport.kind,
-        stale_mark: staleMark.kind,
         stale_sql: staleSql.kind,
         valid_blob_bytes: validBlobGet.kind === 'blob' ? [...(validBlobGet.bytes ?? [])] : null,
         valid_blob_put: validBlobPut.kind,
       })
-    }
-
-    if (url.pathname === '/test/migrate-gatestore' && request.method === 'POST') {
-      const body = (await request.json()) as {
-        continue_prompt?: string
-        continue_request_id?: string
-        session: string
-      }
-      const stub = stubFor(env, body.session)
-      const router = GateStore.connect(env.GATE_STORE)
-      const gsStub = router.get('acct\0' + body.session)
-      const first = await SessionMigration.toGateStore({
-        gateStore: gsStub,
-        scope: 'owner',
-        stub,
-      })
-      const second = await SessionMigration.toGateStore({
-        gateStore: gsStub,
-        scope: 'owner',
-        stub,
-      })
-      let continued: unknown = null
-      if (body.continue_prompt && body.continue_request_id && first.status === 'migrated') {
-        const turnResult = await WorkerRunner.runTurn({
-          claudeOrchestration: 'direct',
-          dispatch: async (call, signal) =>
-            fakeModel(
-              new Request('https://egress.internal/model', {
-                body:
-                  call.body instanceof Uint8Array
-                    ? (call.body as Uint8Array<ArrayBuffer>)
-                    : call.body.pipeThrough(new FixedLengthStream(call.length)),
-                headers: {
-                  'content-type': 'application/octet-stream',
-                  'x-nanocode-model': JSON.stringify({
-                    authority: {
-                      account_id: 'acct',
-                      session_id: first.session_id,
-                      session_name: body.session,
-                    },
-                    endpoint: call.endpoint,
-                    headers: call.headers,
-                    origin: call.origin,
-                    provider: call.provider,
-                    subagent: call.subagent,
-                    subscription: false,
-                  }),
-                },
-                method: 'POST',
-                signal,
-              }),
-              env,
-            ),
-          model: 'claude-haiku-5-5',
-          prompt: body.continue_prompt,
-          provider: 'claude',
-          requestId: body.continue_request_id,
-          scope: 'owner',
-          sessionId: first.session_id,
-          store: gsStub,
-          wasm,
-        })
-        continued = turnResult.report
-      }
-      return Response.json({ continued, first, second })
-    }
-
-    if (url.pathname === '/test/worker-kill' && request.method === 'POST') {
-      // Drill: a Worker turn killed at its prompt's gate write, or after it, then retried.
-      // Once killed, the Worker reaches neither its store nor its caller.
-      const body = (await request.json()) as {
-        kill: 'before_ack' | 'ack_landed' | 'after_ack'
-        session: string
-      }
-      const gsStub = GateStore.connect(env.GATE_STORE).get('acct\0' + body.session)
-      const sessionId = 'drill-' + body.session
-      const run = async (kill: typeof body.kill | null, requestId: string, prompt: string) => {
-        const timeline: string[] = []
-        let appends = 0
-        let dead = false
-        const die = () => {
-          if (!dead) timeline.push('killed')
-          dead = true
-          return new Error('drill: killed')
-        }
-        const live = <T>(call: () => T): T => {
-          if (dead) throw die()
-          return call()
-        }
-        const store: Contracts.GateShard = {
-          async append(req) {
-            if (dead) throw die()
-            appends++
-            if (kill === 'before_ack' && appends === 1) throw die()
-            if (kill === 'after_ack' && appends === 2) throw die()
-            const out = await gsStub.append(req)
-            timeline.push('append ' + appends)
-            if (kill === 'ack_landed' && appends === 1) throw die()
-            return out
-          },
-          chunks: (req) => live(() => gsStub.chunks(req)),
-          claim: (session) => live(() => gsStub.claim(session)),
-          live: (session) => live(() => gsStub.live(session)),
-          liveAfter: (req) => live(() => gsStub.liveAfter(req)),
-          putTemplate: (req) => live(() => gsStub.putTemplate(req)),
-          template: (digest) => live(() => gsStub.template(digest)),
-          tip: (session) => live(() => gsStub.tip(session)),
-        } as Contracts.GateShard
-        try {
-          const result = await WorkerRunner.runTurn({
-            claudeOrchestration: 'direct',
-            dispatch: async (call, signal) =>
-              fakeModel(
-                new Request('https://egress.internal/model', {
-                  body:
-                    call.body instanceof Uint8Array
-                      ? (call.body as Uint8Array<ArrayBuffer>)
-                      : call.body.pipeThrough(new FixedLengthStream(call.length)),
-                  headers: {
-                    'content-type': 'application/octet-stream',
-                    'x-nanocode-model': JSON.stringify({
-                      authority: { session_name: body.session },
-                    }),
-                  },
-                  method: 'POST',
-                  signal,
-                }),
-                env,
-              ),
-            model: 'claude-haiku-5-5',
-            prompt,
-            provider: 'claude',
-            published: (events) => {
-              if (dead) return
-              for (const event of events) {
-                const described = event.event as { kind?: string; type?: string }
-                timeline.push(
-                  'event ' + (described.kind ?? described.type ?? '?') + ' ' + event.request_id,
-                )
-              }
-            },
-            requestId,
-            scope: 'owner',
-            sessionId,
-            store,
-            wasm,
-          })
-          return { error: null, state: result.report.status, timeline }
-        } catch (error) {
-          return { error: String(error), state: null, timeline }
-        }
-      }
-      const killed = await run(body.kill, 'drill1', 'drill prompt one')
-      const retried = await run(null, 'drill1', 'drill prompt one')
-      const next = await run(null, 'drill2', 'drill prompt two')
-      return Response.json({ killed, next, retried })
     }
 
     if (url.pathname === '/test/delete-session' && request.method === 'POST') {

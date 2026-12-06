@@ -2,10 +2,11 @@ import { DurableObject } from 'cloudflare:workers'
 
 export type Env = {
   SESSIONS: DurableObjectNamespace
-  SESSION_LOCATION_HINT?: DurableObjectLocationHint
-  SESSION_POOL_KEEPALIVE_MS: string
-  SESSION_POOL_SIZE: string
 }
+
+const keepaliveMs = 30_000
+
+const poolSize = 4
 
 export const holdHeader = 'x-nanocode-prestart-hold-ms'
 
@@ -43,9 +44,7 @@ export class SessionPool extends DurableObject<Env> {
     })
 
     await this.refill()
-    await this.ctx.storage.setAlarm(
-      Date.now() + positive(this.env.SESSION_POOL_KEEPALIVE_MS, 'SESSION_POOL_KEEPALIVE_MS'),
-    )
+    await this.ctx.storage.setAlarm(Date.now() + keepaliveMs)
   }
 
   async forward(key: string, request: Request): Promise<Response> {
@@ -64,9 +63,9 @@ export class SessionPool extends DurableObject<Env> {
     )
     const sending = new Headers(request.headers)
     sending.set(sentHeader, String(Date.now()))
-    const response = await this.env.SESSIONS.get(this.env.SESSIONS.idFromString(claim.id), {
-      locationHint: this.env.SESSION_LOCATION_HINT,
-    }).fetch(new Request(request, { headers: sending }))
+    const response = await this.env.SESSIONS.get(this.env.SESSIONS.idFromString(claim.id)).fetch(
+      new Request(request, { headers: sending }),
+    )
     const returned = response.headers.get(returnedHeader)
     const headers = new Headers(response.headers)
     headers.set(objectHeader, claim.id)
@@ -120,7 +119,7 @@ export class SessionPool extends DurableObject<Env> {
   }
 
   private async refill(): Promise<void> {
-    const size = positive(this.env.SESSION_POOL_SIZE, 'SESSION_POOL_SIZE')
+    const size = poolSize
     const sql = this.ctx.storage.sql
     const ids = Array.from(
       { length: size - this.starting - sql.exec('SELECT 1 FROM ready').toArray().length },
@@ -137,9 +136,7 @@ export class SessionPool extends DurableObject<Env> {
       throw new Error('no pooled session object started')
 
     if ((await this.ctx.storage.getAlarm()) === null)
-      await this.ctx.storage.setAlarm(
-        Date.now() + positive(this.env.SESSION_POOL_KEEPALIVE_MS, 'SESSION_POOL_KEEPALIVE_MS'),
-      )
+      await this.ctx.storage.setAlarm(Date.now() + keepaliveMs)
   }
 
   private claim(key: string): Claim {
@@ -174,14 +171,10 @@ export class SessionPool extends DurableObject<Env> {
   }
 
   private async start(id: string): Promise<boolean> {
-    const response = await this.env.SESSIONS.get(this.env.SESSIONS.idFromString(id), {
-      locationHint: this.env.SESSION_LOCATION_HINT,
-    })
+    const response = await this.env.SESSIONS.get(this.env.SESSIONS.idFromString(id))
       .fetch('https://session.internal/internal/prestart', {
         headers: {
-          [holdHeader]: String(
-            positive(this.env.SESSION_POOL_KEEPALIVE_MS, 'SESSION_POOL_KEEPALIVE_MS'),
-          ),
+          [holdHeader]: String(keepaliveMs),
         },
         method: 'POST',
       })
@@ -197,15 +190,12 @@ export function forward(
   namespace: DurableObjectNamespace<SessionPool>,
   options: forward.Options,
 ): Promise<Response> {
-  return namespace
-    .get(namespace.idFromName('pool'), { locationHint: options.locationHint })
-    .forward(options.key, options.request)
+  return namespace.get(namespace.idFromName('pool')).forward(options.key, options.request)
 }
 
 export declare namespace forward {
   type Options = {
     key: string
-    locationHint?: DurableObjectLocationHint | undefined
     request: Request
   }
 }
@@ -214,34 +204,15 @@ export function resolve(
   namespace: DurableObjectNamespace<SessionPool>,
   options: resolve.Options,
 ): Promise<string> {
-  return namespace
-    .get(namespace.idFromName('pool'), { locationHint: options.locationHint })
-    .resolve(options.key)
+  return namespace.get(namespace.idFromName('pool')).resolve(options.key)
 }
 
 export declare namespace resolve {
   type Options = {
     key: string
-    locationHint?: DurableObjectLocationHint | undefined
   }
 }
 
-export function warm(
-  namespace: DurableObjectNamespace<SessionPool>,
-  options: warm.Options = {},
-): Promise<number> {
-  return namespace.get(namespace.idFromName('pool'), { locationHint: options.locationHint }).warm()
-}
-
-export declare namespace warm {
-  type Options = {
-    locationHint?: DurableObjectLocationHint | undefined
-  }
-}
-
-function positive(value: string, name: string): number {
-  const number = Number(value)
-  if (!Number.isSafeInteger(number) || number <= 0)
-    throw new Error(`${name} must be a positive integer`)
-  return number
+export function warm(namespace: DurableObjectNamespace<SessionPool>): Promise<number> {
+  return namespace.get(namespace.idFromName('pool')).warm()
 }
