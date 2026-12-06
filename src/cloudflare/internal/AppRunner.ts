@@ -3320,7 +3320,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             return json(submitted.turn.report, unfinished ? 202 : 200)
           } catch (error) {
             await evict(key, session)
-            if (error instanceof RemoteSql.StaleLeaseError && attempt === 0) continue
+            const moved =
+              error instanceof RemoteSql.StaleLeaseError ||
+              (error instanceof Error && error.message === 'turn requires reopen')
+            if (moved) {
+              if (attempt === 0) continue
+              return json({ error: 'runner lease moved; retry request' }, 409)
+            }
             throw error
           }
         }
