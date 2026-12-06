@@ -203,6 +203,8 @@ const workspaceFileBytes = 32 * 1024 * 1024
 
 const workspaceMemoryBytes = 48 * 1024 * 1024
 
+const workspaceShellOverheadBytes = 24 * 1024 * 1024
+
 type ActiveDrive = {
   abort: AbortController
   cancelApplied: Set<string>
@@ -1155,13 +1157,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     retireBytes?: number,
     limit = Math.max(0, defaultMaxWarmSessions - 1),
   ): Promise<void> {
+    const shellOverhead = app.workspace === false ? 0 : workspaceShellOverheadBytes
     const overBudget = () => {
       if (warm.size > limit) return true
       if (retireBytes === undefined) return false
       let total = 0
       for (const [key, entry] of warm) {
         if (driving.has(key) || reading.has(key)) continue
-        total += entry.runtime.memoryBytes
+        total += entry.runtime.memoryBytes + shellOverhead
       }
       return total >= retireBytes
     }
@@ -1991,8 +1994,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (driveEntry.evicting) {
         await retireRuntime(ref, runtime)
       }
-      if (warm.size > defaultMaxWarmSessions) {
-        void evictOldest(runtimeMemoryBudgetBytes * 4, defaultMaxWarmSessions)
+      if (warm.size > defaultMaxWarmSessions || app.workspace !== false) {
+        void evictOldest(
+          runtimeMemoryBudgetBytes,
+          app.workspace === false ? defaultMaxWarmSessions : 1,
+        )
       }
     }
   }
@@ -3505,10 +3511,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const pageSize = eventPageSize
     const active = driving.get(key)
     if (active) {
-      const found = await active.runtime.turn(scope, requestId).catch(() => null)
-      return found ? json(found.report) : json({ error: 'request not found' }, 404)
+      if (active.requestId === requestId)
+        return json({
+          request_id: requestId,
+          status: active.cancelRequested.has(requestId) ? 'cancelled' : 'running',
+        })
     }
-    const held = warm.get(key)
+    const held = active ? undefined : warm.get(key)
     if (held && held.runtime.reusable) {
       held.ref.env = env
       held.ref.stub = stub
@@ -3624,7 +3633,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         next_cursor: rebased.length > 0 ? rebased[rebased.length - 1]!.seq : after,
       }
     } else {
-      if (held && held.runtime.reusable) {
+      if (!driving.has(key) && held && held.runtime.reusable) {
         held.ref.env = env
         held.ref.stub = stub
         runConfig = held.metadata.run_config
@@ -3718,7 +3727,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     if (result.running) return json({ request_id: requestId, status: 'cancelling' }, 202)
 
-    const held = warm.get(key)
+    const held = driving.has(key) ? undefined : warm.get(key)
     if (held && held.runtime.reusable) {
       held.ref.env = env
       held.ref.stub = stub
