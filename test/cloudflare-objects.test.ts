@@ -369,4 +369,54 @@ describe('A Claude session on Durable Object SQLite', () => {
       Fs.rmSync(dir, { force: true, recursive: true })
     }
   })
+  test('Every one of 1000 turns reads back across compactions and a restart, and a repost does not rerun it', async () => {
+    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-archived-'))
+    const file = await configureCompact(dir)
+    type Ran = { bodies: string[][]; compacted: unknown[]; reads: string[][]; reposts: string[] }
+    const run = async (worker: Running, steps: unknown[]) => {
+      const response = await fetch(worker.base, { body: JSON.stringify(steps), method: 'POST' })
+      const text = await response.text()
+      Assert.equal(response.status, 200, text.slice(0, 2000) + '\n' + worker.log())
+      return JSON.parse(text) as Ran
+    }
+    const turns = 1000
+    const ids = Array.from({ length: turns }, (_, k) => 't-' + (k + 1))
+    const steps: unknown[] = []
+    for (const [k, id] of ids.entries()) {
+      steps.push({ prompt: 'prompt-' + (k + 1), quiet: true, request_id: id })
+      if ((k + 1) % 250 === 0 && k + 1 < turns) steps.push({ compact: true })
+    }
+    steps.push({ read: ids })
+    const unread = (statuses: string[]) =>
+      ids.filter((_, k) => statuses[k] !== 'completed').slice(0, 10)
+    let worker = await launch(dir, file)
+    try {
+      const first = await run(worker, steps)
+      Assert.deepEqual(first.compacted, [
+        { compacted: true },
+        { compacted: true },
+        { compacted: true },
+      ])
+      Assert.deepEqual(unread(first.reads[0]!), [], 'every turn reads back before the restart')
+      await stop(worker)
+      worker = await launch(dir, file)
+      const resumed = await run(worker, [
+        { read: ids },
+        { repost: { prompt: 'prompt-1', request_id: 't-1' } },
+        { repost: { prompt: 'prompt-500', request_id: 't-500' } },
+        { read: ['t-1', 't-500'] },
+      ])
+      Assert.deepEqual(unread(resumed.reads[0]!), [], 'every turn reads back after the restart')
+      Assert.ok(
+        resumed.reposts.every((status) => status !== 'accepted'),
+        'a repost of a compacted turn is not accepted again: ' + resumed.reposts.join(','),
+      )
+      Assert.deepEqual(resumed.bodies[1], [], 'a repost of t-1 sends no model request')
+      Assert.deepEqual(resumed.bodies[2], [], 'a repost of t-500 sends no model request')
+      Assert.deepEqual(resumed.reads[1], ['completed', 'completed'])
+    } finally {
+      await stop(worker)
+      Fs.rmSync(dir, { force: true, recursive: true })
+    }
+  })
 })

@@ -78,12 +78,24 @@ function events(id: number, text: string): [string, unknown][] {
   ]
 }
 
-type Step = { compact: true } | { request_id: string; prompt: string }
+type Step =
+  | { compact: true }
+  | { request_id: string; prompt: string; quiet?: true }
+  | { read: string[] }
+  | { repost: { request_id: string; prompt: string } }
 
 export class CompactSession extends DurableObject {
-  async run(steps: Step[]): Promise<{ compacted: unknown[]; bodies: string[][] }> {
+  async run(steps: Step[]): Promise<{
+    compacted: unknown[]
+    bodies: string[][]
+    reads: string[][]
+    reposts: string[]
+  }> {
     const bodies: string[][] = []
     const compacted: unknown[] = []
+    const reads: string[][] = []
+    const reposts: string[] = []
+    let quiet = false
     let call = 0
     const runtime = await AgentRuntime.instantiate(wasm, Sql.create(this.ctx.storage), {
       live() {},
@@ -121,7 +133,7 @@ export class CompactSession extends DurableObject {
               ? request.body
               : new Uint8Array(await new Response(request.body).arrayBuffer())
           const text = decoder.decode(bytes)
-          bodies.at(-1)?.push(text)
+          bodies.at(-1)?.push(quiet ? '' : text)
           const sse = events(call++, text)
             .map(([name, data]) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
             .join('')
@@ -139,6 +151,24 @@ export class CompactSession extends DurableObject {
           compacted.push(await runtime.compact())
           continue
         }
+        if ('read' in step) {
+          const statuses: string[] = []
+          for (const id of step.read)
+            statuses.push((await runtime.turn('s', id))?.report.status ?? 'missing')
+          reads.push(statuses)
+          continue
+        }
+        if ('repost' in step) {
+          const again = await runtime.submit('s', { metadata: {}, ...step.repost })
+          reposts.push(again.submitted)
+          for (;;) {
+            const next = (await runtime.pending('s'))[0]
+            if (!next) break
+            await runtime.drive(next.report.request_id)
+          }
+          continue
+        }
+        quiet = step.quiet === true
         const submitted = await runtime.submit('s', {
           metadata: {},
           prompt: step.prompt,
@@ -156,7 +186,7 @@ export class CompactSession extends DurableObject {
     } finally {
       await runtime.dispose()
     }
-    return { bodies, compacted }
+    return { bodies, compacted, reads, reposts }
   }
 }
 
