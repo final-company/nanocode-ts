@@ -2019,9 +2019,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     runtime: AgentRuntime.AgentRuntime
     scope: string
     sessionId: string
+    slice?: { maxDurationMs: number; yielded: boolean } | undefined
   }): Promise<void> {
     const { ref, remoteSql, runtime, scope } = queuedOptions
     for (const queued of queuedOptions.queued) {
+      if (queuedOptions.slice?.yielded) break
       const existing = await runtime.turn(scope, queued.request_id).catch(() => null)
       if (existing && !unfinishedStatuses.has(existing.report.status)) {
         remoteSql.commitNext({ clear_pending_turn: queued.request_id })
@@ -2073,7 +2075,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         runtime,
         scope,
         sessionId: queuedOptions.sessionId,
+        slice: queuedOptions.slice,
       })
+      if (queuedOptions.slice?.yielded) break
     }
   }
 
@@ -2329,6 +2333,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
   async function acquireSession(acquireOptions: {
     child?: Lease.BeginRequest['child']
+    deferQueued?: boolean | undefined
     descriptor: App.SessionDescriptor
     env: E
     forceBegin?: boolean | undefined
@@ -2337,7 +2342,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     key: string
     scope: string
     stub: AgentSessionStub
-  }): Promise<{ busy?: boolean; error?: Response; session?: WarmSession<E> }> {
+  }): Promise<{
+    busy?: boolean
+    deferredQueued?: readonly Lease.PendingTurn[]
+    error?: Response
+    session?: WarmSession<E>
+  }> {
     const lockKey = acquireOptions.key
     const previous = acquiring.get(lockKey) ?? Promise.resolve()
     let release!: () => void
@@ -2357,6 +2367,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
   async function acquireSessionLocked(acquireOptions: {
     child?: Lease.BeginRequest['child']
+    deferQueued?: boolean | undefined
     descriptor: App.SessionDescriptor
     env: E
     forceBegin?: boolean | undefined
@@ -2365,7 +2376,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     key: string
     scope: string
     stub: AgentSessionStub
-  }): Promise<{ busy?: boolean; error?: Response; session?: WarmSession<E> }> {
+  }): Promise<{
+    busy?: boolean
+    deferredQueued?: readonly Lease.PendingTurn[]
+    error?: Response
+    session?: WarmSession<E>
+  }> {
     const { descriptor, env, input, key, scope, stub } = acquireOptions
     while (driving.has(key)) {
       const active = driving.get(key)
@@ -2557,16 +2573,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing.ref.stub = stub
       if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
       if (begun.sideband) applySideband(existing.ref, begun.sideband)
-      if (begun.pending_turns?.length)
-        await runQueued({
-          activeKey: key,
-          queued: begun.pending_turns,
-          ref: existing.ref,
-          remoteSql: existing.remoteSql,
-          runtime: existing.runtime,
-          scope,
-          sessionId: existing.sessionId,
-        })
+      let deferredQueued: readonly Lease.PendingTurn[] | undefined
+      if (begun.pending_turns?.length) {
+        if (acquireOptions.deferQueued) {
+          deferredQueued = begun.pending_turns
+        } else {
+          await runQueued({
+            activeKey: key,
+            queued: begun.pending_turns,
+            ref: existing.ref,
+            remoteSql: existing.remoteSql,
+            runtime: existing.runtime,
+            scope,
+            sessionId: existing.sessionId,
+          })
+        }
+      }
       if (descriptor.thinking !== undefined) {
         const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
         if (thinkingError) return { error: thinkingError }
@@ -2576,7 +2598,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
         existing.metadata.codex_calls = begun.metadata.codex_calls
       existing.lastUsedAt = Date.now()
-      return { session: existing }
+      return { ...(deferredQueued ? { deferredQueued } : {}), session: existing }
     }
 
     await evict(key)
@@ -2671,20 +2693,25 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const drainDelivery = attachEventDelivery(ref, stub, scope)
     const queued = begun.pending_turns ?? []
+    let deferredQueued: readonly Lease.PendingTurn[] | undefined
     if (queued.length > 0) {
-      await runQueued({
-        activeKey: key,
-        queued,
-        ref,
-        remoteSql,
-        runtime,
-        scope,
-        sessionId: begun.session_id,
-      }).catch(async (error: unknown) => {
-        await runtime.dispose().catch(() => undefined)
-        throw error
-      })
-      await drainDelivery.flush()
+      if (acquireOptions.deferQueued) {
+        deferredQueued = queued
+      } else {
+        await runQueued({
+          activeKey: key,
+          queued,
+          ref,
+          remoteSql,
+          runtime,
+          scope,
+          sessionId: begun.session_id,
+        }).catch(async (error: unknown) => {
+          await runtime.dispose().catch(() => undefined)
+          throw error
+        })
+        await drainDelivery.flush()
+      }
     }
 
     if (input.thinking !== undefined) {
@@ -2725,7 +2752,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const prior = warm.get(key)
     if (prior && prior !== session) await evict(key)
     warm.set(key, session)
-    return { session }
+    return { ...(deferredQueued ? { deferredQueued } : {}), session }
   }
 
   // A turn submitted while this isolate drives the session joins the running runtime's queue and
@@ -3098,6 +3125,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (behind) return behind
         for (let attempt = 0; attempt < 2; attempt++) {
           const acquired = await acquireSession({
+            deferQueued: true,
             descriptor,
             env,
             forceBegin: attempt > 0,
@@ -3108,6 +3136,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           })
           if (acquired.error) return acquired.error
           const session = acquired.session!
+          const deferredQueued = (acquired.deferredQueued ?? []).filter(
+            (queuedTurn) => queuedTurn.request_id !== requestId,
+          )
           session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
           const ref = session.ref
           const delivery = attachEventDelivery(ref, stub, scope)
@@ -3202,12 +3233,61 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }
               session.remoteSql.commitNext({ clear_pending_turn: requestId })
               const slice = { maxDurationMs: 20_000, yielded: false }
-              const background = driveToCompletion({
+              const background = (async () => {
+                if (deferredQueued.length > 0) {
+                  await runQueued({
+                    activeKey: key,
+                    queued: deferredQueued,
+                    ref,
+                    remoteSql: session.remoteSql,
+                    runtime: session.runtime,
+                    scope,
+                    sessionId: session.sessionId,
+                    slice,
+                  })
+                }
+                if (!slice.yielded) {
+                  await driveToCompletion({
+                    activeKey: key,
+                    descriptor,
+                    ref,
+                    remoteSql: session.remoteSql,
+                    requestId,
+                    runtime: session.runtime,
+                    scope,
+                    sessionId: session.sessionId,
+                    slice,
+                  })
+                }
+              })()
+                .then(async () => {
+                  await delivery.flush()
+                  session.watched = ref.watched
+                  if (slice.yielded) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
+                      .catch(() => undefined)
+                    await evict(key, session)
+                    return
+                  }
+                  await stub
+                    .setAlarm({ delay_ms: null, epoch: session.epoch })
+                    .catch(() => undefined)
+                  session.lastUsedAt = Date.now()
+                  if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+                    await evict(key, session)
+                })
+                .catch(async () => {
+                  await evict(key, session)
+                })
+              ctx.waitUntil(background)
+            } else if (deferredQueued.length > 0) {
+              const slice = { maxDurationMs: 20_000, yielded: false }
+              const background = runQueued({
                 activeKey: key,
-                descriptor,
+                queued: deferredQueued,
                 ref,
                 remoteSql: session.remoteSql,
-                requestId,
                 runtime: session.runtime,
                 scope,
                 sessionId: session.sessionId,
@@ -3394,6 +3474,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     resuming.add(key)
     try {
       const acquired = await acquireSession({
+        deferQueued: true,
         descriptor,
         env,
         forceBegin: !resumeOptions.ifIdle,
@@ -3406,32 +3487,56 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (acquired.busy) return 'busy'
       if (acquired.error || !acquired.session) return 'done'
       const session = acquired.session
+      const deferredQueued = acquired.deferredQueued ?? []
       const delivery = attachEventDelivery(session.ref, stub, scope)
       const pending = await session.runtime.pending(scope).catch(() => [])
-      if (pending.length === 0 && session.ref.pendingSteers.length === 0) {
+      if (
+        deferredQueued.length === 0 &&
+        pending.length === 0 &&
+        session.ref.pendingSteers.length === 0
+      ) {
         await delivery.flush()
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
         if (keepsCrossRequestIo(session)) await evict(key, session)
         return 'done'
       }
       const requestId =
-        pending[0]?.report.request_id ?? session.ref.pendingSteers[0]?.request_id ?? 'resume'
+        pending[0]?.report.request_id ??
+        deferredQueued[0]?.request_id ??
+        session.ref.pendingSteers[0]?.request_id ??
+        'resume'
       const slice =
         resumeOptions.maxDurationMs !== undefined
           ? { maxDurationMs: resumeOptions.maxDurationMs, yielded: false }
           : undefined
       let failed = false
-      await driveToCompletion({
-        activeKey: key,
-        descriptor: session.ref.descriptor,
-        ref: session.ref,
-        remoteSql: session.remoteSql,
-        requestId,
-        runtime: session.runtime,
-        scope,
-        sessionId: session.sessionId,
-        slice,
-      })
+      await (async () => {
+        if (pending.length > 0 || session.ref.pendingSteers.length > 0) {
+          await driveToCompletion({
+            activeKey: key,
+            descriptor: session.ref.descriptor,
+            ref: session.ref,
+            remoteSql: session.remoteSql,
+            requestId,
+            runtime: session.runtime,
+            scope,
+            sessionId: session.sessionId,
+            slice,
+          })
+        }
+        if (!slice?.yielded && deferredQueued.length > 0) {
+          await runQueued({
+            activeKey: key,
+            queued: deferredQueued,
+            ref: session.ref,
+            remoteSql: session.remoteSql,
+            runtime: session.runtime,
+            scope,
+            sessionId: session.sessionId,
+            slice,
+          })
+        }
+      })()
         .then(async () => {
           await delivery.flush()
           session.watched = session.ref.watched
