@@ -1,4 +1,4 @@
-import type * as Contracts from '../Contracts.ts'
+import * as Contracts from '../Contracts.ts'
 import * as Tempo from '../machines/Tempo.ts'
 
 export type Dispatch = (
@@ -49,17 +49,11 @@ export declare namespace dispatch {
   }
 }
 
-function wireProvider(
-  provider: Contracts.ModelProvider,
-  model?: string | undefined,
-): Exclude<Contracts.ModelProvider, 'pi'> {
-  if (provider !== 'pi') return provider
-  return !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model) ? 'claude' : 'codex'
-}
-
 export function endpoint(provider: Contracts.ModelProvider, model?: string | undefined): string {
-  const wire = wireProvider(provider, model)
-  if (wire === 'antigravity') return 'https://generativelanguage.googleapis.com'
+  if (provider === 'antigravity') return 'https://generativelanguage.googleapis.com'
+  const wire = Contracts.wireProvider(provider, model)
+  if (provider === 'claude' && wire === 'codex') return `${url()}/v1/responses`
+  if (provider === 'codex' && wire === 'claude') return `${url()}/v1`
   return wire === 'codex' ? `${url()}/v1` : `${url()}/v1/messages`
 }
 
@@ -67,8 +61,11 @@ export function planEndpoint(
   provider: Contracts.ModelProvider,
   model?: string | undefined,
 ): string {
-  const wire = wireProvider(provider, model)
-  if (wire === 'antigravity') return 'https://daily-cloudcode-pa.googleapis.com'
+  if (provider === 'antigravity') return 'https://daily-cloudcode-pa.googleapis.com'
+  const wire = Contracts.wireProvider(provider, model)
+  if (provider === 'claude' && wire === 'codex')
+    return 'https://chatgpt.com/backend-api/codex/responses'
+  if (provider === 'codex' && wire === 'claude') return 'https://api.anthropic.com/v1'
   return wire === 'codex'
     ? 'https://chatgpt.com/backend-api/codex'
     : 'https://api.anthropic.com/v1/messages?beta=true'
@@ -78,9 +75,11 @@ export function walletEndpoint(
   provider: Contracts.ModelProvider,
   model?: string | undefined,
 ): string {
-  const wire = wireProvider(provider, model)
-  if (wire === 'antigravity')
+  if (provider === 'antigravity')
     throw new Error('the Tempo gateway does not support the antigravity provider')
+  const wire = Contracts.wireProvider(provider, model)
+  if (provider === 'claude' && wire === 'codex') return `${Tempo.endpoint}/responses`
+  if (provider === 'codex' && wire === 'claude') return Tempo.endpoint
   return wire === 'codex' ? Tempo.endpoint : Tempo.anthropic
 }
 

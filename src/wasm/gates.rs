@@ -238,11 +238,7 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
 // full module opens one. The gates module opens sole-writer and sharded hosts.
 #[cfg(feature = "full")]
 async fn log_store() -> Result<SharedGates, StoreError> {
-    use nanocode::gates::migrate::PgLegacyMigrator;
-
-    let host = Arc::new(GateWorker::log());
-    let migrator = Arc::new(PgLegacyMigrator::new(Arc::clone(&host)));
-    Ok(Arc::new(SqlGates::log(host).await?.with_legacy(migrator)))
+    Ok(Arc::new(SqlGates::log(Arc::new(GateWorker::log())).await?))
 }
 
 #[cfg(not(feature = "full"))]

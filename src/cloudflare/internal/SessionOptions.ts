@@ -135,6 +135,7 @@ export function config<E extends App.Env>(
     sessionId,
     shell,
   } = options
+  const wire = Contracts.wireProvider(provider, model)
 
   return {
     scope,
@@ -153,21 +154,25 @@ export function config<E extends App.Env>(
     ...(codexOptions(descriptor) === undefined ? {} : { codex_options: codexOptions(descriptor) }),
     subscription: descriptor.subscription,
     endpoint:
-      descriptor.provider === 'codex'
-        ? codexEndpoint
-        : descriptor.provider === 'antigravity'
+      provider === 'codex'
+        ? wire === 'claude'
+          ? 'https://api.anthropic.com/v1'
+          : codexEndpoint
+        : provider === 'antigravity'
           ? descriptor.subscription
             ? 'https://daily-cloudcode-pa.googleapis.com'
             : 'https://generativelanguage.googleapis.com'
-          : descriptor.provider === 'pi'
-            ? !model || /^(claude|opus|sonnet|haiku|fable|mythos)/i.test(model)
+          : provider === 'pi'
+            ? wire === 'claude'
               ? `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`
               : codexEndpoint
-            : `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`,
+            : wire === 'codex'
+              ? `${codexEndpoint}/responses`
+              : `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`,
     ...(descriptor.provider === 'antigravity' && descriptor.subscription
       ? { google: { auth: 'antigravity' as const } }
       : {}),
-    ...(descriptor.provider === 'codex' && workersAiModel(descriptor.model)
+    ...(provider === 'codex' && wire === 'codex' && workersAiModel(descriptor.model)
       ? {
           gateway: 'workers_ai' as const,
           cloudflare_account_id: env.WORKERS_AI_ACCOUNT_ID,
@@ -489,23 +494,20 @@ export function runtime<E extends App.Env>(
         host.dispatching()
         return listing
       }
-      const descriptorProvider = descriptor.provider ?? 'claude'
-      const expectedProvider =
-        descriptorProvider === 'pi'
-          ? !descriptor.model || /^(claude|opus|sonnet|haiku|fable)/i.test(descriptor.model)
-            ? 'claude'
-            : 'codex'
-          : descriptorProvider
+      const sessionWireProvider = Contracts.wireProvider(
+        descriptor.provider ?? 'claude',
+        descriptor.model,
+      )
       const dispatch: App.ModelDispatch = {
         endpoint: request.endpoint,
         headers: request.headers,
         authority,
         length: request.length,
         origin: request.origin,
-        provider: request.provider ?? descriptorProvider,
+        provider: request.provider ?? sessionWireProvider,
         subagent: request.subagent,
         subscription:
-          request.provider != null && request.provider !== expectedProvider
+          request.provider != null && request.provider !== sessionWireProvider
             ? false
             : descriptor.subscription,
         ...(descriptor.payer ? { payer: descriptor.payer } : {}),

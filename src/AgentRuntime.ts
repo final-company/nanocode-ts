@@ -2459,6 +2459,7 @@ async function create(
         hostOptions.resume === true &&
         hostOptions.gate_shard === undefined &&
         init.provider === 'claude' &&
+        !Contracts.isOpenAiModel(init.model) &&
         init.code_mode === false &&
         !init.subscription &&
         !init.hands &&

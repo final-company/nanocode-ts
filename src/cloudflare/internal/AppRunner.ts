@@ -533,8 +533,7 @@ async function bodyText(request: Request, limit: number): Promise<string | undef
 }
 
 function planProvider(provider: Contracts.ModelProvider, model?: string): PlanModels.Provider {
-  if (provider !== 'pi') return provider
-  return !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model) ? 'claude' : 'codex'
+  return Contracts.wireProvider(provider, model)
 }
 
 export function invalidTurn(
@@ -797,12 +796,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): boolean {
     if (payer === 'deployment' || payer === 'wallet') return false
     if (!subscribed) return false
-    const wireProvider: Contracts.ModelProvider =
-      provider === 'pi'
-        ? !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model)
-          ? 'claude'
-          : 'codex'
-        : provider
+    const wireProvider = Contracts.wireProvider(provider, model)
     if (wireProvider === 'codex' && workersAiModel(model)) return false
     if (plans && !PlanModels.serves(wireProvider, model)) return false
     return true
@@ -1319,28 +1313,30 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const provider =
       (input.provider as Contracts.ModelProvider | undefined) ?? descriptor.provider ?? 'claude'
     const model = (input.model as string | undefined) ?? descriptor.model
+    const wireProvider = Contracts.wireProvider(provider, model)
     const payer = (input.payer as Contracts.Payer | undefined) ?? descriptor.payer
     if (!subscribes || payer === 'deployment' || payer === 'wallet') return undefined
-    const result = Promise.resolve(subscribes(descriptor.account_id, env, provider, model))
+    const result = Promise.resolve(subscribes(descriptor.account_id, env, wireProvider, model))
     result.catch(() => undefined)
-    return { model, provider, result }
+    return { model, provider: wireProvider, result }
   }
 
   async function resolveSubscription(
     descriptor: App.SessionDescriptor,
     provider: Contracts.ModelProvider,
+    model: string | undefined,
     payer: Contracts.Payer | undefined,
     env: E,
     started?: Subscribing,
   ): Promise<void> {
     if (!subscribes || payer === 'deployment' || payer === 'wallet') return
-    const model = descriptor.model
+    const wireProvider = Contracts.wireProvider(provider, model)
     const result =
-      started?.provider === provider && started.model === model
+      started?.provider === wireProvider && started.model === model
         ? await started.result
-        : await subscribes(descriptor.account_id, env, provider, model)
-    if (provider === 'codex') descriptor.codex_subscription = result
-    else descriptor.subscription = result
+        : await subscribes(descriptor.account_id, env, wireProvider, model)
+    if (wireProvider === 'codex') descriptor.codex_subscription = result
+    descriptor.subscription = result
   }
 
   async function openRuntime(openOptions: {
@@ -1397,8 +1393,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const shell = openOptions.readOnly
       ? undefined
       : await buildShell(sql, scope, env, descriptor, authority, cellFetch.cell)
+    const wireProvider = Contracts.wireProvider(provider, model)
     const codexEndpoint =
-      (provider === 'codex' || provider === 'pi') && descriptor.subscription
+      wireProvider === 'codex' && descriptor.subscription
         ? 'https://chatgpt.com/backend-api/codex'
         : 'https://api.openai.com/v1'
     const lingerMs = modelSocketLingerMs
@@ -2381,8 +2378,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       descriptor.web_search = input.web_search as boolean | undefined
       descriptor.project_instructions =
         (input.project_instructions as string | undefined) || undefined
-      await resolveSubscription(descriptor, descriptor.provider ?? 'claude', descriptor.payer, env)
-      if (descriptor.provider === 'codex')
+      await resolveSubscription(
+        descriptor,
+        descriptor.provider ?? 'claude',
+        descriptor.model,
+        descriptor.payer,
+        env,
+      )
+      if (
+        !subscribes &&
+        Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
+      )
         descriptor.subscription = descriptor.codex_subscription ?? true
       const subscribed = descriptor.subscription
       descriptor.subscription = served(
@@ -2451,11 +2457,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     await resolveSubscription(
       descriptor,
       descriptor.provider ?? 'claude',
+      descriptor.model,
       descriptor.payer,
       env,
       started,
     )
-    if (descriptor.provider === 'codex')
+    if (
+      !subscribes &&
+      Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
+    )
       descriptor.subscription = descriptor.codex_subscription ?? true
     const subscribed = descriptor.subscription
     descriptor.subscription = served(
@@ -3709,7 +3719,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     try {
       const provider = session.ref.descriptor.provider ?? 'claude'
       const model = session.ref.descriptor.model ?? defaultModel(env, provider)
-      if (provider === 'codex' && workersAiModel(model)) return new Response(null, { status: 204 })
+      const wireProvider = Contracts.wireProvider(provider, model)
+      if (wireProvider === 'codex' && workersAiModel(model))
+        return new Response(null, { status: 204 })
 
       const warmed = await egress(env).fetch(
         new Request('https://egress.internal/warm', {
@@ -3722,7 +3734,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               },
               model,
               ...(session.ref.descriptor.payer ? { payer: session.ref.descriptor.payer } : {}),
-              provider: planProvider(provider, model),
+              provider: wireProvider,
               subscription: session.ref.descriptor.subscription,
             }),
           },

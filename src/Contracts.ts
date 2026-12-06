@@ -2,6 +2,42 @@ export type ModelProvider = 'antigravity' | 'claude' | 'codex' | 'pi'
 
 export type ToolProvider = 'claude' | 'codex'
 
+export type WireProvider = 'antigravity' | 'claude' | 'codex'
+
+export function isAnthropicModel(model: string | undefined): boolean {
+  if (!model) return false
+  const normalized = model.trim().toLowerCase()
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1)
+  return (
+    base.startsWith('claude') ||
+    base.startsWith('opus') ||
+    base.startsWith('sonnet') ||
+    base.startsWith('haiku') ||
+    base.startsWith('fable') ||
+    base.startsWith('mythos')
+  )
+}
+
+export function isOpenAiModel(model: string | undefined): boolean {
+  if (!model) return false
+  const normalized = model.trim().toLowerCase()
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1)
+  return (
+    base.startsWith('gpt-') ||
+    base.startsWith('o1') ||
+    base.startsWith('o3') ||
+    base.startsWith('o4') ||
+    base.startsWith('codex')
+  )
+}
+
+export function wireProvider(provider: ModelProvider, model?: string | undefined): WireProvider {
+  if (provider === 'antigravity') return 'antigravity'
+  if (provider === 'claude') return isOpenAiModel(model) ? 'codex' : 'claude'
+  if (provider === 'codex') return isAnthropicModel(model) ? 'claude' : 'codex'
+  return !model || isAnthropicModel(model) ? 'claude' : 'codex'
+}
+
 export type GoogleAuth = 'antigravity' | 'api_key' | 'vertex' | 'vertex_express' | 'gateway'
 
 export type GoogleOptions = { auth?: GoogleAuth; project?: string; location?: string }
@@ -168,7 +204,6 @@ export type AgentConfiguration = {
   event_coalesce_ms?: number
   live_deltas?: boolean
   stream_tool_input?: boolean
-  headless?: boolean
   log_query?: boolean
   auto_compact_window_tokens?: number
   codex_options?: CodexOptions

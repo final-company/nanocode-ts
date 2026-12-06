@@ -69,7 +69,7 @@ use nanocode::{
     codex::{
         CONTEXT_WINDOW_TOKENS, CyberAccessProgram as SdkCyberAccessProgram, OpenAiAuth,
         auto_compact_token_limit,
-        transport::{ChatGateway, ResponsesGateway, ResponsesTransport},
+        transport::{ChatGateway, ResponsesGateway, ResponsesHistory, ResponsesTransport},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -1038,6 +1038,28 @@ fn described(record: &TurnRecord) -> Result<Value, String> {
     }))
 }
 
+fn is_openai_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let lower = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("codex")
+}
+
+#[cfg(feature = "full")]
+fn is_anthropic_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let lower = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("claude")
+        || lower.starts_with("opus")
+        || lower.starts_with("sonnet")
+        || lower.starts_with("haiku")
+        || lower.starts_with("fable")
+        || lower.starts_with("mythos")
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one session setting of the Claude harness"
@@ -1045,6 +1067,7 @@ fn described(record: &TurnRecord) -> Result<Value, String> {
 #[inline(never)]
 fn claude_harness(
     endpoint: Endpoint,
+    model: &str,
     hedging: Arc<Hedging>,
     stream_tool_input: bool,
     auto_compact_window_tokens: Option<u64>,
@@ -1056,12 +1079,36 @@ fn claude_harness(
     tool_result_tokens: Option<std::num::NonZeroU64>,
     instructions: &dyn Fn(Option<&str>) -> String,
 ) -> (ClaudeHarness, ClaudeClient) {
+    let is_openai = is_openai_model(model);
+    let wire_transport = if is_openai {
+        transport::WorkerTransport::CODEX
+    } else {
+        transport::WorkerTransport::CLAUDE
+    };
+    let url = if is_openai {
+        let trimmed = endpoint.endpoint.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains("api.anthropic.com") {
+            if endpoint.subscription {
+                "https://chatgpt.com/backend-api/codex/responses".to_owned()
+            } else {
+                "https://api.openai.com/v1/responses".to_owned()
+            }
+        } else if trimmed == "https://chatgpt.com/backend-api/codex"
+            || trimmed == "https://api.openai.com/v1"
+        {
+            format!("{trimmed}/responses")
+        } else {
+            endpoint.endpoint
+        }
+    } else {
+        endpoint.endpoint
+    };
     let http = nanocode::claude::transport::HttpClient::new(
-        nanocode::claude::transport::SenderTransport(transport::WorkerTransport::CLAUDE),
+        nanocode::claude::transport::SenderTransport(wire_transport),
     );
     let mut client = ClaudeClient::with_auth_headers(
         http,
-        endpoint.endpoint,
+        url,
         nanocode_http::header::HeaderMap::new(),
     );
     if endpoint.subscription {
@@ -1256,48 +1303,93 @@ fn codex_harness(
     options: CodexOptions,
     instructions: &dyn Fn(Option<&str>) -> String,
 ) -> Result<CodexHarness, Opening> {
-    let openai = match (endpoint.subscription, endpoint.gateway) {
-        (true, Some(Gateway::Vercel)) => {
-            return Err(configuration(
-                "the Vercel AI Gateway serves Codex API-key sessions, not ChatGPT subscriptions",
-            ));
-        }
-        (true, Some(Gateway::WorkersAi)) => {
-            return Err(configuration(
-                "Workers AI serves Codex API-key sessions, not ChatGPT subscriptions",
-            ));
-        }
-        (false, Some(Gateway::WorkersAi)) => {
-            let Some(account_id) = endpoint
-                .cloudflare_account_id
-                .as_deref()
-                .filter(|account| !account.trim().is_empty())
-            else {
+    let is_anthropic = is_anthropic_model(model.as_str());
+    let openai = if is_anthropic {
+        match (endpoint.subscription, endpoint.gateway) {
+            (true, Some(Gateway::Vercel)) => {
                 return Err(configuration(
-                    "the Workers AI gateway needs cloudflare_account_id",
+                    "the Vercel AI Gateway serves Codex API-key sessions, not subscriptions",
                 ));
-            };
-            OpenAi::builder(OpenAiAuth::gateway_managed())
-                .chat_gateway(ChatGateway::workers_ai(account_id))
+            }
+            (true, Some(Gateway::WorkersAi)) => {
+                return Err(configuration(
+                    "Workers AI serves Codex API-key sessions, not subscriptions",
+                ));
+            }
+            (true, None) => OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
+                .transport(ResponsesTransport::Https)
+                .history(ResponsesHistory::FullReplay)
+                .websocket_warmup(false),
+            (false, _) => OpenAi::builder(OpenAiAuth::gateway_managed())
+                .transport(ResponsesTransport::Https)
+                .history(ResponsesHistory::FullReplay),
         }
-        (true, None) => OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
-            .transport(ResponsesTransport::WebSocket)
-            .websocket_warmup(false),
-        (false, Some(Gateway::Vercel)) => OpenAi::builder(OpenAiAuth::gateway_managed())
-            .responses_gateway(ResponsesGateway::vercel()),
-        (false, None) => {
-            OpenAi::builder(OpenAiAuth::gateway_managed()).transport(ResponsesTransport::Https)
+    } else {
+        match (endpoint.subscription, endpoint.gateway) {
+            (true, Some(Gateway::Vercel)) => {
+                return Err(configuration(
+                    "the Vercel AI Gateway serves Codex API-key sessions, not ChatGPT subscriptions",
+                ));
+            }
+            (true, Some(Gateway::WorkersAi)) => {
+                return Err(configuration(
+                    "Workers AI serves Codex API-key sessions, not ChatGPT subscriptions",
+                ));
+            }
+            (false, Some(Gateway::WorkersAi)) => {
+                let Some(account_id) = endpoint
+                    .cloudflare_account_id
+                    .as_deref()
+                    .filter(|account| !account.trim().is_empty())
+                else {
+                    return Err(configuration(
+                        "the Workers AI gateway needs cloudflare_account_id",
+                    ));
+                };
+                OpenAi::builder(OpenAiAuth::gateway_managed())
+                    .chat_gateway(ChatGateway::workers_ai(account_id))
+            }
+            (true, None) => OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
+                .transport(ResponsesTransport::WebSocket)
+                .websocket_warmup(false),
+            (false, Some(Gateway::Vercel)) => OpenAi::builder(OpenAiAuth::gateway_managed())
+                .responses_gateway(ResponsesGateway::vercel()),
+            (false, None) => {
+                OpenAi::builder(OpenAiAuth::gateway_managed()).transport(ResponsesTransport::Https)
+            }
         }
     };
-    let openai = match endpoint.gateway {
-        Some(Gateway::WorkersAi) => openai,
-        _ => openai.api_base_url(endpoint.endpoint),
+    let api_base_url = if is_anthropic {
+        let trimmed = endpoint.endpoint.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.contains("api.openai.com")
+            || trimmed.contains("chatgpt.com")
+        {
+            "https://api.anthropic.com/v1".to_owned()
+        } else if let Some(prefix) = trimmed.strip_suffix("/messages?beta=true") {
+            prefix.to_owned()
+        } else if let Some(prefix) = trimmed.strip_suffix("/messages") {
+            prefix.to_owned()
+        } else {
+            endpoint.endpoint
+        }
+    } else {
+        endpoint.endpoint
+    };
+    let openai = match (is_anthropic, endpoint.gateway) {
+        (false, Some(Gateway::WorkersAi)) => openai,
+        _ => openai.api_base_url(api_base_url),
+    };
+    let wire_transport = if is_anthropic {
+        transport::WorkerTransport::CLAUDE
+    } else {
+        transport::WorkerTransport::CODEX
     };
     let openai = openai
         .hedging(hedging)
         .model(model)
         .tool_input_deltas(stream_tool_input)
-        .host_transport(transport::WorkerTransport::CODEX);
+        .host_transport(wire_transport);
     let openai = match MEMORY_BUDGET.with_borrow(Clone::clone) {
         Some(budget) => openai.memory_budget(budget),
         None => openai,
@@ -1616,9 +1708,15 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .transpose()?;
     let deadline: Option<Deadline> =
         parse_raw_opt(config.deadline.take()).map_err(configuration)?;
+    let claude_model = match config.provider {
+        Provider::Claude => model.as_str(),
+        #[cfg(feature = "full")]
+        Provider::Codex | Provider::Antigravity | Provider::Pi => ClaudeModel::Opus55.as_str(),
+    };
     let claude = claude.map(|endpoint| {
         let (harness, client) = claude_harness(
             endpoint,
+            claude_model,
             Arc::clone(&hedging),
             config.stream_tool_input,
             config.auto_compact_window_tokens,
@@ -1785,17 +1883,23 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         log.declare(tool.definition().name(), nanocode_turnlog::EffectClass::None);
         shared.push(tool);
     }
+    let claude_is_openai =
+        matches!(config.provider, Provider::Claude) && is_openai_model(model.as_str());
     #[cfg(feature = "full")]
-    let codex_hosted_search = model
-        .as_codex()
-        .is_some_and(|model| !model.uses_responses_lite());
+    let codex_is_anthropic =
+        matches!(config.provider, Provider::Codex) && is_anthropic_model(model.as_str());
+    #[cfg(feature = "full")]
+    let codex_hosted_search = !codex_is_anthropic
+        && model
+            .as_codex()
+            .is_some_and(|model| !model.uses_responses_lite());
     let web_search: WebSearch =
         parse_raw_or_default(config.web_search.take()).map_err(configuration)?;
     let search = |family: Provider| -> Option<Arc<dyn Tool>> {
         let replaced = match family {
-            Provider::Claude => host_search[0],
+            Provider::Claude => host_search[0] || claude_is_openai,
             #[cfg(feature = "full")]
-            Provider::Codex => host_search[1] || codex_hosted_search,
+            Provider::Codex => host_search[1] || codex_hosted_search || codex_is_anthropic,
             #[cfg(feature = "full")]
             Provider::Antigravity | Provider::Pi => true,
         };
@@ -1830,7 +1934,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let image = |_: Provider| -> Option<Arc<dyn Tool>> { None };
     #[cfg(feature = "full")]
     let image = |family: Provider| -> Option<Arc<dyn Tool>> {
-        if !matches!(family, Provider::Codex) || host_image {
+        if !matches!(family, Provider::Codex) || host_image || codex_is_anthropic {
             return None;
         }
         let root = image_root.as_deref()?;
@@ -1971,25 +2075,19 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             nanocode::pi::ProviderKind::for_model(model.as_str()),
             nanocode::pi::ProviderKind::Anthropic
         );
-        let claude_url = if is_claude_model && !root.endpoint.trim().is_empty() {
+        let anthropic_url = if is_claude_model
+            && !root.endpoint.trim().is_empty()
+            && !root.endpoint.contains("api.openai.com")
+            && !root.endpoint.contains("chatgpt.com")
+        {
             root.endpoint.clone()
-        } else if root.subscription {
-            "https://api.anthropic.com/v1/messages?beta=true".to_owned()
         } else {
-            "https://api.anthropic.com/v1/messages".to_owned()
+            nanocode::pi::DEFAULT_ANTHROPIC_BASE_URL.to_owned()
         };
-        let pi_http = nanocode::claude::transport::HttpClient::new(
-            nanocode::claude::transport::SenderTransport(transport::WorkerTransport::CLAUDE),
-        );
-        let mut pi_claude = nanocode::ClaudeClient::with_auth_headers(
-            pi_http,
-            claude_url,
-            nanocode_http::header::HeaderMap::new(),
-        );
-        if root.subscription {
-            pi_claude = pi_claude.subscription_compatibility();
-        }
-        let openai_url = if !is_claude_model && !root.endpoint.trim().is_empty() {
+        let openai_url = if !is_claude_model
+            && !root.endpoint.trim().is_empty()
+            && !root.endpoint.contains("api.anthropic.com")
+        {
             root.endpoint.clone()
         } else if root.subscription {
             nanocode::pi::DEFAULT_CODEX_BASE_URL.to_owned()
@@ -1997,8 +2095,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             nanocode::pi::DEFAULT_OPENAI_BASE_URL.to_owned()
         };
         let mut harness = nanocode::pi::PiHarness::new()
-            .claude(pi_claude)
-            .claude_subscription(root.subscription)
+            .anthropic(nanocode::pi::AnthropicEndpoint {
+                base_url: anthropic_url,
+                api_key: None,
+                subscription: root.subscription,
+            })
+            .anthropic_sender(Arc::new(transport::WorkerTransport::CLAUDE))
             .openai(nanocode::pi::OpenAiEndpoint {
                 base_url: openai_url,
                 api_key: None,
@@ -2036,8 +2138,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     #[cfg(feature = "full")]
     if let Some(harness) = codex {
-        let hosted_search =
-            codex_hosted_search && web_search.enabled(Provider::Codex) && !host_search[1];
+        let hosted_search = !codex_is_anthropic
+            && codex_hosted_search
+            && web_search.enabled(Provider::Codex)
+            && !host_search[1];
         let tools = gated(
             selected(Provider::Codex)?,
             codex_options.tool_settings(),
@@ -3385,592 +3489,15 @@ fn template_tool_names(body: &[u8]) -> Vec<String> {
 
 #[cfg(feature = "full")]
 async fn migrate_onelog(
-    scope: Option<String>,
+    _scope: Option<String>,
     session_id: String,
-    migrating: Migrating,
+    _migrating: Migrating,
 ) -> Result<Value, String> {
-    use nanocode::gates::{
-        CodexExtract, Extract, GateConfig, GateFacts, Messages, Policy, Window,
-        log::{AtRisk, Codec, GateStore, Session, SqlGates, ThinkingRetention},
-        migrate,
-    };
-    use nanocode_durability_core::{
-        Fact, Marker, Sql, SqlAccess, SqlStatement, StateSummary, StoredFact,
-    };
-    use nanocode_turnlog::legacy_read;
-    use std::collections::BTreeMap;
-
-    let migrated = store::log_migrated().await.map_err(text)?;
-    let host: Arc<dyn legacy_read::LogHost> = Arc::new(legacy_read::SqlLog::new(
-        Arc::new(store::WorkerStore::log()),
-        &migrated,
-    ));
-    let log_scope = scope.as_deref().unwrap_or(&session_id);
-    let (raw_facts, raw_blobs) =
-        legacy_read::migration_facts(Arc::clone(&host), log_scope)
-            .await
-            .map_err(text)?;
-    if raw_facts.is_empty() && !migrating.merge {
-        return Ok(json!({"migrated": false, "reason": "no facts"}));
-    }
-    if let Some(digest) =
-        nanocode_durability_core::referenced(raw_facts.iter().map(|(_, fact)| fact))
-            .into_iter()
-            .find(|digest| !raw_blobs.contains_key(digest))
-    {
-        return Err(nanocode_durability_core::FoldError::MissingBlob { digest }.to_string());
-    }
-    let extract = |names: Vec<String>| -> Result<Arc<dyn Extract>, String> {
-        match migrating.provider {
-            Provider::Claude => Ok(Arc::new(Messages::new(names))),
-            Provider::Codex => Ok(Arc::new(CodexExtract::new(false, names))),
-            _ => Err(format!(
-                "session {session_id} runs a model whose turn log has no gate log migration"
-            )),
-        }
-    };
-    let effects = gates::CODE_MODE_TOOLS
-        .iter()
-        .fold(nanocode_turnlog::Effects::builtin(), |e, name| {
-            e.declare(
-                *name,
-                if migrating.placement {
-                    nanocode_turnlog::EffectClass::External
-                } else {
-                    nanocode_turnlog::EffectClass::None
-                },
-            )
-        });
-    struct MigrationTools(nanocode_turnlog::Effects);
-    impl nanocode::gates::Tools for MigrationTools {
-        fn effect(&self, tool: &str) -> nanocode_turnlog::EffectClass {
-            self.0.of(tool)
-        }
-    }
-    let harness_facts = |items: Vec<(u64, StoredFact)>| -> Result<Vec<(u64, StoredFact)>, String> {
-        match migrating.provider {
-            Provider::Codex => harnessed(
-                items,
-                &["template", "render"],
-                Some(migrating.workspace.as_deref().unwrap_or("/")),
-            ),
-            _ => harnessed(items, &["template", "rendering", "compacted"], None),
-        }
-    };
-    let mut requeued = Vec::new();
-    let (facts, blobs) = if migrating.merge {
-        let stored = host
-            .scan(log_scope, 0, nanocode_turnlog::SCAN_END)
-            .await
-            .map_err(text)?;
-        let decoded = legacy_read::rows(&stored).map_err(text)?;
-        let mut log_turn_times: BTreeMap<String, u64> = BTreeMap::new();
-        for row in &decoded {
-            for record in row.records().map_err(text)? {
-                if let nanocode_turnlog::Record::Event {
-                    at,
-                    turn: Some(turn),
-                    ..
-                } = record
-                {
-                    log_turn_times.entry(turn).or_insert(at);
-                }
-            }
-        }
-        let log_facts = harness_facts(causal_results(inline_blobs(raw_facts, &raw_blobs)?))?;
-
-        let sql = store::WorkerStore::log();
-        let has_root = sql
-            .run(
-                SqlAccess::Read,
-                "merge_root_check",
-                &[SqlStatement {
-                    sql: "SELECT id FROM mws_root WHERE id = ?1 LIMIT 1",
-                    params: vec![&session_id],
-                }],
-            )
-            .await
-            .map_err(text)?;
-        if has_root.first().is_none_or(Vec::is_empty) {
-            let min_rows = sql
-                .run(
-                    SqlAccess::Read,
-                    "merge_gate_slot",
-                    &[SqlStatement {
-                        sql: "SELECT CAST(min(id) AS TEXT) FROM mws_gate",
-                        params: vec![],
-                    }],
-                )
-                .await
-                .map_err(text)?;
-            if let Some(Some(min_text)) = min_rows
-                .first()
-                .and_then(|rows| rows.first())
-                .and_then(|row| row.first())
-                && let Ok(min_id) = min_text.parse::<i64>()
-            {
-                let slot = min_id / (1_i64 << 32);
-                let key = i64::from_ne_bytes(Session::new(&session_id).key().to_ne_bytes());
-                let key_s = key.to_string();
-                let slot_s = slot.to_string();
-                sql.transaction(
-                    "merge_root_synth",
-                    &[SqlStatement {
-                        sql: "INSERT OR IGNORE INTO mws_root (session, slot, root, id) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), 0, ?3)",
-                        params: vec![&key_s, &slot_s, &session_id],
-                    }],
-                )
-                .await
-                .map_err(text)?;
-            }
-        }
-
-        let read_store: Arc<dyn GateStore + Send + Sync> =
-            Arc::new(SqlGates::sole(Arc::new(store::GateWorker::log())).await.map_err(text)?);
-        let gate_session = Session::new(&session_id);
-        let mut gate_tool_names: Vec<String> = Vec::new();
-        {
-            let mut resume = nanocode::gates::log::Resume::new(gate_session.key());
-            if let Ok(head) = read_store.live(&gate_session, &mut resume).await
-                && let Ok(live) = resume.finish(head)
-            {
-                if let Some(names) = live.tools() {
-                    gate_tool_names = names.to_vec();
-                } else {
-                    let mut seen_digests = Vec::new();
-                    for entry in live.entries() {
-                        if let nanocode::gates::log::Entry::Template(digest) = &entry.entry
-                            && !seen_digests.contains(digest)
-                        {
-                            seen_digests.push(*digest);
-                            if let Ok(Some(body)) = read_store.template(digest).await {
-                                for name in template_tool_names(&body) {
-                                    if !gate_tool_names.contains(&name) {
-                                        gate_tool_names.push(name);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (migrating.code_mode || migrating.placement)
-            && !gate_tool_names
-                .iter()
-                .map(String::as_str)
-                .take(gates::CODE_MODE_TOOLS.len())
-                .eq(gates::CODE_MODE_TOOLS)
-        {
-            gate_tool_names.splice(0..0, gates::CODE_MODE_TOOLS.map(str::to_owned));
-        }
-        let gate_window = read_store
-            .records()
-            .await
-            .ok()
-            .and_then(|records| {
-                records.into_iter().find(|(id, _)| id == &session_id).and_then(|(_, body)| {
-                    let summary: Option<StateSummary> = serde_json::from_slice(&body).ok()?;
-                    let summary = summary?;
-                    let created = serde_json::from_str::<serde_json::Value>(&summary.value)
-                        .ok()
-                        .and_then(|value| value.get("created_at_ms")?.as_u64())
-                        .unwrap_or(summary.updated_at_ms);
-                    Some((created, summary.updated_at_ms))
-                })
-            });
-        let read_facts = Arc::new(GateFacts::new(GateConfig {
-            store: Arc::clone(&read_store),
-            policy: Policy {
-                codec: Codec::Plain,
-                seen: Window::Turns(8),
-                at_risk: AtRisk { max: None },
-                thinking: ThinkingRetention::default(),
-            },
-            extract: extract(gate_tool_names)?,
-            tools: Arc::new(MigrationTools(effects.clone())),
-            workspace: None,
-        }));
-        let raw_gate_facts: Vec<(u64, StoredFact)> = read_facts
-            .log(&session_id)
-            .visit(|iter| {
-                iter.cloned()
-                    .enumerate()
-                    .map(|(index, fact)| (index as u64 + 1, fact))
-                    .collect()
-            })
-            .await
-            .map_err(text)?;
-        let gate_facts = harness_facts(raw_gate_facts)?;
-        let (log_preamble, mut log_turns) = group_turns(log_facts, &log_turn_times);
-        let (gate_preamble, mut gate_turns) = group_turns(gate_facts, &BTreeMap::new());
-        let merged = if migrating.remerge {
-            let open: Vec<&str> = log_turns
-                .iter()
-                .filter(|chunk| !finished_turn(chunk))
-                .map(|chunk| chunk.turn.as_str())
-                .collect();
-            if !open.is_empty() && !migrating.unfinished {
-                return Ok(json!({
-                    "migrated": false,
-                    "reason": "unfinished turns",
-                    "unfinished": open,
-                }));
-            }
-            let held = stranded(&mut log_turns, &mut gate_turns)?;
-            requeued = held.requeued;
-            let start: u64 = log_turns.iter().map(|chunk| chunk.messages).sum();
-            let total = start
-                + gate_turns
-                    .iter()
-                    .filter(|gate| log_turns.iter().all(|log| log.turn != gate.turn))
-                    .map(|chunk| chunk.messages)
-                    .sum::<u64>();
-            let mut merged = remerge_turns(log_preamble, log_turns, gate_preamble, gate_turns)?;
-            let moved = |index: u64| {
-                if index >= start {
-                    total + index - start
-                } else {
-                    index
-                }
-            };
-            for fact in held.moved.into_iter().flat_map(|chunk| chunk.facts) {
-                merged.push((merged.len() as u64 + 1, resplice(fact, &moved)?));
-            }
-            merged
-        } else {
-            merge_turns(log_preamble, log_turns, gate_preamble, gate_turns, gate_window)?
-        };
-        if merged.is_empty() {
-            return Ok(json!({"migrated": false, "reason": "no facts"}));
-        }
-        (merged, BTreeMap::new())
-    } else {
-        let ordered = harness_facts(causal_results(inline_blobs(raw_facts, &raw_blobs)?))?;
-        let (preamble, turns) = group_turns(ordered, &BTreeMap::new());
-        let facts = preamble
-            .into_iter()
-            .chain(turns.into_iter().flat_map(|chunk| chunk.facts))
-            .enumerate()
-            .map(|(index, fact)| (index as u64 + 1, fact))
-            .collect();
-        (facts, BTreeMap::new())
-    };
-    let facts = unknown_outcomes(facts, &effects)?;
-    let source_statuses = facts
-        .iter()
-        .filter(|(_, fact)| matches!(fact, Fact::Marker(Marker::Status { .. })))
-        .count() as u64;
-    let source_inputs = facts
-        .iter()
-        .filter(|(_, fact)| matches!(fact, Fact::Input(_)))
-        .count() as u64;
-    let source_count = facts.len() as u64;
-    let source_turns: Vec<String> = {
-        let mut turns = Vec::new();
-        for (_, fact) in &facts {
-            if let Fact::Input(input) = fact {
-                if !turns.iter().any(|t: &String| *t == input.turn) {
-                    turns.push(input.turn.clone());
-                }
-            }
-        }
-        turns
-    };
-    let tools_list = migrate::tool_names(&facts);
-    let source_input_hashes: Vec<u64> = facts
-        .iter()
-        .filter_map(|(_, fact)| match fact {
-            Fact::Input(input) => {
-                let bytes = match &input.value {
-                    nanocode_durability_core::Value::Inline(json) => json.get().as_bytes(),
-                    _ => return None,
-                };
-                Some(bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
-                    (h ^ *b as u64).wrapping_mul(0x100000001b3)
-                }))
-            }
-            _ => None,
-        })
-        .collect();
-    let tools: Arc<dyn nanocode::gates::Tools> = Arc::new(MigrationTools(effects.clone()));
-    let mut source_history = MigrationHistory::default();
-    for (_, fact) in &facts {
-        source_history.record(fact);
-    }
-    let (source_history, source_unfinished) = source_history.finish();
-    if !source_unfinished.is_empty() && !migrating.unfinished && !migrating.remerge {
-        return Ok(json!({
-            "migrated": false,
-            "reason": "unfinished turns",
-            "unfinished": source_unfinished,
-        }));
-    }
-    let listed = if nanocode::gates::log::formats::writable()
-        >= nanocode::gates::log::formats::VERSION
-    {
-        tools_list
-    } else {
-        Vec::new()
-    };
-    let verify_extract = extract(listed.clone())?;
-    if migrating.merge {
-        let sql = store::WorkerStore::log();
-        let mut snap_key = Vec::with_capacity(19 + session_id.len());
-        snap_key.extend_from_slice(b"\0nanocode-snapshot\0");
-        snap_key.extend_from_slice(session_id.as_bytes());
-        let snap_hex = hex_encode(&snap_key);
-        let mut statements = Vec::new();
-        if migrating.remerge {
-            statements.extend(REMERGE_BACKUP.map(|sql| SqlStatement { sql, params: vec![] }));
-        }
-        statements.extend([
-            SqlStatement { sql: "DELETE FROM mws_gate", params: vec![] },
-            SqlStatement { sql: "DELETE FROM mws_root", params: vec![] },
-            SqlStatement { sql: "DELETE FROM mws_spill", params: vec![] },
-            SqlStatement {
-                sql: "DELETE FROM mws_template WHERE digest = unhex(?1)",
-                params: vec![&snap_hex],
-            },
-        ]);
-        sql.transaction("merge_clear_gates", &statements)
-            .await
-            .map_err(text)?;
-        gates::reset_store();
-    }
-    let gate_store = gates::store().await.map_err(text)?;
-    let result = match migrating.provider {
-        Provider::Claude => {
-            migrate::migrate_facts(facts, blobs, Arc::clone(&gate_store), &session_id, tools).await
-        }
-        _ => {
-            migrate::write_facts(
-                Arc::new(GateConfig {
-                    store: Arc::clone(&gate_store),
-                    policy: Policy {
-                        codec: Codec::Plain,
-                        seen: Window::Turns(8),
-                        at_risk: AtRisk { max: None },
-                        thinking: ThinkingRetention::default(),
-                    },
-                    extract: Arc::new(MigrationExtract(extract(listed.clone())?)),
-                    tools,
-                    workspace: None,
-                }),
-                &session_id,
-                facts,
-                blobs,
-            )
-            .await
-        }
-    }
-    .map_err(text)?;
-    if result.gates == 0 {
-        return Err(format!(
-            "migration of session {session_id} wrote 0 gate records from {} facts",
-            result.facts
-        ));
-    }
-    let verify_tools: Arc<dyn nanocode::gates::Tools> =
-        Arc::new(MigrationTools(effects));
-    let verify_facts = Arc::new(GateFacts::new(GateConfig {
-        store: gate_store,
-        policy: Policy {
-            codec: Codec::Plain,
-            seen: Window::Turns(8),
-            at_risk: AtRisk { max: None },
-            thinking: ThinkingRetention::default(),
-        },
-        extract: verify_extract,
-        tools: verify_tools,
-        workspace: None,
-    }));
-    let verify_log = verify_facts.log(&session_id);
-    let (verified_count, verified_turns, verified_inputs, verified_statuses, replay_input_hashes, replay_history) =
-        verify_log
-            .visit(|iter| {
-                let mut count = 0u64;
-                let mut turns: Vec<String> = Vec::new();
-                let mut inputs = 0u64;
-                let mut statuses = 0u64;
-                let mut hashes: Vec<u64> = Vec::new();
-                let mut history = MigrationHistory::default();
-                for fact in iter {
-                    history.record(fact);
-                    count += 1;
-                    match fact {
-                        Fact::Input(input) => {
-                            inputs += 1;
-                            if !turns.iter().any(|t| *t == input.turn) {
-                                turns.push(input.turn.clone());
-                            }
-                            if let nanocode_durability_core::Value::Inline(json) = &input.value {
-                                let bytes = json.get().as_bytes();
-                                hashes.push(bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
-                                    (h ^ *b as u64).wrapping_mul(0x100000001b3)
-                                }));
-                            }
-                        }
-                        Fact::Marker(Marker::Status { .. }) => statuses += 1,
-                        _ => {}
-                    }
-                }
-                (count, turns, inputs, statuses, hashes, history.finish().0)
-            })
-            .await
-            .map_err(text)?;
-    let running: Vec<String> = source_unfinished
-        .iter()
-        .map(|turn| format!("status {turn} running"))
-        .collect();
-    let source_history: Vec<String> = source_history
-        .into_iter()
-        .filter(|entry| !running.contains(entry))
-        .collect();
-    let resulted = |entry: &String| {
-        entry
-            .strip_prefix("result ")
-            .and_then(|rest| rest.split(' ').next())
-            .map(str::to_owned)
-    };
-    let replay_history: Vec<String> = replay_history
-        .into_iter()
-        .filter(|entry| {
-            source_unfinished.is_empty()
-                || resulted(entry).is_none_or(|call| {
-                    source_history
-                        .iter()
-                        .any(|held| resulted(held).as_deref() == Some(call.as_str()))
-                })
-        })
-        .collect();
-    let inputs_match = source_input_hashes == replay_input_hashes;
-    let mismatch = source_history
-        .iter()
-        .zip(replay_history.iter())
-        .position(|(source, replay)| source != replay)
-        .or((source_history.len() != replay_history.len())
-            .then(|| source_history.len().min(replay_history.len())));
-    let verified = verified_inputs == source_inputs && inputs_match && mismatch.is_none();
-    if migrating.merge {
-        gates::reset_store();
-    }
-    Ok(json!({
-        "migrated": true,
-        "merged": migrating.merge,
-        "verified": verified,
-        "inputs_match": inputs_match,
-        "history": {
-            "entries": source_history.len(),
-            "mismatch": mismatch.map(|at| json!({
-                "at": at,
-                "source": source_history.get(at),
-                "replay": replay_history.get(at),
-            })),
-        },
-        "facts": result.facts,
-        "gates": result.gates,
-        "requeued": requeued,
-        "source": {
-            "facts": source_count,
-            "turns": source_turns.len(),
-            "inputs": source_inputs,
-            "statuses": source_statuses,
-        },
-        "verified_counts": {
-            "facts": verified_count,
-            "turns": verified_turns.len(),
-            "inputs": verified_inputs,
-            "statuses": verified_statuses,
-        },
-    }))
+    Err(format!(
+        "session {session_id} legacy turn log migration was removed in nanocode"
+    ))
 }
 
-#[cfg(feature = "full")]
-#[derive(Default)]
-struct MigrationHistory {
-    entries: Vec<String>,
-    statuses: Vec<(String, String)>,
-    turns: Vec<String>,
-}
-
-#[cfg(feature = "full")]
-impl MigrationHistory {
-    fn record(&mut self, fact: &nanocode_durability_core::StoredFact) {
-        use nanocode_durability_core::{Fact, Marker, TurnStatus, Value};
-
-        let hashed = |value: &Value| match value {
-            Value::Inline(json) => format!(
-                "{:016x}",
-                json.get().bytes().fold(0xcbf29ce484222325u64, |h, b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                })
-            ),
-            Value::Blob(_) => "blob".to_owned(),
-        };
-        match fact {
-            Fact::Input(input) => {
-                if !self.turns.contains(&input.turn) {
-                    self.turns.push(input.turn.clone());
-                }
-                self.entries.push(format!(
-                    "input {} {:?} {}",
-                    input.turn,
-                    input.kind,
-                    hashed(&input.value)
-                ));
-            }
-            Fact::ModelOut(out) => self.entries.push(format!("model {}", out.turn)),
-            Fact::Intent(intent) => self.entries.push(format!(
-                "intent {} {} {}",
-                intent.turn.as_deref().unwrap_or(""),
-                intent.call_id,
-                intent.tool
-            )),
-            Fact::EffectResult(result) => self.entries.push(format!(
-                "result {} {}",
-                result.call_id,
-                hashed(&result.output)
-            )),
-            Fact::Marker(Marker::Status { turn, status }) => {
-                let label = match status {
-                    TurnStatus::Running => "running".to_owned(),
-                    TurnStatus::Cancelling => "cancelling".to_owned(),
-                    TurnStatus::Interrupted { .. } => "interrupted".to_owned(),
-                    TurnStatus::Retrying { .. } => "retrying".to_owned(),
-                    TurnStatus::Finished { outcome, .. } => format!("finished {outcome:?}"),
-                };
-                match self.statuses.iter_mut().find(|(seen, _)| seen == turn) {
-                    Some(entry) => entry.1 = label,
-                    None => self.statuses.push((turn.clone(), label)),
-                }
-            }
-            Fact::Base(_) | Fact::Decision(_) | Fact::Marker(_) => {}
-        }
-    }
-
-    fn finish(mut self) -> (Vec<String>, Vec<String>) {
-        let unfinished = self
-            .turns
-            .iter()
-            .filter(|turn| {
-                !self
-                    .statuses
-                    .iter()
-                    .any(|(seen, label)| seen == *turn && label.starts_with("finished"))
-            })
-            .cloned()
-            .collect();
-        for (turn, label) in self.statuses {
-            self.entries.push(format!("status {turn} {label}"));
-        }
-        (self.entries, unfinished)
-    }
-}
-
-// The migration reads the session's turn log, which only the full module
-// links; a gates module refuses the session rather than open it without its
-// history, and the full module migrates it on its next open.
 #[cfg(all(not(feature = "full"), not(nanocode_gates_only)))]
 async fn migrate_onelog(
     _scope: Option<String>,

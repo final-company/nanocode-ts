@@ -1,5 +1,6 @@
 import type { Store } from '../plans/index.ts'
 import { Egress, Redis } from '../plans/vercel/index.ts'
+import * as Contracts from '../Contracts.ts'
 import * as Client from '../client/Plans.ts'
 import type * as Harness from './Harness.ts'
 
@@ -30,14 +31,9 @@ export function create(options: Options, account: Options['account']): create.Re
   const subscription = Egress.subscription(plans)
   return {
     subscription: async (session) => {
-      const provider =
-        session.provider === 'pi'
-          ? !session.model || /^(claude|opus|sonnet|haiku|fable)/i.test(session.model)
-            ? 'claude'
-            : 'codex'
-          : session.provider
-      return Client.serves(provider, session.model)
-        ? await subscription({ ...session, provider })
+      const wire = Contracts.wireProvider(session.provider, session.model)
+      return Client.serves(wire, session.model)
+        ? await subscription({ ...session, provider: wire })
         : undefined
     },
     routes: { GET: handle, POST: handle, DELETE: handle },

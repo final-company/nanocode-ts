@@ -448,7 +448,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         : undefined
     if (session.payer === 'plan' && !plan)
       throw new Error(
-        `the ${PlanModels.name(session.provider === 'pi' ? (!session.model || /^(claude|opus|sonnet|haiku|fable)/i.test(session.model) ? 'claude' : 'codex') : session.provider)} plan that pays for this session is signed out; sign in again or start a new session`,
+        `the ${PlanModels.name(Contracts.wireProvider(session.provider, session.model))} plan that pays for this session is signed out; sign in again or start a new session`,
       )
     const wallet = session.payer === 'wallet' ? options.wallet?.(ctx.runId) : undefined
     if (session.payer === 'wallet' && !wallet)
