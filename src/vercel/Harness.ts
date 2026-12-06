@@ -23,6 +23,7 @@ import type * as FileSystem from '../bash/FileSystem.ts'
 import * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
 import * as Files from '../internal/Files.ts'
+import * as Published from '../internal/Published.ts'
 import * as HandStreams from './Hands.ts'
 import * as Attachments from './internal/Attachments.ts'
 import * as Base91 from './internal/Base91.ts'
@@ -1887,6 +1888,8 @@ function changed(runtime: AgentRuntime.AgentRuntime, signal: AbortSignal): Promi
 }
 
 function modelCall(logged: Contracts.LoggedEvent): ModelCall | undefined {
+  const known = Published.agentType(logged)
+  if (known !== undefined && known !== 'model.call.completed') return undefined
   const body = logged.event as {
     source?: string
     event?: {

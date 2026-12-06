@@ -426,8 +426,12 @@ pub async fn call_with(request: &impl serde::Serialize) -> Result<Value, Value> 
 
 pub fn notify_with(request: &impl serde::Serialize) -> Result<(), String> {
     let bytes = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-    unsafe { dispatch(0, bytes.as_ptr(), bytes.len()) };
+    notify_bytes(&bytes);
     Ok(())
+}
+
+pub fn notify_bytes(bytes: &[u8]) {
+    unsafe { dispatch(0, bytes.as_ptr(), bytes.len()) };
 }
 
 pub async fn call_bytes_with(

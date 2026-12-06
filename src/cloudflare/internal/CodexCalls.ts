@@ -1,4 +1,10 @@
 import type * as Contracts from '../../Contracts.ts'
+import * as Published from '../../internal/Published.ts'
+
+function skipped(entry: Contracts.LoggedEvent): boolean {
+  const type = Published.agentType(entry)
+  return type !== undefined && type !== 'model.call.completed'
+}
 
 export type RecordedCodexCall = {
   duration_ns?: number | undefined
@@ -57,6 +63,7 @@ export function captureCodexCalls(
   let map: Record<string, RecordedCodexCall[]> | undefined
   let changed = false
   for (const entry of events) {
+    if (skipped(entry)) continue
     const outer = parseEventObject(entry.event)
     if (!outer) continue
     const inner =
@@ -109,6 +116,7 @@ export function captureCodexCalls(
 
 export function hasZeroUsageModelCall(events: readonly Contracts.LoggedEvent[]): boolean {
   for (const entry of events) {
+    if (skipped(entry)) continue
     const outer = parseEventObject(entry.event)
     if (!outer) continue
     const inner =

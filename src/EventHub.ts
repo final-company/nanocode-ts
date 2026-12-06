@@ -1,4 +1,5 @@
 import type * as Contracts from './Contracts.ts'
+import * as Published from './internal/Published.ts'
 
 type Event = Contracts.LoggedEvent & { [key: string]: unknown }
 
@@ -49,7 +50,19 @@ function inner(event: Contracts.LoggedEvent): { scope: string; event: Inner } | 
   return undefined
 }
 
+const streamedTypes = new Set([
+  'run.completed',
+  'run.failed',
+  'assistant.delta',
+  'assistant.message',
+  'tool.input.delta',
+  'tool.call',
+  'reasoning.summary.delta',
+])
+
 function streamed(event: Contracts.LoggedEvent): Streamed | undefined {
+  const known = Published.agentType(event)
+  if (known !== undefined && !streamedTypes.has(known)) return undefined
   const body = event.event as { source?: string; type?: string }
   if (body.source === undefined && body.type === 'result')
     return { key: '', text: '', offset: undefined, final: false, ends: true }

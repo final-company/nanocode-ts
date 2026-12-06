@@ -7,7 +7,7 @@ use nanocode_code_mode::remote::CodeModeExecutors;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::bridge::{call_with, monotonic_ms, notify_with};
+use super::bridge::{call_with, monotonic_ms, notify_bytes, notify_with};
 #[cfg(not(nanocode_gates_only))]
 use super::remote;
 
@@ -67,22 +67,49 @@ impl WorkerInbox {
     }
 }
 
-#[derive(Serialize)]
-struct Published<'a> {
-    op: &'static str,
-    events: &'a [LoggedEvent],
-    bytes: Vec<usize>,
-}
+const EVENTS_FRAME: u8 = 1;
 
 pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
     if events.is_empty() || !PUBLISHED.get() {
         return Ok(());
     }
-    notify_with(&Published {
-        op: "events",
-        events: &events,
-        bytes: events.iter().map(|event| event.event.get().len()).collect(),
-    })
+    let size = events
+        .iter()
+        .map(|event| {
+            24 + event.request_id.as_ref().map_or(0, String::len) + event.event.get().len()
+        })
+        .sum::<usize>();
+    let mut frame = Vec::with_capacity(5 + size);
+    frame.push(EVENTS_FRAME);
+    frame.extend_from_slice(
+        &u32::try_from(events.len())
+            .map_err(|error| error.to_string())?
+            .to_le_bytes(),
+    );
+    for event in &events {
+        frame.extend_from_slice(&(event.seq as f64).to_le_bytes());
+        frame.extend_from_slice(&(event.created_at as f64).to_le_bytes());
+        match &event.request_id {
+            Some(id) => {
+                frame.extend_from_slice(
+                    &u32::try_from(id.len())
+                        .map_err(|error| error.to_string())?
+                        .to_le_bytes(),
+                );
+                frame.extend_from_slice(id.as_bytes());
+            }
+            None => frame.extend_from_slice(&u32::MAX.to_le_bytes()),
+        }
+        let body = event.event.get().as_bytes();
+        frame.extend_from_slice(
+            &u32::try_from(body.len())
+                .map_err(|error| error.to_string())?
+                .to_le_bytes(),
+        );
+        frame.extend_from_slice(body);
+    }
+    notify_bytes(&frame);
+    Ok(())
 }
 
 #[derive(Serialize)]

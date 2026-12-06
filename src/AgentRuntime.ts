@@ -1,5 +1,6 @@
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
+import * as Published from './internal/Published.ts'
 import * as Resume from './internal/Resume.ts'
 import * as Utf8 from './internal/Utf8.ts'
 import * as Timing from './Timing.ts'
@@ -759,16 +760,18 @@ async function create(
         bytes.byteLength + (body instanceof Uint8Array ? body.byteLength : 0)
       state.counters.host_calls++
       if (id === 0) {
+        if (bytes[0] === Published.frameTag) {
+          const published = Published.decode(bytes)
+          state.timings.record('bridge.decode', performance.now() - received)
+          state.counters.event_batches++
+          state.counters.events += published.events.length
+          state.options.published?.(published.events, published.bytes)
+          internal.notify()
+          return
+        }
         const request = JSON.parse(state.decoder.decode(bytes))
         state.timings.record('bridge.decode', performance.now() - received)
-        if (request.op === 'events') {
-          state.counters.event_batches++
-          state.counters.events += request.events.length
-          state.options.published?.(request.events, request.bytes)
-          internal.notify()
-        } else if (request.op === 'live_events') {
-          state.options.live?.(request.events)
-        }
+        if (request.op === 'live_events') state.options.live?.(request.events)
         return
       }
       state.inflight.set(id, noop)
@@ -1514,17 +1517,6 @@ async function create(
         case 'socket_close': {
           internal.closeSocket(request.id, 'by the client', 'closed')
           state.sockets.delete(request.id)
-          return null
-        }
-        case 'events': {
-          state.counters.event_batches++
-          state.counters.events += request.events.length
-          state.options.published?.(request.events, request.bytes)
-          internal.notify()
-          return null
-        }
-        case 'live_events': {
-          state.options.live?.(request.events)
           return null
         }
         case 'turn_finished':

@@ -12,6 +12,7 @@ import * as Subagents from '../../client/Subagents.ts'
 import * as Contracts from '../../Contracts.ts'
 import * as Egress from '../../internal/Egress.ts'
 import * as Files from '../../internal/Files.ts'
+import * as Published from '../../internal/Published.ts'
 import type * as App from '../App.ts'
 import * as Plans from '../Plans.ts'
 import * as Executor from './Executor.ts'
@@ -351,6 +352,7 @@ function extractSubagentEvents(
 ): Array<{ created_at: number; event: string; request_id: string }> {
   const out: Array<{ created_at: number; event: string; request_id: string }> = []
   for (const entry of events) {
+    if (Published.agentType(entry) !== undefined) continue
     const outer = parseEventObject(entry.event)
     if (outer?.source !== 'subagent') continue
     out.push({
@@ -392,6 +394,8 @@ function captureRunConfig<E extends App.Env>(
   events: readonly Contracts.LoggedEvent[],
 ): void {
   for (const entry of events) {
+    const type = Published.agentType(entry)
+    if (type !== undefined && type !== 'run.started') continue
     const payload = runStartedPayload(entry.event)
     if (!payload) continue
     const next: Record<string, string> = {}
