@@ -24,7 +24,6 @@ import {
 } from './CodexCalls.ts'
 import * as Lease from './Lease.ts'
 import * as RemoteSql from './RemoteSql.ts'
-import * as SessionMigration from './SessionMigration.ts'
 import * as SessionOptions from './SessionOptions.ts'
 import {
   codexSwitches,
@@ -43,12 +42,9 @@ import {
 export type ReadMeta = {
   attached_hands: Lease.AttachedHand[]
   has_gates: boolean
-  has_legacy_log: boolean
   has_subagent_events?: boolean | undefined
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
-  migrated: boolean
-  migrating: boolean
   pending_turns: Lease.PendingTurn[]
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
@@ -76,7 +72,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     request_id: string
   }): Promise<Lease.Stale | { kind: 'cleared' }>
-  clearPartialGates(request: { epoch: number }): Promise<Lease.Stale | { kind: 'cleared' }>
   deliverEvents(
     request: Lease.DeliverEventsRequest,
   ): Promise<Lease.Stale | { kind: 'delivered'; watched: boolean }>
@@ -141,10 +136,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
     delay_ms: number | null
     epoch: number
   }): Promise<Lease.Stale | { kind: 'set' }>
-  setMigrating(request: {
-    active: boolean
-    epoch: number
-  }): Promise<Lease.Stale | { kind: 'updated' }>
   sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType>
   subagentDirectory(request: { scope: string }): Promise<string | null>
 }
@@ -1627,24 +1618,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ? {}
         : { blobs: RemoteSql.blobs(() => ref.stub, { epoch: openOptions.epoch }) }),
       live: (events) => ref.live(events),
-      log_migrate_unfinished: true,
-      ...(openOptions.readOnly ? { log_migrated: true } : {}),
-      log_requeue: (turns) => [
-        [Lease.pendingTurnsTable],
-        ...turns.map(
-          (turn): Contracts.Statement => [
-            'INSERT OR IGNORE INTO pending_turns (scope, request_id, input, created_at) VALUES (?, ?, ?, ?)',
-            scope,
-            turn.request_id,
-            JSON.stringify({
-              ...(turn.hand === null ? {} : { hand: turn.hand }),
-              prompt: turn.prompt,
-              request_id: turn.request_id,
-            }),
-            Date.now(),
-          ],
-        ),
-      ],
       log_retained_turns: app.retainedTurns,
       memory_budget: memoryBudget,
       published: (events, bytes) => ref.published(events, bytes),
@@ -2490,11 +2463,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
           })
     const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
-    const legacy = await SessionMigration.prepareLegacy({ begun, stub })
 
     if (
       existing &&
-      legacy.mode === 'gate' &&
       !keepsCrossRequestIo(existing) &&
       attachedHands.length === 0 &&
       existing.epoch === begun.epoch &&
@@ -2613,57 +2584,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         sql: remoteSql,
         stub,
       })
-    const runtime = await (async () => {
-      if (legacy.mode === 'gate') return open()
-      let opened: AgentRuntime.AgentRuntime | undefined
-      try {
-        opened = await open()
-        await opened.pending(scope)
-        if (!(await stub.readMeta({ scope })).migrated)
-          throw new Error('migrate_one_log wrote no migration marker')
-        if (legacy.mode === 'migrate')
-          await SessionMigration.finishLegacy({ epoch: begun.epoch, stub })
-        return opened
-      } catch (error) {
-        await opened?.dispose().catch(() => undefined)
-        if (error instanceof RemoteSql.StaleLeaseError) throw error
-        if (legacy.mode === 'migrate') {
-          await stub.clearPartialGates({ epoch: begun.epoch }).catch(() => undefined)
-          await SessionMigration.finishLegacy({ epoch: begun.epoch, stub }).catch(() => undefined)
-        }
-        throw new Error(
-          `session scope ${scope} did not move its turn log onto the gate log (${legacy.mode}); its turn log is kept: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        )
-      }
-    })()
+    const runtime = await open()
 
     const drainDelivery = attachEventDelivery(ref, stub, scope)
-    if (legacy.mode !== 'gate') {
-      const unfinished = await runtime.pending(scope)
-      if (unfinished.length > 0 || ref.pendingSteers.length > 0) {
-        await driveToCompletion({
-          activeKey: key,
-          descriptor,
-          ref,
-          remoteSql,
-          requestId:
-            unfinished[0]?.report.request_id ?? ref.pendingSteers[0]?.request_id ?? 'migrate-drain',
-          runtime,
-          scope,
-          sessionId: begun.session_id,
-        }).catch(async (error: unknown) => {
-          await runtime.dispose().catch(() => undefined)
-          throw error
-        })
-        await drainDelivery.flush()
-      }
-    }
-
-    const queued =
-      legacy.mode === 'remerge'
-        ? (await stub.readMeta({ scope })).pending_turns
-        : (begun.pending_turns ?? [])
+    const queued = begun.pending_turns ?? []
     if (queued.length > 0) {
       await runQueued({
         activeKey: key,
@@ -3298,14 +3222,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     params: SessionParams,
   ): Promise<AgentRuntime.AgentRuntime> {
     const { descriptor, scope, stub } = params
-    const meta = await (async () => {
-      if (!read.has_legacy_log || read.migrated) return read
-      await resumeSession(env, params)
-      const moved = await stub.readMeta({ scope })
-      if (moved.has_legacy_log && !moved.migrated)
-        throw new Error(`session scope ${scope} has not moved its turn log onto the gate log`)
-      return moved
-    })()
+    const meta = read
     const provider =
       (meta.metadata.model_provider as Contracts.ModelProvider | undefined) ?? 'claude'
     const readDescriptor: App.SessionDescriptor = {
@@ -3559,7 +3476,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       return json({ request_id: requestId, status: 'queued' })
     }
-    if (!meta.has_gates && !meta.has_legacy_log) return json({ error: 'request not found' }, 404)
+    if (!meta.has_gates) return json({ error: 'request not found' }, 404)
     const runtime = await openReadOnlyRuntime(meta, env, params)
     let found: Awaited<ReturnType<typeof runtime.turn>>
     try {
@@ -3654,7 +3571,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
-        if (!meta.has_gates && !meta.has_legacy_log) {
+        if (!meta.has_gates) {
           page = { events: [], has_more: false, next_cursor: after }
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
@@ -3876,7 +3793,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
     }
     const meta = await stub.readMeta({ scope })
-    if (!meta.has_gates && !meta.has_legacy_log)
+    if (!meta.has_gates)
       return json({ error: 'the session has no conversation to ask about yet' }, 409)
     const runtime = await openReadOnlyRuntime(meta, env, params)
     try {
@@ -3928,8 +3845,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             ),
           )
         const meta = await stub.readMeta({ scope })
-        if (!meta.has_gates && !meta.has_legacy_log)
-          return json({ agents: [], next_after_agent_id: null })
+        if (!meta.has_gates) return json({ agents: [], next_after_agent_id: null })
         const runtime = await openReadOnlyRuntime(meta, env, params)
         try {
           return json(
@@ -3957,7 +3873,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return found ? json(found) : json({ error: 'subagent not found' }, 404)
       }
       const meta = await stub.readMeta({ scope })
-      if (!meta.has_gates && !meta.has_legacy_log)
+      if (!meta.has_gates)
         return id === undefined ? json({ agents: [] }) : json({ error: 'subagent not found' }, 404)
       const runtime = await openReadOnlyRuntime(meta, env, params)
       try {
@@ -4014,7 +3930,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
         return json({ events: matched, has_more: hasMore, next_cursor: cursor })
       }
-      if (!reusable && !meta?.has_gates && !meta?.has_legacy_log)
+      if (!reusable && !meta?.has_gates)
         return json({ events: [], has_more: false, next_cursor: after })
       const runtime = reusable ? reusable.runtime : await openReadOnlyRuntime(meta!, env, params)
       const dispose = runtime !== reusable?.runtime

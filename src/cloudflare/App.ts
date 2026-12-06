@@ -779,15 +779,11 @@ export function compose<E extends Env>(
           : { child_notices: JSON.parse(leased.notices) as Lease.ChildNotice[] }),
         epoch: leased.epoch,
         has_gates: this.hasRows('mws_gate'),
-        has_legacy_log: this.hasRows('nanocode_log'),
         has_subagent_events: this.hasRows('subagent_events'),
         kind: 'leased',
         metadata: {
           ...Lease.bound(this.metadata, request),
         },
-        marked: this.tables.has('nanocode_gatelog_migrated'),
-        migrated: this.logMigrated(request.scope),
-        migrating: this.metadata.get('migrating_to_gatelog') === '1',
         pending_turns: this.pendingTurns(request.scope),
         recorded: this.metadata.get('recorded') === '1',
         session_date: sessionDate,
@@ -865,25 +861,6 @@ export function compose<E extends Env>(
           request.request_id,
         )
       return { kind: 'cleared' }
-    }
-
-    async clearPartialGates(request: {
-      epoch: number
-    }): Promise<Lease.Stale | { kind: 'cleared' }> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      return this.ctx.storage.transactionSync(() => {
-        const epoch = Lease.current(this.metadata)
-        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-        for (const table of ['mws_gate', 'mws_root', 'mws_spill', 'mws_template']) {
-          if (this.tables.has(table)) this.ctx.storage.sql.exec(`DELETE FROM ${table}`)
-        }
-        if (this.tables.has('nanocode_gatelog_migrated')) {
-          this.ctx.storage.sql.exec('DROP TABLE nanocode_gatelog_migrated')
-          this.tables.delete('nanocode_gatelog_migrated')
-        }
-        return { kind: 'cleared' }
-      })
     }
 
     async deliverEvents(
@@ -1213,7 +1190,6 @@ export function compose<E extends Env>(
       const meta = this.describeRead({ scope: request.scope })
       if (
         !meta.has_gates ||
-        (meta.has_legacy_log && !meta.migrated) ||
         meta.session_id === undefined ||
         meta.pending_turns.some((turn) => turn.request_id === request.request_id)
       )
@@ -1231,14 +1207,11 @@ export function compose<E extends Env>(
       return {
         attached_hands: this.attachedHands(request.scope),
         has_gates: this.hasRows('mws_gate'),
-        has_legacy_log: this.hasRows('nanocode_log'),
         has_subagent_events: this.hasRows('subagent_events'),
         lease_fresh: this.isLeaseActive(),
         metadata: {
           ...Lease.bound(this.metadata, request),
         },
-        migrated: this.logMigrated(request.scope),
-        migrating: this.metadata.get('migrating_to_gatelog') === '1',
         pending_turns: this.pendingTurns(request.scope),
         recorded: this.metadata.get('recorded') === '1',
         session_date: this.metadata.get(this.dateKey(request.scope)),
@@ -1354,21 +1327,6 @@ export function compose<E extends Env>(
       return { kind: 'set' }
     }
 
-    async setMigrating(request: {
-      active: boolean
-      epoch: number
-    }): Promise<Lease.Stale | { kind: 'updated' }> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      return this.metadata.transaction(() => {
-        const epoch = Lease.current(this.metadata)
-        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-        if (request.active) this.metadata.set('migrating_to_gatelog', '1')
-        else this.metadata.delete('migrating_to_gatelog')
-        return { kind: 'updated' }
-      })
-    }
-
     async sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
@@ -1386,16 +1344,10 @@ export function compose<E extends Env>(
           for (const statement of request.statements) {
             const sql = statement[0]
             if (typeof sql !== 'string') continue
-            if (sql.includes('mws_gate_bce3756')) this.tables.add('mws_gate_bce3756')
-            if (sql.includes('mws_root_bce3756')) this.tables.add('mws_root_bce3756')
-            if (sql.includes('mws_spill_bce3756')) this.tables.add('mws_spill_bce3756')
             if (sql.includes('mws_gate')) this.tables.add('mws_gate')
             if (sql.includes('mws_root')) this.tables.add('mws_root')
             if (sql.includes('mws_spill')) this.tables.add('mws_spill')
             if (sql.includes('mws_template')) this.tables.add('mws_template')
-            if (sql.includes('nanocode_gatelog_migrated'))
-              this.tables.add('nanocode_gatelog_migrated')
-            if (sql.includes('nanocode_log')) this.tables.add('nanocode_log')
             if (sql.includes('pending_turns')) this.tables.add('pending_turns')
           }
           if (request.clear_pending_turn !== undefined && this.tables.has('pending_turns')) {
@@ -1683,20 +1635,6 @@ export function compose<E extends Env>(
           this.forgetWatcher(socket)
         }
       }
-    }
-
-    private logMigrated(scope: string): boolean {
-      if (!this.tables.has('nanocode_gatelog_migrated')) return false
-      if (!this.tables.has('nanocode_log')) return true
-      return Boolean(
-        this.ctx.storage.sql
-          .exec(
-            "SELECT NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1) OR EXISTS (SELECT 1 FROM nanocode_gatelog_migrated WHERE migrated_at = (SELECT 'log ' || max(seq) || ' ' || ?1 FROM nanocode_log WHERE scope = ?1))",
-            scope,
-          )
-          .raw()
-          .next().value?.[0],
-      )
     }
 
     private pendingSteers(scope: string): Lease.PendingSteer[] {

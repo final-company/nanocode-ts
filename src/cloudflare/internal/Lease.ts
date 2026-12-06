@@ -22,13 +22,9 @@ export type Begun =
       child_notices?: ChildNotice[] | undefined
       epoch: number
       has_gates?: boolean | undefined
-      has_legacy_log?: boolean | undefined
       has_subagent_events?: boolean | undefined
       kind: 'leased'
-      marked?: boolean | undefined
       metadata: Record<string, string>
-      migrated?: boolean | undefined
-      migrating?: boolean | undefined
       pending_turns?: PendingTurn[] | undefined
       recorded?: boolean | undefined
       session_date?: string | undefined

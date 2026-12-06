@@ -35,40 +35,6 @@ function child(args: readonly string[]): {
 const turns = (from: number, to: number) =>
   Array.from({ length: to - from + 1 }, (_, n) => 'Turn ' + (from + n) + ': go on.')
 
-test('a session without gateLog.rotate.carry reads and continues runs that carry wrote', () => {
-  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
-  try {
-    const written = child(['run', dir, '1', '12', 'default'])
-    const carried = written.runs.filter((run) => run.carried.length > 0)
-    assert.ok(carried.length >= 2, JSON.stringify(written.runs))
-    assert.ok(
-      carried.every((run) => run.carried.every((from) => from === run.run)),
-      JSON.stringify(carried),
-    )
-    assert.deepEqual(written.prompts, turns(1, 12))
-
-    const read = child(['read', dir, '0', '0', '0'])
-    assert.equal(read.unloaded, 'Journal.NotLoadedError')
-    assert.equal(read.answered, true)
-    assert.ok(read.liveTypes?.includes('live_batch'), JSON.stringify(read.liveTypes))
-    assert.ok(read.liveTypes?.includes('idle'), JSON.stringify(read.liveTypes))
-    assert.ok(read.expandedTypes?.includes('text'), JSON.stringify(read.expandedTypes))
-    assert.ok(read.expandedTypes?.includes('turn'), JSON.stringify(read.expandedTypes))
-    assert.equal(read.sawTurnMessage, false)
-
-    const continued = child(['run', dir, '13', '24', '0'])
-    assert.deepEqual(continued.prompts, turns(1, 24))
-    const after = continued.runs.slice(written.runs.length)
-    assert.ok(after.length >= 1, JSON.stringify(continued.runs))
-    assert.ok(
-      after.every((run) => run.carried.length === 0),
-      JSON.stringify(after),
-    )
-  } finally {
-    Fs.rmSync(dir, { force: true, recursive: true })
-  }
-})
-
 test('an unadopted rotated successor recovers a prompt stranded on its completed predecessor', () => {
   const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
   try {
@@ -109,7 +75,7 @@ test('a carried run opens after the World deleted the data of every run before i
   }
 })
 
-for (const carry of ['1', '0'])
+for (const carry of ['1'])
   test(`a rotated session ${carry === '1' ? 'with' : 'without'} gateLog.rotate.carry resolves, reads and continues after the World deleted every earlier run's data`, () => {
     const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-expire-'))
     try {

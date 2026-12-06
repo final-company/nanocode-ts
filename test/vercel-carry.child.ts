@@ -94,7 +94,6 @@ const harness = Harness.create({
   gateLog: {
     retainedTurns: 8,
     rotate: {
-      ...(rotateCarry === undefined ? {} : { carry: rotateCarry }),
       events: 20,
       sessions: () => agent.sessions,
     },

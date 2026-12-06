@@ -1,11 +1,8 @@
-import wasm from 'nanocode-ts/nanocode_wasm.wasm'
-import type * as Contracts from '../src/Contracts.ts'
 import * as Remote from '../src/Remote.ts'
 import * as App from '../src/cloudflare/internal/AppEntry.ts'
 import * as Forward from '../src/cloudflare/Forward.ts'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
-import * as SessionMigration from '../src/cloudflare/internal/SessionMigration.ts'
 
 type Env = App.Env & {
   ACCESS_TOKEN: string
@@ -680,32 +677,6 @@ export default {
     if (url.pathname === '/test/inspect') {
       const name = url.searchParams.get('session') ?? ''
       return Response.json(await stubFor(env, name).testInspect())
-    }
-
-    if (url.pathname === '/test/seed-legacy' && request.method === 'POST') {
-      const body = (await request.json()) as { session: string; statements: string[] }
-      const stub = stubFor(env, body.session)
-      const begun = await stub.begin({ scope: 'owner' })
-      if (begun.kind !== 'leased') return Response.json({ error: 'busy' }, 500)
-      const sql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
-      sql.commitNext({
-        bind: {
-          authority: JSON.stringify({ account_id: 'acct', session_name: body.session }),
-          'claude_orchestration:owner': 'direct',
-          'codex_orchestration:owner': 'code_mode',
-          'executor:owner': '',
-          'model:owner': 'claude-haiku-5-5',
-          'model_provider:owner': 'claude',
-        },
-        session_id: begun.session_id,
-      })
-      await sql.transaction(
-        'log',
-        'legacy_fixture',
-        body.statements.map((statement) => [statement]),
-        'write',
-      )
-      return Response.json({ ok: true, session_id: begun.session_id })
     }
 
     if (url.pathname === '/test/child-inspect') {

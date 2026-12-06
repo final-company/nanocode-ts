@@ -29,7 +29,7 @@ export class SessionPool extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     ctx.storage.sql.exec(
-      'CREATE TABLE IF NOT EXISTS bindings (key TEXT PRIMARY KEY, id TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS legacy (id TEXT PRIMARY KEY) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS ready (id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS sealed (at INTEGER NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS bindings (key TEXT PRIMARY KEY, id TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS ready (id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS sealed (at INTEGER NOT NULL)',
     )
   }
 
@@ -102,10 +102,9 @@ export class SessionPool extends DurableObject<Env> {
     return this.claim(key).id
   }
 
-  async seal(ids: readonly string[]): Promise<number> {
+  async seal(_ids: readonly string[] = []): Promise<number> {
     const sql = this.ctx.storage.sql
     this.ctx.storage.transactionSync(() => {
-      for (const id of ids) sql.exec('INSERT OR IGNORE INTO legacy (id) VALUES (?)', id)
       if (!this.sealed()) sql.exec('INSERT INTO sealed (at) VALUES (?)', Date.now())
     })
 
@@ -149,8 +148,6 @@ export class SessionPool extends DurableObject<Env> {
     const named = this.env.SESSIONS.idFromName(key).toString()
     const claim = ((): Claim => {
       if (!this.sealed()) return { id: named, kind: 'named' }
-      if (sql.exec('SELECT 1 FROM legacy WHERE id = ?', named).toArray().length)
-        return { id: named, kind: 'named' }
       const ready = sql
         .exec<{ at: number; id: string }>('SELECT id, at FROM ready ORDER BY at LIMIT 1')
         .toArray()[0]

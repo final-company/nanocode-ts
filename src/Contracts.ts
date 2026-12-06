@@ -608,10 +608,7 @@ export type HostOptions = {
   engine?: EngineFactory
   gate_shard?: GateShardHost
   log_at_risk?: number
-  log_migrate_unfinished?: boolean
-  log_migrated?: boolean
   log_model_boundaries?: boolean
-  log_requeue?(turns: QueuedTurn[]): Statement[]
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number

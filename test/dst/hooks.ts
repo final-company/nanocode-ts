@@ -139,7 +139,7 @@ export async function instantiate(_wasm, sql, options = {}) {
     activeReads: 0,
     memoryBytes: runtimeRegistry.faults.baseMemoryBytes,
     reusable: true,
-    readOnly: Boolean(options.log_migrated),
+    readOnly: options.blobs === undefined && options.gate_shard === undefined,
     sessionId: '',
     scope: 'owner',
   }
