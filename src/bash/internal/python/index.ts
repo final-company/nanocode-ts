@@ -13,6 +13,7 @@ import * as Gemmi from './gemmi.ts'
 import * as Lxml from './lxml.ts'
 import * as Pydantic from './pydantic.ts'
 import * as Pytest from './pytest.ts'
+import * as Rdkit from './rdkit.ts'
 import * as ScipyCore from './scipy-core.ts'
 import * as ScipyNum from './scipy-num.ts'
 import * as ScipyStats from './scipy-stats.ts'
@@ -63,6 +64,14 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     version: '1.85',
   },
   {
+    aliases: ['rdkit-pypi'],
+    files: Rdkit.files,
+    name: 'rdkit',
+    summary:
+      'Embedded pure-Python rdkit.Chem V2000 MOL parser, SMARTS matcher, and rdMolTransforms',
+    version: '2024.09.1',
+  },
+  {
     files: Shapely.files,
     name: 'shapely',
     summary: 'Embedded 2D computational geometry (Point, LineString, Polygon, STRtree)',
@@ -82,7 +91,16 @@ export const embeddedPackages: readonly EmbeddedPackage[] = [
     version: '2.10.6',
   },
   {
-    aliases: ['orjson', 'psutil', 'rtree', 'statsmodels'],
+    aliases: [
+      'orjson',
+      'psutil',
+      'rtree',
+      'statsmodels',
+      'pytest-asyncio',
+      'pytest-subtests',
+      'pytest-timeout',
+      'pytest-xdist',
+    ],
     files: Extra.files,
     name: 'pypdfium2',
     summary: 'Embedded pypdfium2, psutil, rtree and statsmodels.stats.multitest shims',

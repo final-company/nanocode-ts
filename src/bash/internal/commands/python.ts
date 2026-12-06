@@ -943,12 +943,23 @@ async function executeRust(
   return 127
 }
 
-const stdlibShims = new Set(['ctypes', 'grp', 'mmap', 'pwd', 'resource', 'ssl'])
+const stdlibShims = new Set([
+  'ctypes',
+  'curses',
+  'fcntl',
+  'grp',
+  'mmap',
+  'pwd',
+  'resource',
+  'ssl',
+  'termios',
+  'tty',
+])
 
 function needsStdlibUnlock(ran: RustPython.Ran): boolean {
   if (ran.kind === 'needs') return ran.missing.some((m) => stdlibShims.has(m.module.split('.')[0]!))
   if (ran.kind === 'exited' && ran.status !== 0) {
-    const err = decode(ran.stderr)
+    const err = decode(ran.stderr) + '\n' + decode(ran.stdout)
     for (const name of stdlibShims) {
       if (err.includes("No module named '" + name + "'")) return true
     }

@@ -175,4 +175,106 @@ cd /app && pytest --junitxml=/tmp/suite.xml tsuite ; echo EXIT=$? ; cat /tmp/sui
     assert.match(result.stdout, /name="test_async_ok"/)
     assert.match(result.stdout, /name="test_doctest_ns"/)
   })
+
+  test('rdkit shim parses V2000 MOL, matches SMARTS, and computes 3D dihedrals', async () => {
+    assert.ok(PythonWheels.defaultProvidedPackages.has('rdkit'))
+    const shell = await makeShell()
+    const result = await shell.exec(`python3 - << 'PY'
+from rdkit import Chem
+from rdkit.Chem import rdMolTransforms
+
+molblock = """test
+  test
+
+  4  3  0  0  0  0  0  0  0  0999 V2000
+    1.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    0.0000    0.0000 S   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    1.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    1.0000    1.0000 N   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  1  0
+  2  3  1  0
+  3  4  1  0
+M  END
+"""
+mol = Chem.MolFromMolBlock(molblock)
+assert mol is not None and mol.GetNumAtoms() == 4
+matches = mol.GetSubstructMatches(Chem.MolFromSmarts("C-[#16]-C-N"))
+assert matches == ((0, 1, 2, 3),)
+conf = mol.GetConformer()
+assert abs(rdMolTransforms.GetBondLength(conf, 0, 1) - 1.0) < 1e-6
+assert abs(rdMolTransforms.GetAngleDeg(conf, 0, 1, 2) - 90.0) < 1e-6
+assert abs(abs(rdMolTransforms.GetDihedralDeg(conf, 0, 1, 2, 3)) - 90.0) < 1e-6
+print("RDKIT_OK")
+PY`)
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.match(result.stdout, /RDKIT_OK/)
+  })
+
+  test('stdlib shims unlock termios, tty, curses, fcntl and expose cryptography EC/x509 and pydantic.v1', async () => {
+    const shell = await makeShell()
+    const result = await shell.exec(`python3 - << 'PY'
+import termios, tty, curses, fcntl, pytest_asyncio
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+import pydantic.v1 as pv1
+
+attrs = termios.tcgetattr(0)
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+fcntl.flock(0, fcntl.LOCK_EX)
+key = ec.generate_private_key(ec.SECP256R1())
+name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+cert = (
+    x509.CertificateBuilder()
+    .subject_name(name)
+    .issuer_name(name)
+    .public_key(key.public_key())
+    .serial_number(x509.random_serial_number())
+    .sign(key, hashes.SHA256())
+)
+assert b"BEGIN CERTIFICATE" in cert.public_bytes(serialization.Encoding.PEM)
+assert hasattr(pv1, "BaseModel")
+print("SHIMS_W4_OK")
+PY`)
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.match(result.stdout, /SHIMS_W4_OK/)
+  })
+
+  test('pytest supports relative imports, control-char param IDs, _Call safety, anyio, subtests, MonkeyPatch, and py.path tmpdir', async () => {
+    const shell = await makeShell()
+    const result = await shell.exec(`mkdir -p /app/pkg && cat > /app/pkg/__init__.py << 'PY'
+PY
+cat > /app/pkg/helpers.py << 'PY'
+VALUE = 42
+PY
+cat > /app/pkg/test_w4.py << 'PY'
+from unittest.mock import call
+import pytest
+from .helpers import VALUE
+
+pytest.register_assert_rewrite("pkg.helpers")
+
+@pytest.mark.parametrize("seq,exc", [("\x1b[A", ValueError)])
+def test_ids(seq, exc):
+    assert VALUE == 42 and issubclass(exc, Exception)
+
+def test_tmpdir_and_subtests(tmpdir, subtests, monkeypatch):
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    f = tmpdir.join("a.txt")
+    f.write("hi")
+    assert len(tmpdir.listdir()) == 1 and f.read() == "hi"
+    with subtests.test(i=1):
+        assert True
+
+@pytest.mark.anyio
+async def test_anyio_suffix():
+    assert True
+PY
+cd /app && pytest -n auto --timeout=10 --junitxml=/tmp/w4.xml pkg/test_w4.py && cat /tmp/w4.xml`)
+    assert.equal(result.exitCode, 0, result.stderr + result.stdout)
+    assert.match(result.stdout, /3 passed, 0 failed, 0 skipped/)
+    assert.ok(result.stdout.includes('test_ids[\\x1b[A-ValueError]'), result.stdout)
+    assert.ok(result.stdout.includes('test_anyio_suffix[asyncio]'), result.stdout)
+  })
 })
