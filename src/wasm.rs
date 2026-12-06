@@ -432,8 +432,6 @@ struct Configuration {
     #[serde(default)]
     stream_tool_input: bool,
     #[serde(default)]
-    headless: bool,
-    #[serde(default)]
     log_query: bool,
     #[serde(default)]
     auto_compact_window_tokens: Option<u64>,
