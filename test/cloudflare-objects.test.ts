@@ -128,6 +128,37 @@ async function configure(dir: string, extra: Record<string, string> = {}): Promi
   return file
 }
 
+async function configureCompact(dir: string): Promise<string> {
+  const modules = await bundle(dir, 'cloudflare-objects-compact.worker.ts', 'compact')
+  const storage = Path.join(dir, 'storage')
+  Fs.mkdirSync(storage, { recursive: true })
+  const file = Path.join(dir, 'compact.capnp')
+  Fs.writeFileSync(
+    file,
+    [
+      'using Workerd = import "/workerd/workerd.capnp";',
+      'const config :Workerd.Config = (',
+      '  services = [',
+      '    (name = "main", worker = .main),',
+      '    (name = "storage", disk = (path = ' + JSON.stringify(storage) + ', writable = true)),',
+      '  ],',
+      '  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],',
+      ');',
+      'const main :Workerd.Worker = (',
+      '  modules = [' + modules.join(', ') + '],',
+      '  compatibilityDate = "2026-10-16",',
+      '  bindings = [(name = "COMPACT", durableObjectNamespace = "CompactSession")],',
+      '  durableObjectNamespaces = [',
+      '    (className = "CompactSession", uniqueKey = "nc-objects-test-compact", enableSql = true),',
+      '  ],',
+      '  durableObjectStorage = (localDisk = "storage"),',
+      ');',
+      '',
+    ].join('\n'),
+  )
+  return file
+}
+
 type Running = { base: string; log: () => string; proc: ChildProcess }
 
 async function launch(dir: string, file: string): Promise<Running> {
@@ -294,6 +325,48 @@ describe('Cloudflare session objects in their own script', () => {
     } finally {
       await stop(worker)
       Fs.rmSync(killDir, { force: true, recursive: true })
+    }
+  })
+})
+
+describe('A Claude session on Durable Object SQLite', () => {
+  test('A manual compact hands later turns to the full runtime, also after a restart', async () => {
+    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-compact-'))
+    const file = await configureCompact(dir)
+    const run = async (worker: Running, steps: unknown[]) => {
+      const response = await fetch(worker.base, { body: JSON.stringify(steps), method: 'POST' })
+      const text = await response.text()
+      Assert.equal(response.status, 200, text + '\n' + worker.log())
+      return JSON.parse(text) as { bodies: string[][]; compacted: unknown[] }
+    }
+    let worker = await launch(dir, file)
+    try {
+      const first = await run(worker, [
+        { prompt: 'prompt-zero', request_id: 't-0' },
+        { prompt: 'prompt-one', request_id: 't-1' },
+        { compact: true },
+        { prompt: 'prompt-two', request_id: 't-2' },
+      ])
+      Assert.deepEqual(first.compacted, [{ compacted: true }])
+      const afterCompact = first.bodies[3]!
+      Assert.ok(afterCompact.length > 0)
+      for (const body of afterCompact) {
+        Assert.ok(body.includes('compact-summary'), 'the turn after compact sends the summary')
+        Assert.ok(!body.includes('prompt-zero'), 'the turn after compact drops compacted turns')
+      }
+      await stop(worker)
+      worker = await launch(dir, file)
+      const resumed = (await run(worker, [{ prompt: 'prompt-three', request_id: 't-3' }]))
+        .bodies[0]!
+      Assert.ok(resumed.length > 0)
+      for (const body of resumed) {
+        Assert.ok(body.includes('compact-summary'), 'the resumed turn sends the summary')
+        Assert.ok(body.includes('prompt-two'), 'the resumed turn sends the turn after compact')
+        Assert.ok(!body.includes('prompt-zero'), 'the resumed turn drops compacted turns')
+      }
+    } finally {
+      await stop(worker)
+      Fs.rmSync(dir, { force: true, recursive: true })
     }
   })
 })
