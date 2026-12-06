@@ -1,4 +1,4 @@
-import type * as Sqlite from '../../Sqlite.ts'
+import * as Sqlite from '../../Sqlite.ts'
 import { decode, encode, parentOf } from '../Fs.ts'
 import { CommandError, type CommandContext, type CommandHandler } from '../Shell.ts'
 import { mkdirs } from './files.ts'
@@ -31,95 +31,18 @@ type State = {
   onceFile: string | undefined
   outputFile: string | undefined
   quit: boolean
+  readonly: boolean
   rowSep: string
-}
-
-type SqlJsModule = {
-  Database: new (data?: Uint8Array) => {
-    close(): void
-    exec(sql: string): { columns: string[]; values: Sqlite.Value[][] }[]
-    export(): Uint8Array
-    run(sql: string, params?: readonly Sqlite.Value[]): void
-  }
-}
-
-type SqlJsInit = (config?: {
-  instantiateWasm?: (
-    imports: WebAssembly.Imports,
-    receiveInstance: (instance: WebAssembly.Instance, module?: WebAssembly.Module) => void,
-  ) => WebAssembly.Exports
-  locateFile?: (file: string) => string
-}) => Promise<SqlJsModule>
-
-let defaultDriver: Promise<Sqlite.Driver> | undefined
-const moduleDrivers = new WeakMap<WebAssembly.Module, Promise<Sqlite.Driver>>()
-
-function wrapSqlJs(sql: SqlJsModule): Sqlite.Driver {
-  return {
-    open(data?: Uint8Array): Sqlite.Database {
-      const db = new sql.Database(data)
-      return {
-        close: () => db.close(),
-        exec: (query) => db.exec(query),
-        export: () => db.export(),
-        run: (query, params) => db.run(query, params),
-      }
-    },
-  }
-}
-
-async function initSqlJsWithModule(module: WebAssembly.Module): Promise<Sqlite.Driver> {
-  const existing = moduleDrivers.get(module)
-  if (existing) return existing
-  const loaded = (async () => {
-    const scope = globalThis as { location?: { href: string } }
-    if (!scope.location) scope.location = { href: 'https://localhost/' }
-    // @ts-expect-error sql.js ships no declarations for the browser subpath
-    const mod = (await import('sql.js/dist/sql-wasm-browser.js')) as
-      | { default?: SqlJsInit }
-      | SqlJsInit
-    const init = typeof mod === 'function' ? mod : mod.default
-    if (typeof init !== 'function') throw new CommandError('sqlite3: failed to load sql.js', 1)
-    const sql = await init({
-      instantiateWasm(imports, receiveInstance) {
-        void WebAssembly.instantiate(module, imports).then((instance) => {
-          receiveInstance(instance, module)
-        })
-        return {}
-      },
-      locateFile: () => 'sql-wasm.wasm',
-    })
-    return wrapSqlJs(sql)
-  })().catch((error: unknown) => {
-    moduleDrivers.delete(module)
-    throw error
-  })
-  moduleDrivers.set(module, loaded)
-  return loaded
 }
 
 async function resolveDriver(options: Sqlite.Options | undefined): Promise<Sqlite.Driver> {
   if (options?.unavailable) throw new CommandError(options.unavailable, 1)
-  if (options?.driver)
-    return typeof options.driver === 'function' ? options.driver() : options.driver
-  if (options?.module) {
-    const mod = typeof options.module === 'function' ? await options.module() : options.module
-    return initSqlJsWithModule(mod)
+  try {
+    return await Sqlite.loadDriver(options)
+  } catch (error) {
+    if (error instanceof CommandError) throw error
+    throw new CommandError(error instanceof Error ? error.message : String(error), 1)
   }
-  defaultDriver ??= (async () => {
-    const scope = globalThis as { location?: { href: string } }
-    if (!scope.location) scope.location = { href: 'https://localhost/' }
-    const specifier = 'sql.js'
-    const mod = (await import(specifier)) as { default?: SqlJsInit } | SqlJsInit
-    const init = typeof mod === 'function' ? mod : mod.default
-    if (typeof init !== 'function') throw new CommandError('sqlite3: failed to load sql.js', 1)
-    const sql = await init()
-    return wrapSqlJs(sql)
-  })().catch((error: unknown) => {
-    defaultDriver = undefined
-    throw error
-  })
-  return defaultDriver
 }
 
 function formatCell(value: Sqlite.Value, nullValue: string): string {
@@ -172,10 +95,11 @@ function formatResults(results: readonly Sqlite.QueryResult[], state: State): st
         break
       }
       case 'csv': {
-        const sep = state.colSep === '|' ? ',' : state.colSep
-        if (state.headers) out += cols.map((c) => csvField(c, sep)).join(sep) + '\r\n'
+        const sep = state.colSep
+        const nl = state.rowSep
+        if (state.headers) out += cols.map((c) => csvField(c, sep)).join(sep) + nl
         for (const row of rows)
-          out += row.map((v) => csvField(formatCell(v, state.nullValue), sep)).join(sep) + '\r\n'
+          out += row.map((v) => csvField(formatCell(v, state.nullValue), sep)).join(sep) + nl
         break
       }
       case 'json': {
@@ -410,9 +334,16 @@ async function runDotCommand(ctx: CommandContext, state: State, line: string): P
       next === 'insert'
     ) {
       state.mode = next
-      if (next === 'csv') state.colSep = ','
-      else if (next === 'list') state.colSep = '|'
-      else if (next === 'tabs') state.colSep = '\t'
+      if (next === 'csv') {
+        state.colSep = ','
+        state.rowSep = '\r\n'
+      } else if (next === 'list') {
+        state.colSep = '|'
+        state.rowSep = '\n'
+      } else if (next === 'tabs') {
+        state.colSep = '\t'
+        state.rowSep = '\n'
+      }
       if (next === 'insert' && args[2]) state.insertTable = args[2]
       if (next === 'column' || next === 'table' || next === 'markdown') state.headers = true
     } else
@@ -479,7 +410,7 @@ async function runDotCommand(ctx: CommandContext, state: State, line: string): P
     return 0
   }
   if (cmd === '.schema') {
-    const pattern = args[1]
+    const pattern = args[1] === '--indent' ? args[2] : args[1]
     const sql = pattern
       ? 'SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name LIKE ' +
         sqlLiteral(pattern) +
@@ -503,7 +434,7 @@ async function runDotCommand(ctx: CommandContext, state: State, line: string): P
     return 0
   }
   if (cmd === '.databases') {
-    await emit(ctx, state, 'main: ' + (state.dbPath ?? '') + ' r/w\n')
+    await emit(ctx, state, 'main: ' + (state.dbPath ?? '') + (state.readonly ? ' r/o\n' : ' r/w\n'))
     return 0
   }
   if (cmd === '.dump') {
@@ -535,10 +466,11 @@ async function runDotCommand(ctx: CommandContext, state: State, line: string): P
       .replace(/\r\n/g, '\n')
       .split('\n')
       .filter((l, idx, arr) => l !== '' || idx < arr.length - 1)
+    let startIdx = skip
+    if (startIdx >= lines.length) return 0
     const existing = state.db.exec(
       "SELECT name FROM sqlite_master WHERE type='table' AND name=" + sqlLiteral(table),
     )
-    let startIdx = skip
     let colCount: number
     if (!existing[0]?.values.length) {
       const header = parseCsvLine(lines[startIdx++] ?? '', sep)
@@ -605,9 +537,13 @@ async function runDotCommand(ctx: CommandContext, state: State, line: string): P
   return 1
 }
 
+function stripLeadingComments(sql: string): string {
+  return sql.replace(/^\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/\s*)*/g, '')
+}
+
 function isWriteSql(sql: string): boolean {
-  return /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|REINDEX|ATTACH|DETACH|PRAGMA\s+\w+\s*=)/i.test(
-    sql.replace(/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/g, ''),
+  return /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|REINDEX|ATTACH|DETACH|PRAGMA\s+\w+\s*=|WITH\b[\s\S]*?\b(?:INSERT|UPDATE|DELETE|REPLACE)\b)/i.test(
+    stripLeadingComments(sql),
   )
 }
 
@@ -642,7 +578,13 @@ function splitScript(input: string): { kind: 'dot' | 'sql'; text: string }[] {
       } else i++
       continue
     }
-    if (!inSingle && !inDouble && atLineStart && buf.trim() === '' && ch === '.') {
+    if (
+      !inSingle &&
+      !inDouble &&
+      atLineStart &&
+      stripLeadingComments(buf).trim() === '' &&
+      ch === '.'
+    ) {
       let end = input.indexOf('\n', i)
       if (end < 0) end = input.length
       items.push({ kind: 'dot', text: input.slice(i, end).trim() })
@@ -696,7 +638,7 @@ function splitScript(input: string): { kind: 'dot' | 'sql'; text: string }[] {
         else triggerDepth = 1
       }
       if (triggerDepth === 0) {
-        if (buf.trim()) items.push({ kind: 'sql', text: buf.trim() })
+        if (stripLeadingComments(buf).trim()) items.push({ kind: 'sql', text: buf.trim() })
         buf = ''
       }
       i++
@@ -704,10 +646,11 @@ function splitScript(input: string): { kind: 'dot' | 'sql'; text: string }[] {
       continue
     }
     buf += ch
-    atLineStart = ch === '\n'
+    if (ch === '\n') atLineStart = true
+    else if (ch !== ' ' && ch !== '\t' && ch !== '\r') atLineStart = false
     i++
   }
-  if (buf.trim()) items.push({ kind: 'sql', text: buf.trim() })
+  if (stripLeadingComments(buf).trim()) items.push({ kind: 'sql', text: buf.trim() })
   return items
 }
 
@@ -753,8 +696,24 @@ export function sqliteCommands(options?: Sqlite.Options): Record<string, Command
     const positional: string[] = []
 
     for (let i = 0; i < ctx.args.length; i++) {
-      const arg = ctx.args[i]!
-      if (arg === '-version' || arg === '--version') {
+      const rawArg = ctx.args[i]!
+      if (rawArg === '--') {
+        positional.push(...ctx.args.slice(i + 1))
+        break
+      }
+      if (!rawArg.startsWith('-') || rawArg === '-') {
+        positional.push(rawArg)
+        continue
+      }
+
+      const eqIdx = rawArg.indexOf('=')
+      const flagPart = eqIdx >= 0 ? rawArg.slice(0, eqIdx) : rawArg
+      const inlineVal = eqIdx >= 0 ? rawArg.slice(eqIdx + 1) : undefined
+      const arg = flagPart.startsWith('--') ? flagPart.slice(1) : flagPart
+      const nextVal = (fallback: string): string =>
+        inlineVal !== undefined ? inlineVal : (ctx.args[++i] ?? fallback)
+
+      if (arg === '-version') {
         const driver = await resolveDriver(options)
         const db = driver.open()
         const ver = String(db.exec('SELECT sqlite_version()')[0]?.values[0]?.[0] ?? '3.0.0')
@@ -762,7 +721,7 @@ export function sqliteCommands(options?: Sqlite.Options): Record<string, Command
         ctx.stdout.write(ver + '\n')
         return 0
       }
-      if (arg === '-help' || arg === '--help') {
+      if (arg === '-help') {
         ctx.stdout.write('Usage: sqlite3 [OPTIONS] FILENAME [SQL]\n')
         return 0
       }
@@ -773,9 +732,11 @@ export function sqliteCommands(options?: Sqlite.Options): Record<string, Command
       else if (arg === '-list') {
         mode = 'list'
         colSep = '|'
+        rowSep = '\n'
       } else if (arg === '-csv') {
         mode = 'csv'
         colSep = ','
+        rowSep = '\r\n'
       } else if (arg === '-json') mode = 'json'
       else if (arg === '-column') {
         mode = 'column'
@@ -790,21 +751,18 @@ export function sqliteCommands(options?: Sqlite.Options): Record<string, Command
       else if (arg === '-tabs') {
         mode = 'tabs'
         colSep = '\t'
+        rowSep = '\n'
       } else if (arg === '-quote') mode = 'quote'
       else if (arg === '-html') mode = 'html'
       else if (arg === '-bail') bail = true
       else if (arg === '-echo') echo = true
       else if (arg === '-readonly') readonly = true
-      else if (arg === '-separator') colSep = unescapeSep(ctx.args[++i] ?? '|')
-      else if (arg === '-newline') rowSep = unescapeSep(ctx.args[++i] ?? '\n')
-      else if (arg === '-nullvalue') nullValue = ctx.args[++i] ?? ''
-      else if (arg === '-cmd') cmds.push(ctx.args[++i] ?? '')
-      else if (arg === '-init') initFile = ctx.args[++i]
-      else if (arg === '--') {
-        positional.push(...ctx.args.slice(i + 1))
-        break
-      } else if (arg.startsWith('-')) throw new CommandError('unknown option: ' + arg, 1)
-      else positional.push(arg)
+      else if (arg === '-separator') colSep = unescapeSep(nextVal('|'))
+      else if (arg === '-newline') rowSep = unescapeSep(nextVal('\n'))
+      else if (arg === '-nullvalue') nullValue = nextVal('')
+      else if (arg === '-cmd') cmds.push(nextVal(''))
+      else if (arg === '-init') initFile = nextVal('')
+      else throw new CommandError('unknown option: ' + rawArg, 1)
     }
 
     const dbArg = positional[0]
@@ -827,6 +785,8 @@ export function sqliteCommands(options?: Sqlite.Options): Record<string, Command
 
     const driver = await resolveDriver(options)
     const db = driver.open(initialBytes)
+    if (readonly) db.run('PRAGMA query_only = ON')
+
     const state: State = {
       bail,
       colSep,
@@ -841,6 +801,7 @@ export function sqliteCommands(options?: Sqlite.Options): Record<string, Command
       onceFile: undefined,
       outputFile: undefined,
       quit: false,
+      readonly,
       rowSep,
     }
 

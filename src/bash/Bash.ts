@@ -6,6 +6,7 @@ import type * as GitHub from './GitHub.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
 import type * as Python from './Python.ts'
 import type * as Sqlite from './Sqlite.ts'
+import type * as VirtualNet from './VirtualNet.ts'
 import type * as Wasm from './Wasm.ts'
 import { decode, display, encode, parentOf, useCodec, type Codec } from './internal/Fs.ts'
 import * as Psh from './internal/Psh.ts'
@@ -167,10 +168,13 @@ export async function create(options: create.Options = {}): Promise<Bash> {
   const cwd = FileSystem.resolvePath('/', options.cwd ?? '/home/user')
   const machine = options.machine && new Set(options.machine.commands)
   const rawFetch = options.fetch
-  const safeFetch: typeof fetch | undefined = rawFetch
+  const baseFetch: typeof fetch | undefined = rawFetch
     ? (input, init) =>
         rawFetch === globalThis.fetch ? globalThis.fetch(input, init) : rawFetch(input, init)
     : undefined
+  const safeFetch: typeof fetch | undefined = options.virtualNet
+    ? options.virtualNet.wrapFetch(baseFetch)
+    : baseFetch
   const env = machine
     ? { ...options.env }
     : {
@@ -727,6 +731,7 @@ export declare namespace create {
     psh?: WebAssembly.Module | Promise<WebAssembly.Module>
     python?: Python.Options
     sqlite?: Sqlite.Options
+    virtualNet?: VirtualNet.VirtualNet
     wasm?: Wasm.Options
     webassembly?: boolean
   }

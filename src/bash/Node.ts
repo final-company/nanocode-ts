@@ -2,7 +2,11 @@ import * as Browser from './Browser.ts'
 import type * as Command from './Command.ts'
 import * as FileSystem from './FileSystem.ts'
 import * as Js from './Js.ts'
+import * as Sqlite from './Sqlite.ts'
+import type * as VirtualNet from './VirtualNet.ts'
 import * as BunRuntime from './internal/Bun.ts'
+import * as JsTestRunner from './internal/JsTestRunner.ts'
+import * as JsToolchain from './internal/JsToolchain.ts'
 import { decode, encode } from './internal/Fs.ts'
 import * as Inflate from './internal/Inflate.ts'
 import {
@@ -14,8 +18,12 @@ import {
 } from './internal/NodeCrypto.ts'
 
 export type Options = {
+  extraGlobals?: Record<string, unknown> | undefined
   fetch?: typeof fetch | undefined
   playwright?: boolean | undefined
+  sqlite?: Sqlite.Driver | undefined
+  testApi?: JsTestRunner.TestApi | undefined
+  virtualNet?: VirtualNet.VirtualNet | undefined
 }
 
 class ExitSignal extends Error {
@@ -494,10 +502,45 @@ function resolvePackageEntry(
           if (backing.read(hit)) return hit
         } else if (typeof exportsField === 'object') {
           const rec = exportsField as Record<string, unknown>
-          const mapped = pick(rec[target]) ?? (!subpath ? pick(rec) : undefined)
+          let mapped = pick(rec[target]) ?? (!subpath ? pick(rec) : undefined)
+          if (!mapped && subpath) {
+            for (const [pattern, val] of Object.entries(rec)) {
+              const star = pattern.indexOf('*')
+              if (star < 0) continue
+              const prefix = pattern.slice(0, star)
+              const suffix = pattern.slice(star + 1)
+              if (
+                target.startsWith(prefix) &&
+                target.endsWith(suffix) &&
+                target.length >= prefix.length + suffix.length
+              ) {
+                const matched = target.slice(
+                  prefix.length,
+                  suffix.length ? target.length - suffix.length : undefined,
+                )
+                const candidate = pick(val)
+                if (candidate) {
+                  mapped = candidate.replaceAll('*', matched)
+                  break
+                }
+              }
+            }
+          }
           if (mapped) {
             const hit = resolvePath(pkgDir, mapped)
-            if (backing.read(hit)) return hit
+            for (const cand of [
+              hit,
+              hit + '.mjs',
+              hit + '.js',
+              hit + '.cjs',
+              hit + '.ts',
+              hit + '.tsx',
+              hit + '/index.mjs',
+              hit + '/index.js',
+              hit + '/index.ts',
+            ]) {
+              if (backing.read(cand)) return cand
+            }
           }
         }
       }
@@ -553,8 +596,17 @@ function resolveFileSpecifier(
     const resolved = specifier.startsWith('/')
       ? normalizePath(specifier)
       : resolvePath(fromDir, specifier)
+    const tsAlts: string[] = []
+    if (resolved.endsWith('.js'))
+      tsAlts.push(resolved.slice(0, -3) + '.ts', resolved.slice(0, -3) + '.tsx')
+    else if (resolved.endsWith('.mjs'))
+      tsAlts.push(resolved.slice(0, -4) + '.mts', resolved.slice(0, -4) + '.ts')
+    else if (resolved.endsWith('.cjs'))
+      tsAlts.push(resolved.slice(0, -4) + '.cts', resolved.slice(0, -4) + '.ts')
+    else if (resolved.endsWith('.jsx')) tsAlts.push(resolved.slice(0, -4) + '.tsx')
     for (const cand of [
       resolved,
+      ...tsAlts,
       resolved + '.ts',
       resolved + '.tsx',
       resolved + '.mts',
@@ -598,6 +650,8 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   let printResult = false
   let syntaxOnly = false
   let testMode = false
+  let testReporter = ''
+  let testReporterDest = ''
   const preload: string[] = []
   let scriptPath: string | undefined
   let scriptArgs: string[] = []
@@ -617,6 +671,15 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       testMode = true
       continue
     }
+    if (arg === '--test-reporter' || arg.startsWith('--test-reporter=')) {
+      testReporter = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : (args[++i] ?? '')
+      continue
+    }
+    if (arg === '--test-reporter-destination' || arg.startsWith('--test-reporter-destination=')) {
+      testReporterDest = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : (args[++i] ?? '')
+      continue
+    }
+    if (arg === '--experimental-transform-types' || arg === '--experimental-strip-types') continue
     if (arg === '-r' || arg === '--require') {
       if (args[i + 1]) preload.push(args[++i]!)
       continue
@@ -665,10 +728,14 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
   let nextPort = 18080
 
   const rawBaseFetch = options.fetch ?? ctx.fetch
-  const baseFetch: typeof fetch = (input, init) =>
+  const innerBaseFetch: typeof fetch = (input, init) =>
     !rawBaseFetch || rawBaseFetch === globalThis.fetch
       ? globalThis.fetch(input, init)
       : rawBaseFetch(input, init)
+  const baseFetch: typeof fetch = options.virtualNet
+    ? options.virtualNet.wrapFetch(innerBaseFetch)
+    : innerBaseFetch
+  const registeredVirtualHandles: Array<{ close(): void }> = []
 
   const routedFetch: typeof fetch = async (input, init) => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -1280,14 +1347,98 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
                 : cb
           host = h
           port = p === 0 ? nextPort++ : p
-          virtualServers.set(port, {
-            handler: (req, res) => {
-              emitter.emit('request', req, res)
-              if (handler) return handler(req, res)
-              return undefined
-            },
-            host,
-          })
+          const dispatchNodeHandler: VirtualHandler = (req, res) => {
+            emitter.emit('request', req, res)
+            if (handler) return handler(req, res)
+            return undefined
+          }
+          virtualServers.set(port, { handler: dispatchNodeHandler, host })
+          if (options.virtualNet) {
+            const handle = options.virtualNet.listen({
+              handler: async (vreq) => {
+                const req = Object.assign(new EventEmitter(), {
+                  headers: vreq.headers,
+                  httpVersion: '1.1',
+                  method: vreq.method,
+                  url: vreq.path,
+                })
+                const resHeaders = new Map<string, string>()
+                const chunks: Uint8Array[] = []
+                let statusCode = 200
+                let statusMessage = 'OK'
+                let ended = false
+                let resolveRes!: () => void
+                const done = new Promise<void>((resolve) => {
+                  resolveRes = resolve
+                })
+                const resEmitter = new EventEmitter()
+                const res = Object.assign(resEmitter, {
+                  end(chunk?: string | Uint8Array) {
+                    if (chunk !== undefined)
+                      chunks.push(typeof chunk === 'string' ? encode(chunk) : new Uint8Array(chunk))
+                    if (!ended) {
+                      ended = true
+                      resEmitter.emit('finish')
+                      resolveRes()
+                    }
+                  },
+                  getHeader: (name: string) => resHeaders.get(name.toLowerCase()),
+                  getHeaders: () => Object.fromEntries(resHeaders),
+                  removeHeader: (name: string) => resHeaders.delete(name.toLowerCase()),
+                  setHeader: (name: string, value: unknown) =>
+                    resHeaders.set(
+                      name.toLowerCase(),
+                      Array.isArray(value) ? value.join(', ') : String(value),
+                    ),
+                  get statusCode() {
+                    return statusCode
+                  },
+                  set statusCode(code: number) {
+                    statusCode = Number(code) || 200
+                  },
+                  get statusMessage() {
+                    return statusMessage
+                  },
+                  set statusMessage(msg: string) {
+                    statusMessage = String(msg)
+                  },
+                  write(chunk: string | Uint8Array) {
+                    chunks.push(typeof chunk === 'string' ? encode(chunk) : new Uint8Array(chunk))
+                    return true
+                  },
+                  writeHead(
+                    code: number,
+                    msgOrHeaders?: Record<string, unknown> | string,
+                    headers?: Record<string, unknown>,
+                  ) {
+                    statusCode = code
+                    const h = typeof msgOrHeaders === 'string' ? headers : msgOrHeaders
+                    if (typeof msgOrHeaders === 'string') statusMessage = msgOrHeaders
+                    if (h)
+                      for (const [k, v] of Object.entries(h))
+                        resHeaders.set(k.toLowerCase(), Array.isArray(v) ? v.join(', ') : String(v))
+                    return res
+                  },
+                })
+                void dispatchNodeHandler(req, res)
+                queueMicrotask(() => {
+                  if (vreq.body.length) req.emit('data', wrapBuffer(vreq.body))
+                  req.emit('end')
+                })
+                await done
+                return {
+                  body: BufferCtor.concat(chunks),
+                  headers: Object.fromEntries(resHeaders),
+                  status: statusCode,
+                  statusText: statusMessage,
+                }
+              },
+              host,
+              persistent: false,
+              port,
+            })
+            registeredVirtualHandles.push(handle)
+          }
           queueMicrotask(() => {
             emitter.emit('listening')
             callback?.()
@@ -1786,6 +1937,80 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
     builtins['playwright'] = { ...playwrightMod, default: playwrightMod }
     builtins['playwright-core'] = { ...playwrightMod, default: playwrightMod }
   }
+  const perfHooksMod = {
+    performance,
+    PerformanceObserver: class PerformanceObserver {
+      observe() {}
+      disconnect() {}
+    },
+  }
+  class AsyncLocalStorageShim<T = unknown> {
+    private current: T | undefined
+    getStore(): T | undefined {
+      return this.current
+    }
+    run<R>(store: T, fn: () => R): R {
+      const prev = this.current
+      this.current = store
+      try {
+        return fn()
+      } finally {
+        this.current = prev
+      }
+    }
+    enterWith(store: T): void {
+      this.current = store
+    }
+  }
+  const asyncHooksMod = {
+    AsyncLocalStorage: AsyncLocalStorageShim,
+    AsyncResource: class AsyncResource {},
+  }
+  const diagChannelMod = {
+    channel: () => ({ hasSubscribers: false, publish() {}, subscribe() {}, unsubscribe() {} }),
+    hasSubscribers: () => false,
+    subscribe: () => {},
+    unsubscribe: () => {},
+  }
+  const ttyMod = { isatty: () => false }
+  const v8Mod = {
+    deserialize: (buf: Uint8Array) => JSON.parse(decode(buf)),
+    getHeapStatistics: () => ({
+      heap_size_limit: 128 * 1024 * 1024,
+      total_heap_size: 16 * 1024 * 1024,
+      used_heap_size: 8 * 1024 * 1024,
+    }),
+    serialize: (val: unknown) => wrapBuffer(encode(JSON.stringify(val))),
+  }
+  const workerThreadsMod = { isMainThread: true, parentPort: null, threadId: 0, workerData: null }
+  const readlineMod = {
+    createInterface: () =>
+      Object.assign(new EventEmitter(), {
+        close() {},
+        question(_q: string, cb: (a: string) => void) {
+          cb('')
+        },
+      }),
+  }
+  registerBuiltin('async_hooks', { ...asyncHooksMod, default: asyncHooksMod })
+  registerBuiltin('diagnostics_channel', { ...diagChannelMod, default: diagChannelMod })
+  registerBuiltin('perf_hooks', { ...perfHooksMod, default: perfHooksMod })
+  registerBuiltin('readline', { ...readlineMod, default: readlineMod })
+  registerBuiltin('tty', { ...ttyMod, default: ttyMod })
+  registerBuiltin('util/types', { ...utilMod.types, default: utilMod.types })
+  registerBuiltin('v8', { ...v8Mod, default: v8Mod })
+  registerBuiltin('worker_threads', { ...workerThreadsMod, default: workerThreadsMod })
+  if (options.sqlite) {
+    const sqliteMod = Sqlite.createNodeSqliteModule(overlayFs, {
+      cwd: currentCwd,
+      driver: options.sqlite,
+    })
+    registerBuiltin('sqlite', { ...sqliteMod, default: sqliteMod })
+  }
+  const activeTestApi = options.testApi ?? JsTestRunner.createTestApi()
+  builtins['vitest'] = { ...activeTestApi, default: activeTestApi }
+  builtins['@jest/globals'] = { ...activeTestApi, default: activeTestApi }
+  builtins['mocha'] = { ...activeTestApi, default: activeTestApi }
 
   const moduleCache = new Map<string, Record<string, unknown>>()
 
@@ -1912,6 +2137,25 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
     process: processObj,
     require: makeRequire(filename),
     setImmediate: timersMod.setImmediate,
+    ...(options.testApi
+      ? {
+          afterAll: options.testApi.afterAll,
+          afterEach: options.testApi.afterEach,
+          beforeAll: options.testApi.beforeAll,
+          beforeEach: options.testApi.beforeEach,
+          describe: options.testApi.describe,
+          expect: options.testApi.expect,
+          it: options.testApi.it,
+          jest: options.testApi.jest,
+          clearInterval: options.testApi.timers.clearInterval,
+          clearTimeout: options.testApi.timers.clearTimeout,
+          setInterval: options.testApi.timers.setInterval,
+          setTimeout: options.testApi.timers.setTimeout,
+          test: options.testApi.test,
+          vi: options.testApi.vi,
+        }
+      : {}),
+    ...options.extraGlobals,
   })
 
   const loadModuleSync: Js.SyncModuleLoader = (specifier, from) => {
@@ -1988,7 +2232,7 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       for (const file of targets) {
         const data = backing.read(file)
         if (!data) continue
-        await Js.execute(decode(data), {
+        await Js.execute(maybeStrip(file, decode(data)), {
           filename: file,
           globals: baseGlobals(file),
           importMeta: { dirname: dirname(file), filename: file, url: 'file://' + encodeURI(file) },
@@ -2034,23 +2278,56 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
     if (registeredTests.length) {
       let passed = 0
       let failed = 0
+      const junitCases: JsTestRunner.TestCaseResult[] = []
       for (const tc of registeredTests) {
+        const t0 = Date.now()
         try {
           await tc.fn()
           passed++
-          ctx.stdout.write('ok - ' + tc.name + '\n')
+          junitCases.push({
+            duration: Date.now() - t0,
+            file: testFiles[0] ?? 'node-test',
+            name: tc.name,
+            status: 'passed',
+            suite: 'node-test',
+          })
+          if (testReporter !== 'junit') ctx.stdout.write('ok - ' + tc.name + '\n')
         } catch (err) {
           failed++
-          ctx.stdout.write(
-            'not ok - ' +
-              tc.name +
-              ': ' +
-              (err instanceof Error ? err.message : String(err)) +
-              '\n',
-          )
+          const msg = err instanceof Error ? (err.stack ?? err.message) : String(err)
+          junitCases.push({
+            duration: Date.now() - t0,
+            file: testFiles[0] ?? 'node-test',
+            message: msg,
+            name: tc.name,
+            status: 'failed',
+            suite: 'node-test',
+          })
+          if (testReporter !== 'junit')
+            ctx.stdout.write(
+              'not ok - ' +
+                tc.name +
+                ': ' +
+                (err instanceof Error ? err.message : String(err)) +
+                '\n',
+            )
         }
       }
-      ctx.stdout.write('# pass ' + passed + '\n# fail ' + failed + '\n')
+      if (testReporter === 'junit') {
+        const xml = JsTestRunner.formatJunitXml([
+          {
+            duration: 0,
+            file: testFiles[0] ?? 'node-test',
+            name: testFiles[0] ?? 'node-test',
+            tests: junitCases,
+          },
+        ])
+        if (testReporterDest)
+          backing.write(resolvePath(currentCwd, testReporterDest), encode(xml), false)
+        else ctx.stdout.write(xml)
+      } else {
+        ctx.stdout.write('# pass ' + passed + '\n# fail ' + failed + '\n')
+      }
       if (failed > 0) exitCode = 1
     }
     if (exitCode === 0 && processExitCode !== undefined) exitCode = processExitCode
@@ -2065,6 +2342,7 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
     }
   } finally {
     virtualServers.clear()
+    for (const h of registeredVirtualHandles) h.close()
     await backing.flush()
   }
   return exitCode
@@ -2138,11 +2416,35 @@ export function commands(options: Options = {}): Record<string, Command.Handler>
     return Promise.resolve(1)
   }
 
-  return {
+  const toolchainCmds = JsToolchain.commands({
+    runNode: (runCtx, runArgs, extraGlobals) =>
+      run({ ...runCtx, args: runArgs }, { ...options, ...(extraGlobals ? { extraGlobals } : {}) }),
+  })
+  const runnerCmds = JsTestRunner.commands({
+    runTestFile: async (runCtx, file, requires, api) => {
+      const preloadArgs = requires.flatMap((r) => ['-r', r])
+      const code = await run(
+        { ...runCtx, args: [...preloadArgs, file], name: 'node' },
+        { ...options, testApi: api },
+      )
+      if (code !== 0) throw new Error('Test file exited with status ' + code)
+    },
+  })
+  const allCmds: Record<string, Command.Handler> = {
+    ...toolchainCmds,
+    ...runnerCmds,
     bun: bunHandler,
     node: nodeHandler,
     nodejs: nodeHandler,
-    npx: npxHandler,
+    npx: async (ctx) => {
+      const filtered = ctx.args.filter((a) => a !== '-y' && a !== '--yes')
+      const bin = filtered[0]
+      if (bin && bin !== 'npx' && Object.hasOwn(allCmds, bin)) {
+        return allCmds[bin]!({ ...ctx, args: filtered.slice(1), name: bin })
+      }
+      return npxHandler(ctx)
+    },
     ...(options.playwright !== false ? { playwright: playwrightHandler } : {}),
   }
+  return allCmds
 }
