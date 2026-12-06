@@ -7,6 +7,7 @@ import * as PlanModels from '../../src/client/Plans.ts'
 import type * as App from '../../src/cloudflare/App.ts'
 import * as Gateway from '../../src/cloudflare/Gateway.ts'
 import * as SessionOptions from '../../src/cloudflare/internal/SessionOptions.ts'
+import { FastClaudeSession } from '../../src/internal/FastClaude.ts'
 import * as PlansEgress from '../../src/plans/Egress.ts'
 import * as ServerEvents from '../../src/client/ServerEvents.ts'
 import * as VercelGateway from '../../src/vercel/Gateway.ts'
@@ -544,6 +545,54 @@ export async function runSeam9(seed: number): Promise<SeamResult> {
   assert.ok(wasmSrc.includes('let codex_is_anthropic ='))
   assert.ok(appRunnerSrc.includes('Contracts.wireProvider(provider, model)'))
   assert.ok(runtimeSrc.includes('!Contracts.isOpenAiModel(init.model)'))
+  assert.ok(wasmSrc.includes('Provider::Antigravity | Provider::Pi => true'))
+
+  for (const piModel of [...ANTHROPIC_MODELS, ...OPENAI_MODELS]) {
+    const piCfg = SessionOptions.config(
+      {
+        account_id: 'acc_test',
+        model: piModel,
+        provider: 'pi',
+        subscription: true,
+      },
+      {
+        app: { durableSubagents: true, remoteSubagents: true, subagents: true },
+        attached: [],
+        both: false,
+        codexEndpoint: 'https://chatgpt.com/backend-api/codex',
+        date: '2026-12-06',
+        enabled: false,
+        env: {},
+        hands: true,
+        limits: {},
+        mcpServers: [],
+        model: piModel,
+        other: 'codex',
+        provider: 'pi',
+        scope: 'scope_pi',
+        sessionId: 'sess_pi',
+        shell: 'bash',
+      },
+    )
+    assert.equal(piCfg.subagent_facts, undefined)
+    assert.equal(piCfg.subagents, false)
+    assert.equal(piCfg.remote_children, undefined)
+    ops++
+  }
+
+  for (const openaiModel of OPENAI_MODELS) {
+    const fast = FastClaudeSession.eligible(
+      {},
+      {
+        model: openaiModel,
+        provider: 'claude',
+        scope: 'scope_fast',
+        session_id: 'sess_fast',
+      },
+    )
+    assert.equal(fast.ok, false)
+    ops++
+  }
   ops += 3
 
   return {

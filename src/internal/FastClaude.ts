@@ -1,4 +1,4 @@
-import type * as Contracts from '../Contracts.ts'
+import * as Contracts from '../Contracts.ts'
 
 function toAb(u8: Uint8Array): ArrayBuffer {
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer
@@ -15,9 +15,7 @@ const DDL_STMTS: readonly [string, ...Contracts.SqlValue[]][] = [
     'CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)',
   ],
   ['CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)'],
-  [
-    'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL)',
-  ],
+  ['CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL)'],
   [
     "INSERT INTO nanocode_formats (component, version) VALUES ('gatelog', 1) ON CONFLICT (component) DO NOTHING",
   ],
@@ -473,6 +471,8 @@ export class FastClaudeSession {
     soleWriter: boolean,
   ): { ok: boolean; persistent: boolean } {
     if (init.provider !== 'claude') return { ok: false, persistent: false }
+    if (Contracts.isOpenAiModel(typeof init.model === 'string' ? init.model : undefined))
+      return { ok: false, persistent: false }
     if (init.claude_orchestration !== undefined && init.claude_orchestration !== 'direct') {
       return { ok: false, persistent: false }
     }

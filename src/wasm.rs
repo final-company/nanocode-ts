@@ -1636,7 +1636,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if let Some(policy) = &hand_tools_policy
         && let Some(backend) = policy
             .keys()
-            .find(|backend| !matches!(backend.as_str(), "codex" | "claude"))
+            .find(|backend| !matches!(backend.as_str(), "codex" | "claude" | "pi"))
     {
         return Err(configuration(format!(
             "unsupported hand_tools backend: {backend}"
@@ -2268,7 +2268,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 matches!(config.claude_orchestration, ClaudeOrchestration::Direct)
                     && !(config.remote || local)
             }
-            Provider::Antigravity | Provider::Pi => false,
+            Provider::Antigravity | Provider::Pi => true,
         };
     #[cfg(not(nanocode_gates_only))]
     let subagent_facts: Option<SubagentFacts> =

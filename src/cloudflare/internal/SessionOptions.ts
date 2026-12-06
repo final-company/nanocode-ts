@@ -198,12 +198,18 @@ export function config<E extends App.Env>(
     executor: descriptor.executor_id,
     ...(child
       ? { subagents: false, child_lineage: child.spec.lineage }
-      : (descriptor.subagents ?? app.subagents) === undefined
-        ? {}
-        : { subagents: descriptor.subagents ?? app.subagents }),
-    ...(app.remoteSubagents && !child ? { remote_children: true } : {}),
+      : provider === 'pi' || provider === 'antigravity'
+        ? { subagents: false }
+        : (descriptor.subagents ?? app.subagents) === undefined
+          ? {}
+          : { subagents: descriptor.subagents ?? app.subagents }),
+    ...(app.remoteSubagents && !child && provider !== 'pi' && provider !== 'antigravity'
+      ? { remote_children: true }
+      : {}),
     ...((app.durableSubagents || app.remoteSubagents) &&
     !child &&
+    provider !== 'pi' &&
+    provider !== 'antigravity' &&
     (descriptor.subagents ?? app.subagents) !== false
       ? { subagent_facts: 'resume' as const }
       : {}),
