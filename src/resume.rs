@@ -365,3 +365,8 @@ pub unsafe extern "C" fn resume(pointer: *mut u8, length: usize) -> usize {
 pub extern "C" fn output_length() -> usize {
     OUTPUT.with_borrow(Vec::len)
 }
+
+pub(crate) fn set_output(out: Vec<u8>) -> usize {
+    OUTPUT.with_borrow_mut(|output| *output = out);
+    OUTPUT.with_borrow(|output| output.as_ptr() as usize)
+}
