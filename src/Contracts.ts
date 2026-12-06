@@ -167,6 +167,7 @@ export type AgentConfiguration = {
   event_coalesce_ms?: number
   live_deltas?: boolean
   stream_tool_input?: boolean
+  headless?: boolean
   log_query?: boolean
   auto_compact_window_tokens?: number
   codex_options?: CodexOptions

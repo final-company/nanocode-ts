@@ -429,6 +429,8 @@ struct Configuration {
     #[serde(default)]
     stream_tool_input: bool,
     #[serde(default)]
+    headless: bool,
+    #[serde(default)]
     log_query: bool,
     #[serde(default)]
     auto_compact_window_tokens: Option<u64>,
@@ -1241,12 +1243,14 @@ fn codex_harness(
     hedging: Arc<Hedging>,
     model: Model,
     stream_tool_input: bool,
+    headless: bool,
     codesign: bool,
     auto_compact_window_tokens: Option<u64>,
     environment: Option<ExecutionEnvironment>,
     orchestration: CodexOrchestration,
     finish_check: bool,
     persist_finish: bool,
+    tool_result_tokens: Option<std::num::NonZeroU64>,
     options: CodexOptions,
     instructions: &dyn Fn(Option<&str>) -> String,
 ) -> Result<CodexHarness, Opening> {
@@ -1307,7 +1311,9 @@ fn codex_harness(
         None => openai,
     };
     let client = openai.build().map_err(configuration)?;
-    let harness = CodexHarness::new(client).codesign(codesign);
+    let harness = CodexHarness::new(client)
+        .headless(headless)
+        .codesign(codesign);
     let harness = match orchestration {
         CodexOrchestration::CodeMode | CodexOrchestration::Jobs => harness,
         CodexOrchestration::Direct => harness.direct_tools_for(|_| true).direct_subagents(true),
@@ -1323,6 +1329,10 @@ fn codex_harness(
             .single_verification(options.single_verification);
         let codex = match options.max_output_tokens {
             Some(tokens) => codex.max_output_tokens(tokens.get()),
+            None => codex,
+        };
+        let codex = match tool_result_tokens {
+            Some(tokens) => codex.custom_tool_output_tokens(tokens.get() as usize),
             None => codex,
         };
         let custom = !Model::ALL.contains(&codex.selected_model());
@@ -1643,7 +1653,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             config.tool_result_tokens,
             &instructions,
         );
-        let harness = harness.codesign(config.codesign);
+        let harness = harness.headless(config.headless).codesign(config.codesign);
         match deadline {
             Some(deadline) => (
                 harness.deadline(nanocode::claude::Deadline::new(
@@ -1697,12 +1707,14 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 hedging,
                 default,
                 config.stream_tool_input,
+                config.headless,
                 config.codesign,
                 config.auto_compact_window_tokens,
                 codex_environment.as_ref().map(Environment::codex),
                 config.codex_orchestration,
                 config.finish_check,
                 config.persist_finish,
+                config.tool_result_tokens,
                 codex_options,
                 &instructions,
             )?;

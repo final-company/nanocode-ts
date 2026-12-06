@@ -747,6 +747,7 @@ export function configDigest(
     descriptor.yield_floor_ms ?? null,
     descriptor.stall_nudge_ms ?? null,
     descriptor.yield_share ?? null,
+    descriptor.cyber_access_program ?? null,
     descriptor.refusal_fallback ?? null,
     ...finishLevers.map((lever) => descriptor[lever] ?? null),
     ...codexSwitches.map((name) => descriptor[name] ?? null),
