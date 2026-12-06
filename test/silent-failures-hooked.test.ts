@@ -291,7 +291,7 @@ function makeStub(overrides: Record<string, unknown> = {}) {
         }
       },
       async leaseHeld(arg: { epoch: number }) {
-        return { held: arg.epoch === epoch }
+        return { attached_hands: [], held: arg.epoch === epoch }
       },
       async enqueueTurn() {
         return { kind: 'ok' }

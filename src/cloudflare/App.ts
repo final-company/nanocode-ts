@@ -1167,10 +1167,16 @@ export function compose<E extends Env>(
       })
     }
 
-    async leaseHeld(request: { epoch: number }): Promise<{ held: boolean }> {
+    async leaseHeld(request: {
+      epoch: number
+      scope: string
+    }): Promise<{ attached_hands: Lease.AttachedHand[]; held: boolean }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
-      return { held: request.epoch > 0 && Lease.current(this.metadata) === request.epoch }
+      return {
+        attached_hands: this.attachedHands(request.scope),
+        held: request.epoch > 0 && Lease.current(this.metadata) === request.epoch,
+      }
     }
 
     async readMeta(request: { scope: string }): Promise<AppRunner.ReadMeta> {

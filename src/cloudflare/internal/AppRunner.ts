@@ -67,7 +67,10 @@ export type AgentSessionStub = RemoteSql.Stub & {
   cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult>
   childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }>
   childPending(): Promise<ChildPending | null>
-  leaseHeld(request: { epoch: number }): Promise<{ held: boolean }>
+  leaseHeld(request: {
+    epoch: number
+    scope: string
+  }): Promise<{ attached_hands: Lease.AttachedHand[]; held: boolean }>
   clearCancelled(request: {
     epoch: number
     request_id: string
@@ -1041,11 +1044,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
    * of letting workerd drop them across requests.
    */
   function keepsCrossRequestIo(session: WarmSession<E>): boolean {
-    return (
-      session.attachedHands.length > 0 ||
-      app.hands === 'always' ||
-      !!session.ref.descriptor.executor_id
-    )
+    return session.attachedHands.length > 0 || !!session.ref.descriptor.executor_id
   }
 
   const retiredRuntimes = new WeakMap<AgentRuntime.AgentRuntime, Promise<void>>()
@@ -2365,13 +2364,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await active.done.catch(() => undefined)
     }
     const retireBytes = runtimeMemoryBudgetBytes
-    const needsHandSync = input.hand !== undefined || app.hands === 'always'
     const existing = warm.get(key)
 
     if (
       existing &&
       !acquireOptions.forceBegin &&
-      !needsHandSync &&
+      input.hand === undefined &&
       !keepsCrossRequestIo(existing) &&
       existing.runtime.reusable &&
       existing.runtime.memoryBytes <= retireBytes
@@ -2379,9 +2377,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
       if (boundError) return { error: boundError }
       const held = stub
-        .leaseHeld({ epoch: existing.epoch })
-        .then((result) => result.held)
-        .catch(() => false)
+        .leaseHeld({ epoch: existing.epoch, scope })
+        .catch(() => ({ attached_hands: [], held: false }))
       shapeTurn(descriptor, input)
       if (
         descriptor.max_output_tokens === undefined &&
@@ -2429,13 +2426,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             403,
           ),
         }
+      const lease = await held
       const nextConfigKey = configDigest(
         descriptor,
         descriptor.provider ?? 'claude',
         descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
-        existing.attachedHands,
+        lease.attached_hands,
       )
-      if (existing.configKey === nextConfigKey && (await held)) {
+      if (existing.configKey === nextConfigKey && lease.held) {
         existing.ref.abort = new AbortController()
         existing.ref.env = env
         existing.ref.stub = stub
@@ -2532,7 +2530,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (
       existing &&
       !keepsCrossRequestIo(existing) &&
-      attachedHands.length === 0 &&
       existing.epoch === begun.epoch &&
       existing.runtime.reusable &&
       existing.runtime.memoryBytes <= retireBytes &&

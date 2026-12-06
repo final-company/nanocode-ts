@@ -376,7 +376,7 @@ export const nanocode = App.create<Env>({
   authenticate: (request, env) =>
     request.headers.get('authorization') === 'Bearer ' + env.ACCESS_TOKEN ? 'bench' : null,
   egress: (env) => Forward.create({ fetch: (request) => fake(request, env) }),
-  hands: 'attached',
+  hands: 'always',
   subagents: false,
   tools: {
     call: async (call, env) => {

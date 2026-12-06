@@ -463,3 +463,10 @@
   - On the nanocode 793de3dfd base at n=200 with every turn reopened, 16, 32, 64 and 128 gates came to $6.66, $6.49, $6.58 and $6.57, against $7.17 for 8 gates. 32 was the cheapest.
 - Against build-f897552 (nanocode d2583b0fb, every 8 gates), the same bench: reopened CPU 216.1 [213.2-220.2] ms, rows read 89.5, billed 2.26, about $6.67; warm CPU 12.6 [12.55-13.3] ms, rows read 1.725, billed 1.765.
 - The reopened CPU includes each workerd process start, which a Durable Object reopened in a live isolate does not pay. That makes writes a larger share of real cost, which favors the longer interval further.
+## 2026-12-06: a runtime with no attached hand is reused across turns when the app runs hands always
+- `AppRunner` stopped treating `hands: 'always'` as cross-request I/O: `keepsCrossRequestIo` is true only for a session with an attached hand or an outbound executor, and the warm path skips `begin` unless the turn names a hand. `leaseHeld` returns the scope's attached hands, so a hand attached since the last turn changes the config key and the turn reopens.
+- The gateway runs `hands: 'always'`, so every turn began a lease, opened a new runtime and evicted it after the turn. Its logs for the 24 hours to 05:31 PST Dec 6 show 38 `begin` calls (77 events, each logged twice), no `leaseHeld` and no `handExecute`: no session used a hand.
+- `bench/durable/worker.ts` runs `hands: 'always'` like the gateway. bench/durable/run.ts --n 200, warm direct turns, five runs, medians with range, nanocode `02b38bbd1` tree:
+  - before: begin 200 per 200 turns, CPU 27.95 [27.1-28.35] ms, p50 19.71 ms, rows read 13.29, rows written 3.99, billed 18.85
+  - after: begin 1 per 200 turns, CPU 11.9 [11.5-12.55] ms, p50 7.19 ms, rows read 1.11, rows written 1.185, billed 1.365
+- A session with an attached hand still reopens each turn. Its runtime's `remote_poll` loop belongs to the request that opened it (the worker-runner test of a hand across `/warm` and two turns times out when that runtime is reused).
