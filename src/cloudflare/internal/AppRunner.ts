@@ -2061,6 +2061,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
       })()
       if (typeof parsed.prompt !== 'string' || !parsed.prompt) continue
+      if (
+        typeof parsed.thinking === 'string' &&
+        thinkingLevels.includes(parsed.thinking as Contracts.Thinking)
+      ) {
+        ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
+        await runtime.setThinking(parsed.thinking as Contracts.Thinking).catch(() => undefined)
+      }
       await runtime.submit(scope, {
         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
         metadata: ref.descriptor,
@@ -2519,6 +2526,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing.ref.descriptor = descriptor
       existing.ref.env = env
       existing.ref.stub = stub
+      if (descriptor.thinking !== undefined)
+        await existing.runtime.setThinking(descriptor.thinking).catch(() => undefined)
       if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
       if (begun.sideband) applySideband(existing.ref, begun.sideband)
       if (begun.pending_turns?.length)
@@ -2799,6 +2808,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           session.ref.env = env
           session.ref.stub = stub
           session.ref.waitUntil = (promise) => ctx.waitUntil(promise)
+          if (descriptor.thinking !== undefined)
+            await session.runtime.setThinking(descriptor.thinking).catch(() => undefined)
           session.remoteSql.commitNext({ clear_pending_turn: requestId })
           await driveToCompletion({
             activeKey: key,

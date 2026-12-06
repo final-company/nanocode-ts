@@ -25,7 +25,16 @@ type Env = App.Env & {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const recordedRequests = new Map<string, { messages: unknown[]; subscription: boolean }[]>()
+const recordedRequests = new Map<
+  string,
+  {
+    messages: unknown[]
+    model?: string
+    output_config?: unknown
+    reasoning?: unknown
+    subscription: boolean
+  }[]
+>()
 const recordedAborts = new Map<string, number>()
 
 function sse(events: readonly [string, unknown][]): Response {
@@ -112,13 +121,30 @@ async function fakeModel(
   const sessionName = dispatch.authority?.session_name ?? 'default'
   const raw = await request.text()
   const body = JSON.parse(raw) as {
+    input?: unknown[]
     messages?: { content: unknown; role: string }[]
     model?: string
+    output_config?: unknown
+    reasoning?: unknown
   }
-  if (Array.isArray((body as { input?: unknown }).input)) return responsesReply(body.model)
-  const messages = body.messages ?? []
   const list = recordedRequests.get(sessionName) ?? []
-  list.push({ messages, subscription: dispatch.subscription === true })
+  if (Array.isArray(body.input)) {
+    list.push({
+      messages: body.input,
+      model: body.model,
+      reasoning: body.reasoning,
+      subscription: dispatch.subscription === true,
+    })
+    recordedRequests.set(sessionName, list)
+    return responsesReply(body.model)
+  }
+  const messages = body.messages ?? []
+  list.push({
+    messages,
+    model: body.model,
+    output_config: body.output_config,
+    subscription: dispatch.subscription === true,
+  })
   recordedRequests.set(sessionName, list)
 
   const delay = Number(env.MODEL_DELAY_FIXED_MS ?? '0')

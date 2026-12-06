@@ -544,6 +544,48 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A cold Codex or Claude session forwards thinking on its first model request', async () => {
+    const codexSession = 'cold-codex-thinking'
+    const codexTurn = await postTurn(running.base, codexSession, {
+      model: 'gpt-6.2-astra',
+      prompt: 'hello codex max',
+      provider: 'codex',
+      request_id: 'ct1',
+      thinking: 'max',
+    })
+    Assert.equal(codexTurn.status, 200, codexTurn.body)
+    const codexReqs = (await (
+      await fetch(running.base + '/test/requests?session=' + codexSession, { headers: authHeaders })
+    ).json()) as { requests: { model?: string; reasoning?: { effort?: string } }[] }
+    Assert.equal(codexReqs.requests.length, 1, JSON.stringify(codexReqs))
+    Assert.equal(
+      codexReqs.requests[0]?.reasoning?.effort,
+      'max',
+      JSON.stringify(codexReqs.requests[0]),
+    )
+
+    const claudeSession = 'cold-claude-thinking'
+    const claudeTurn = await postTurn(running.base, claudeSession, {
+      model: 'claude-opus-5-5',
+      prompt: 'hello claude max',
+      provider: 'claude',
+      request_id: 'cl1',
+      thinking: 'max',
+    })
+    Assert.equal(claudeTurn.status, 200, claudeTurn.body)
+    const claudeReqs = (await (
+      await fetch(running.base + '/test/requests?session=' + claudeSession, {
+        headers: authHeaders,
+      })
+    ).json()) as { requests: { model?: string; output_config?: { effort?: string } }[] }
+    Assert.equal(claudeReqs.requests.length, 1, JSON.stringify(claudeReqs))
+    Assert.equal(
+      claudeReqs.requests[0]?.output_config?.effort,
+      'max',
+      JSON.stringify(claudeReqs.requests[0]),
+    )
+  })
+
   test('A stored Codex turn reads back with its model', async () => {
     const session = 'codex-report'
     const queued = await postTurn(

@@ -3,6 +3,9 @@ import * as Fs from 'node:fs'
 import * as Path from 'node:path'
 import * as ServerEvents from '../../src/client/ServerEvents.ts'
 import { defaultEndpoint } from '../../src/cloudflare/internal/WorkerRunner.ts'
+import * as SessionOptions from '../../src/cloudflare/internal/SessionOptions.ts'
+import type * as App from '../../src/cloudflare/App.ts'
+import type * as Contracts from '../../src/Contracts.ts'
 import * as VercelEgress from '../../src/plans/vercel/Egress.ts'
 import type * as Plans from '../../src/plans/Plans.ts'
 import type { SeamResult } from './seam1-lease.ts'
@@ -41,18 +44,7 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
     const line2 = '  indented line ' + i
     expected.push({ data: line1 + '\n' + line2, event, id })
     raw +=
-      'id: ' +
-      id +
-      sep +
-      'event: ' +
-      event +
-      sep +
-      'data: ' +
-      line1 +
-      sep +
-      'data: ' +
-      line2 +
-      sep
+      'id: ' + id + sep + 'event: ' + event + sep + 'data: ' + line1 + sep + 'data: ' + line2 + sep
     if (i < count - 1) raw += sep
   }
 
@@ -152,7 +144,9 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
     'utf8',
   )
   assert.ok(
-    appRunnerSrc.includes("run.started.catch((error: unknown) => {\n      settle({ detail: failure(error), status: 'failed' })"),
+    appRunnerSrc.includes(
+      "run.started.catch((error: unknown) => {\n      settle({ detail: failure(error), status: 'failed' })",
+    ),
     'AppRunner startChild catch must settle run.done with failed status before deleting childRuns',
   )
   const sessionOptsSrc = Fs.readFileSync(
@@ -165,6 +159,69 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
     'SessionOptions must default Codex root max_concurrent_subagents to 3 (matching upstream 4-thread cap)',
   )
 
+  // Seeded SessionOptions.config thinking propagation across providers, levels, root & child
+  const providers: readonly Contracts.ModelProvider[] = ['codex', 'claude', 'antigravity']
+  const thinkings: readonly (Contracts.Thinking | undefined)[] = [
+    undefined,
+    'none',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+  ]
+  for (let i = 0; i < 12; i++) {
+    ops++
+    const provider = providers[Math.floor(rng() * providers.length)]!
+    const thinking = thinkings[Math.floor(rng() * thinkings.length)]
+    const model =
+      provider === 'codex'
+        ? rng() < 0.5
+          ? 'gpt-6.2-astra'
+          : 'gpt-6.2-sol'
+        : provider === 'claude'
+          ? 'claude-opus-5-5'
+          : 'gemini-4-neon'
+    const descriptor: App.SessionDescriptor = {
+      account_id: 'acc_' + seed,
+      model,
+      provider,
+      session_id: 'sess_' + seed + '_' + i,
+      session_name: 'name_' + i,
+      subscription: rng() < 0.5,
+      ...(thinking === undefined ? {} : { thinking }),
+    }
+    const cfg = SessionOptions.config(descriptor, {
+      app: { instructions: undefined } as unknown as App.create.Options<App.Env>,
+      attached: [],
+      both: false,
+      child: undefined,
+      codexEndpoint: 'https://api.openai.com/v1',
+      date: () => '2026-12-05',
+      enabled: false,
+      env: { EVENT_COALESCE_MS: '0', RUNTIME_MEMORY_BUDGET_BYTES: '67108864' } as App.Env,
+      hands: false,
+      limits: undefined,
+      mcpServers: [],
+      model,
+      other: provider === 'codex' ? 'claude' : 'codex',
+      otherLimits: undefined,
+      provider,
+      scope: 'root',
+      sessionId: descriptor.session_id,
+      shell: undefined,
+    })
+    assert.equal(
+      cfg.thinking,
+      thinking,
+      `SessionOptions.config dropped thinking=${String(thinking)} for ${provider}/${model}`,
+    )
+  }
+  assert.ok(
+    (appRunnerSrc.match(/setThinking\(/g) ?? []).length >= 4,
+    'AppRunner must apply setThinking across both warm reuse branches and queued turns',
+  )
+
   return {
     invariants: [
       'WorkerRunner defaultEndpoint matches canonical Claude/Codex/Antigravity API-key and subscription URLs',
@@ -172,6 +229,7 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
       'Vercel plan egress maps DestinationError to 403 and NotSignedInError to 401',
       'WASM codex_harness enables per_session_prompt_cache_key and forwards git_status into ClaudeEnvironment',
       'Cloudflare Gateway allows x-codex-exclude headers and retry-after-ms; WorkerTransport retries transient network/DO drops; Sol models expose 500k context window',
+      'SessionOptions.config forwards descriptor.thinking on cold opens and AppRunner updates thinking on warm reuse and queued turns',
     ],
     ops,
   }

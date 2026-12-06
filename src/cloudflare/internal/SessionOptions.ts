@@ -137,6 +137,7 @@ export function config<E extends App.Env>(
     session_id: sessionId,
     provider,
     model,
+    ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
     ...limits,
     ...(descriptor.context_window === undefined
       ? {}
