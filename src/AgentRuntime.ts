@@ -135,6 +135,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
   let prefixEnd = 0
   type Slot = {
     bytes: Uint8Array | undefined
+    flat: Uint8Array | undefined
     offset: number
     pooled: boolean
     parts: Uint8Array[]
@@ -193,12 +194,23 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     prefixEnd = 0
   }
 
+  const spillFlat = (slot: Slot) => {
+    if (!slot.flat) return
+    if (slot.offset > 0) {
+      slot.parts.push(slot.flat.subarray(0, slot.offset))
+      slot.total = slot.offset
+    }
+    slot.flat = undefined
+    slot.offset = 0
+  }
+
   return {
     begin: (slot: number, length: number) => {
       if (pushed.size === 0 && length > 0 && length <= maxPooledBytes) {
         const backing = ensurePool(length)
         pushed.set(slot, {
           bytes: new Uint8Array(backing.buffer, 0, length),
+          flat: undefined,
           offset: 0,
           parts: [],
           pooled: true,
@@ -215,6 +227,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       }
       pushed.set(slot, {
         bytes: undefined,
+        flat: length > maxPooledBytes ? new Uint8Array(length) : undefined,
         offset: 0,
         parts: [],
         pooled: false,
@@ -244,6 +257,15 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
           return
         }
         spillPooled(target)
+      }
+      if (target.flat) {
+        const end = target.offset + length
+        if (end <= target.flat.byteLength) {
+          target.flat.set(src, target.offset)
+          target.offset = end
+          return
+        }
+        spillFlat(target)
       }
       target.total += length
       if (length >= tailBlockBytes) {
@@ -275,6 +297,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
         }
         spillPooled(target)
       }
+      if (target.flat) spillFlat(target)
       flushTail(target)
       const copy = readBytes(pointer, length).slice()
       chunks.set(key(lo, hi), copy)
@@ -298,6 +321,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       }
       const chunk = chunks.get(key(lo, hi))
       if (!chunk) return 0
+      if (target.flat) spillFlat(target)
       flushTail(target)
       target.parts.push(chunk)
       target.total += chunk.byteLength
@@ -309,6 +333,11 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       if (!target) return new Uint8Array(0)
       if (target.pooled && target.bytes) {
         return target.bytes.slice(0, target.offset)
+      }
+      if (target.flat) {
+        return target.offset === target.flat.byteLength
+          ? target.flat
+          : target.flat.subarray(0, target.offset)
       }
       if (target.total === 0) return new Uint8Array(0)
       flushTail(target)
