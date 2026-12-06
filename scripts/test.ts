@@ -94,6 +94,7 @@ try {
         'test/cloudflare-sql-limit.test.ts',
         'test/cloudflare-transport.test.ts',
         'test/event-hub.test.ts',
+        'test/remote-reconnect.test.ts',
         'test/session-lifecycle.test.ts',
         'test/session-reads.test.ts',
         'test/session-writes.test.ts',

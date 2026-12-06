@@ -250,11 +250,17 @@ function create<S extends Contracts.MessageSocket>(
                 sent++
               }
           } catch (error) {
-            throw sent
-              ? error
-              : new Contracts.RemoteRefusalError(
-                  error instanceof Error ? error.message : String(error),
-                )
+            if (sent === 0) {
+              const reason = error instanceof Error ? error.message : String(error)
+              executor.park(reason)
+              if (parked !== undefined) {
+                for (const [index, frame] of (request.frames ?? []).entries())
+                  if (!refused.has(index)) queued.push(frame)
+                return refused.size ? { refused: [...refused], reason: request.reason } : null
+              }
+              throw new Contracts.RemoteRefusalError(reason)
+            }
+            throw error
           }
           return refused.size ? { refused: [...refused], reason: request.reason } : null
         }

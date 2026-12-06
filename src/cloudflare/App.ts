@@ -2178,6 +2178,7 @@ export function compose<E extends Env>(
             } catch {}
           }
           this.resumeHandRequests(scope, hand, resumed.executor)
+          this.notifyHandWaiters(scope, hand)
           return
         }
       }
