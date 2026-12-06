@@ -229,10 +229,9 @@ async function parseClaudeSse(response: Response): Promise<SseResult> {
     usage: { input_tokens: 0, output_tokens: 0 },
     blocks: [],
   }
-  const rawBlocks: Map<
-    number,
-    { type: string; id?: string; name?: string; text: string; sig: string }
-  > = new Map()
+  const rawBlocks: Array<
+    { type: string; id?: string; name?: string; text: string; sig: string } | undefined
+  > = []
   const text = await response.text()
   let pos = 0
   const len = text.length
@@ -272,23 +271,23 @@ async function parseClaudeSse(response: Response): Promise<SseResult> {
       if (cb && typeof idx === 'number') {
         const btype = String(cb.type ?? '')
         if (btype === 'tool_use') {
-          rawBlocks.set(idx, {
+          rawBlocks[idx] = {
             type: 'tool_use',
             id: String(cb.id ?? ''),
             name: String(cb.name ?? ''),
             text: '',
             sig: '',
-          })
+          }
         } else if (btype === 'text') {
-          rawBlocks.set(idx, { type: 'text', text: String(cb.text ?? ''), sig: '' })
+          rawBlocks[idx] = { type: 'text', text: String(cb.text ?? ''), sig: '' }
         } else if (btype === 'thinking') {
-          rawBlocks.set(idx, {
+          rawBlocks[idx] = {
             type: 'thinking',
             text: String(cb.thinking ?? ''),
             sig: String(cb.signature ?? ''),
-          })
+          }
         } else if (btype === 'redacted_thinking') {
-          rawBlocks.set(idx, { type: 'redacted_thinking', text: String(cb.data ?? ''), sig: '' })
+          rawBlocks[idx] = { type: 'redacted_thinking', text: String(cb.data ?? ''), sig: '' }
         } else {
           result.error = 'unsupported content block: ' + btype
           return result
@@ -297,7 +296,7 @@ async function parseClaudeSse(response: Response): Promise<SseResult> {
     } else if (kind === 'content_block_delta') {
       const idx = evt.index as number
       const delta = evt.delta as Record<string, unknown> | undefined
-      const slot = rawBlocks.get(idx)
+      const slot = rawBlocks[idx]
       if (slot && delta) {
         const dt = delta.type
         if (dt === 'text_delta' && typeof delta.text === 'string') {
@@ -324,8 +323,9 @@ async function parseClaudeSse(response: Response): Promise<SseResult> {
       return result
     }
   }
-  const sorted = [...rawBlocks.entries()].sort((a, b) => a[0] - b[0])
-  for (const [, b] of sorted) {
+  for (let idx = 0; idx < rawBlocks.length; idx++) {
+    const b = rawBlocks[idx]
+    if (!b) continue
     if (b.type === 'text') {
       result.blocks.push({ type: 'text', text: b.text })
     } else if (b.type === 'tool_use') {
@@ -373,8 +373,13 @@ export class FastClaudeSession {
   private toolsEmitted = false
   private wireBuf = new Uint8Array(16384)
   private wireLen = 0
-  private readonly seenPrompts = new Set<string>()
-  private readonly completed = new Map<string, Contracts.TurnView>()
+  private encodeBuf = new Uint8Array(65536)
+  private readonly seenLo: Uint32Array
+  private readonly seenHi: Uint32Array
+  private seenCursor = 0
+  private seenCount = 0
+  private lastCompletedId = ''
+  private lastCompletedView: Contracts.TurnView | null = null
   private queued: {
     request_id: string
     prompt: string
@@ -453,6 +458,14 @@ export class FastClaudeSession {
     const prefixObj = JSON.stringify(reqTemplate)
     this.prefixBytes = encoder.encode(prefixObj.slice(0, -1) + ',"messages":[')
     this.suffixBytes = encoder.encode(']}')
+    const retained = Number(options.log_retained_turns ?? 1000)
+    const maxSeen = Number.isFinite(retained) && retained > 0 ? Math.max(1024, retained) : 1024
+    this.seenLo = new Uint32Array(maxSeen)
+    this.seenHi = new Uint32Array(maxSeen)
+    // Place prefixBytes once at offset 0 of wireBuf so buildRequestBytes is zero-copy!
+    this.ensureWireCap(this.prefixBytes.byteLength + 16384)
+    this.wireBuf.set(this.prefixBytes, 0)
+    this.wireLen = this.prefixBytes.byteLength
     this.headers = [
       ['anthropic-version', '2023-06-01'],
       ['content-type', 'application/json'],
@@ -503,17 +516,65 @@ export class FastClaudeSession {
     return { ok: true, persistent }
   }
 
-  private appendWireBytes(bytes: Uint8Array, withComma: boolean): void {
-    const extra = bytes.byteLength + (withComma && this.wireLen > 0 ? 1 : 0)
-    const need = this.wireLen + extra
-    if (need > this.wireBuf.byteLength) {
-      let cap = this.wireBuf.byteLength
-      while (cap < need) cap *= 2
-      const next = new Uint8Array(cap)
-      next.set(this.wireBuf.subarray(0, this.wireLen))
-      this.wireBuf = next
+  private hashPromptLo(id: string): number {
+    let h = 0x811c9dc5
+    for (let i = 0; i < id.length; i++) {
+      h = Math.imul(h ^ id.charCodeAt(i), 0x01000193)
     }
-    if (withComma && this.wireLen > 0) {
+    return (h >>> 0) || 1
+  }
+
+  private hashPromptHi(id: string): number {
+    let h = 0x9e3779b9
+    for (let i = 0; i < id.length; i++) {
+      h = Math.imul(h ^ (id.charCodeAt(i) + 17), 0x85ebca6b)
+    }
+    return (h >>> 0) || 1
+  }
+
+  private hasSeenPrompt(id: string): boolean {
+    if (this.seenCount === 0) return false
+    const lo = this.hashPromptLo(id)
+    const hi = this.hashPromptHi(id)
+    const limit = this.seenCount
+    for (let i = 0; i < limit; i++) {
+      if (this.seenLo[i] === lo && this.seenHi[i] === hi) return true
+    }
+    return false
+  }
+
+  private rememberSeenPrompt(id: string): void {
+    this.seenLo[this.seenCursor] = this.hashPromptLo(id)
+    this.seenHi[this.seenCursor] = this.hashPromptHi(id)
+    this.seenCursor = (this.seenCursor + 1) % this.seenLo.length
+    if (this.seenCount < this.seenLo.length) this.seenCount++
+  }
+
+  private encodeIntoScratch(text: string): Uint8Array {
+    const maxBytes = text.length * 3
+    if (maxBytes > this.encodeBuf.byteLength) {
+      let cap = this.encodeBuf.byteLength
+      while (cap < maxBytes) cap *= 2
+      this.encodeBuf = new Uint8Array(cap)
+    }
+    const { written } = encoder.encodeInto(text, this.encodeBuf)
+    return this.encodeBuf.subarray(0, written)
+  }
+
+  private ensureWireCap(need: number): void {
+    if (need <= this.wireBuf.byteLength) return
+    let cap = this.wireBuf.byteLength
+    while (cap < need) cap *= 2
+    const next = new Uint8Array(cap)
+    next.set(this.wireBuf.subarray(0, this.wireLen))
+    this.wireBuf = next
+  }
+
+  private appendWireBytes(bytes: Uint8Array, withComma: boolean): void {
+    const hasMessages = this.wireLen > this.prefixBytes.byteLength
+    const extra = bytes.byteLength + (withComma && hasMessages ? 1 : 0)
+    this.ensureWireCap(this.wireLen + extra)
+    if (withComma && hasMessages) {
       this.wireBuf[this.wireLen++] = 44 // ','
     }
     this.wireBuf.set(bytes, this.wireLen)
@@ -521,29 +582,23 @@ export class FastClaudeSession {
   }
 
   private buildRequestBytes(extraChunks: Uint8Array[]): Uint8Array {
+    const hasMessages = this.wireLen > this.prefixBytes.byteLength
     let extraLen = 0
     for (let i = 0; i < extraChunks.length; i++) {
-      if (this.wireLen > 0 || i > 0) extraLen += 1
+      if (hasMessages || i > 0) extraLen += 1
       extraLen += extraChunks[i]!.byteLength
     }
-    const out = new Uint8Array(
-      this.prefixBytes.byteLength + this.wireLen + extraLen + this.suffixBytes.byteLength,
-    )
-    let off = 0
-    out.set(this.prefixBytes, off)
-    off += this.prefixBytes.byteLength
-    if (this.wireLen > 0) {
-      out.set(this.wireBuf.subarray(0, this.wireLen), off)
-      off += this.wireLen
-    }
+    const total = this.wireLen + extraLen + this.suffixBytes.byteLength
+    this.ensureWireCap(total)
+    let off = this.wireLen
     for (let i = 0; i < extraChunks.length; i++) {
-      if (this.wireLen > 0 || i > 0) out[off++] = 44
+      if (hasMessages || i > 0) this.wireBuf[off++] = 44
       const c = extraChunks[i]!
-      out.set(c, off)
+      this.wireBuf.set(c, off)
       off += c.byteLength
     }
-    out.set(this.suffixBytes, off)
-    return out
+    this.wireBuf.set(this.suffixBytes, off)
+    return this.wireBuf.subarray(0, total)
   }
 
   private ensureLoaded(): 'ok' | 'fallback' {
@@ -582,7 +637,7 @@ export class FastClaudeSession {
     this.schemaReady = true
     if (wireSlice) this.appendWireBytes(wireSlice, false)
     for (const p of reply.seen_prompts) {
-      this.seenPrompts.add(p)
+      this.rememberSeenPrompt(p)
     }
     this.loaded = true
     return 'ok'
@@ -622,8 +677,11 @@ export class FastClaudeSession {
     if (Array.isArray(input.images) && input.images.length > 0) return 'fallback'
     if (input.instruction_revision !== undefined) return 'fallback'
     if (this.ensureLoaded() === 'fallback') return 'fallback'
-    if (this.seenPrompts.has(input.request_id)) {
-      const existing = this.completed.get(input.request_id) ?? {
+    if (this.hasSeenPrompt(input.request_id)) {
+      const existing =
+        this.lastCompletedId === input.request_id && this.lastCompletedView
+          ? this.lastCompletedView
+          : {
         report: { request_id: input.request_id, status: 'completed' },
         first_seq: this.seq,
         last_seq: this.seq,
@@ -862,7 +920,7 @@ export class FastClaudeSession {
         rounds: sealRounds,
         cost: 0,
       }
-      const sealedBytes = this.engine.fast_seal!(encoder.encode(JSON.stringify(sealReq)))
+      const sealedBytes = this.engine.fast_seal!(this.encodeIntoScratch(JSON.stringify(sealReq)))
       const parts = decodeSealParts(sealedBytes)
       this.sessionKey = parts.sessionKey
       if (needTemplate) {
@@ -914,7 +972,7 @@ export class FastClaudeSession {
     this.seq = nextSeq
     this.turnOrdinal++
     this.callNext = callCursor
-    this.seenPrompts.add(turn.request_id)
+    this.rememberSeenPrompt(turn.request_id)
     this.queued = null
 
     const view: Contracts.TurnView = {
@@ -929,14 +987,14 @@ export class FastClaudeSession {
       cancel_requested: false,
       metadata: turn.metadata,
     }
-    this.completed.set(turn.request_id, view)
+    this.lastCompletedId = turn.request_id
+    this.lastCompletedView = view
     return { idle: false, request_id: turn.request_id, waiting: false }
   }
 
   turn(scope: string, requestId: string): Contracts.TurnView | undefined | 'fallback' {
     if (scope !== this.scope) return 'fallback'
-    const hit = this.completed.get(requestId)
-    if (hit) return hit
+    if (this.lastCompletedId === requestId && this.lastCompletedView) return this.lastCompletedView
     return 'fallback'
   }
 

@@ -794,6 +794,11 @@ fn harness_client_id(turn: &str, ordinal: u64) -> ClientId {
     id
 }
 
+std::thread_local! {
+    static FAST_DELTA: std::cell::RefCell<Option<(u64, u64, usize, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn run_seal(req: SealRequest) -> Result<Vec<u8>, String> {
     let session = Session::new(req.session_id.clone());
     let key_u64 = session.key();
@@ -891,20 +896,51 @@ fn run_seal(req: SealRequest) -> Result<Vec<u8>, String> {
     )
     .map_err(|e| e.to_string())?;
 
+    // Rolling-window delta encoding (0x44/0x45), 100% compatible with gatelog::rebuild_gate_rows.
+    let whole = req.seq == 1 || (req.seq - 1) % 128 == 0;
+    let stored_bytes: Vec<u8> = FAST_DELTA.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let prev = state.as_ref().filter(|(k, at, _, _)| {
+            !whole && *k == key_u64 && at.checked_add(1) == Some(req.seq)
+        });
+        let delta = nanocode::gates::log::delta::encode(
+            key_u64,
+            &encoded.bytes,
+            encoded
+                .plain_bytes
+                .as_ref()
+                .map(|(lvl, buf)| (*lvl, buf.as_slice())),
+            prev.map(|(_, _, last_len, buf)| {
+                let win: &[u8] = buf;
+                let tail = &win[win.len().saturating_sub(*last_len)..];
+                (tail, win)
+            }),
+        );
+        if let Some(plain) = delta.plain {
+            let last_len = plain.len();
+            let prev_win = prev.map_or(&[][..], |(_, _, _, buf)| buf.as_slice());
+            let win = nanocode::gates::log::delta::append_window(prev_win, &plain);
+            *state = Some((key_u64, req.seq, last_len, win));
+        } else {
+            *state = None;
+        }
+        delta.row.unwrap_or(encoded.bytes)
+    });
+
     let (meta_key, meta_blob) = match req.meta_json {
         Some(m) => (record_key(&session), m.into_bytes()),
         None => (Vec::new(), Vec::new()),
     };
 
     let mut out =
-        Vec::with_capacity(64 + template_blob.len() + meta_blob.len() + encoded.bytes.len());
+        Vec::with_capacity(64 + template_blob.len() + meta_blob.len() + stored_bytes.len());
     out.push(0u8);
     put(&mut out, key_str.as_bytes());
     put(&mut out, &template_digest);
     put(&mut out, &template_blob);
     put(&mut out, &meta_key);
     put(&mut out, &meta_blob);
-    put(&mut out, &encoded.bytes);
+    put(&mut out, &stored_bytes);
     Ok(out)
 }
 

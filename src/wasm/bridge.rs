@@ -327,7 +327,7 @@ pub fn encode_tag_f64(tag: OpTag, value: f64) -> Vec<u8> {
 
 
 pub async fn request(request: Value) -> Reply {
-    send(encode(&request), None::<&[u8]>).await
+    send_encoded(&request, None::<&[u8]>).await
 }
 
 pub async fn request_binary(bytes: Vec<u8>) -> Reply {
@@ -342,25 +342,44 @@ pub async fn bytes_binary(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Value> {
     optional(request_binary(bytes).await)
 }
 
-struct Measured(usize);
-
-impl std::io::Write for Measured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+thread_local! {
+    static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1024));
 }
 
 fn encode(request: &impl serde::Serialize) -> Vec<u8> {
-    let mut measured = Measured(0);
-    serde_json::to_writer(&mut measured, request).expect("measure host request");
-    let mut bytes = Vec::with_capacity(measured.0);
+    let mut bytes = Vec::with_capacity(256);
     serde_json::to_writer(&mut bytes, request).expect("encode host request");
     bytes
+}
+
+async fn send_encoded(request: &impl serde::Serialize, body: Option<impl AsRef<[u8]>>) -> Reply {
+    let id = NEXT.with_borrow_mut(|next| {
+        *next = next
+            .checked_add(1)
+            .expect("host request identifier overflow");
+        *next
+    });
+    let (sender, receiver) = oneshot::channel();
+    PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
+    let guard = Pending(id);
+    ENCODE_BUF.with_borrow_mut(|bytes| {
+        bytes.clear();
+        serde_json::to_writer(&mut *bytes, request).expect("encode host request");
+        match &body {
+            Some(body) => unsafe {
+                let body = body.as_ref();
+                dispatch_body(id, bytes.as_ptr(), bytes.len(), body.as_ptr(), body.len());
+            },
+            None => unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) },
+        }
+        if bytes.capacity() > 64 * 1024 {
+            *bytes = Vec::with_capacity(1024);
+        }
+    });
+    drop(body);
+    let response = receiver.await.expect("host request sender dropped");
+    drop(guard);
+    response
 }
 
 async fn send(bytes: Vec<u8>, body: Option<impl AsRef<[u8]>>) -> Reply {
@@ -392,7 +411,7 @@ pub async fn call(request: Value) -> Result<Value, Value> {
 }
 
 pub async fn call_with(request: &impl serde::Serialize) -> Result<Value, Value> {
-    settle(send(encode(request), None::<&[u8]>).await)
+    settle(send_encoded(request, None::<&[u8]>).await)
 }
 
 pub fn notify_with(request: &impl serde::Serialize) -> Result<(), String> {
@@ -405,7 +424,7 @@ pub async fn call_bytes_with(
     request: &impl serde::Serialize,
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, Value> {
-    match send(encode(request), body).await {
+    match send_encoded(request, body).await {
         Reply::Bytes(bytes) => Ok(bytes),
         reply => settle(reply).and(Err(Value::from("expected a binary host reply"))),
     }
@@ -481,11 +500,11 @@ impl Drop for PushedBody {
 }
 
 pub async fn call_with_body(request: Value, body: impl AsRef<[u8]>) -> Result<Value, Value> {
-    settle(send(encode(&request), Some(body)).await)
+    settle(send_encoded(&request, Some(body)).await)
 }
 
 pub async fn call_framed(request: Value, body: Option<&[u8]>) -> Result<(Value, Vec<u8>), Value> {
-    let mut bytes = match send(encode(&request), body).await {
+    let mut bytes = match send_encoded(&request, body).await {
         Reply::Bytes(bytes) => bytes,
         reply => return settle(reply).and(Err(Value::from("expected a framed host reply"))),
     };
@@ -534,7 +553,7 @@ pub fn settle(reply: Reply) -> Result<Value, Value> {
 }
 
 pub async fn bytes_with(request: Value, body: &[u8]) -> Result<Option<Vec<u8>>, Value> {
-    optional(send(encode(&request), Some(body)).await)
+    optional(send_encoded(&request, Some(body)).await)
 }
 
 fn optional(reply: Reply) -> Result<Option<Vec<u8>>, Value> {
