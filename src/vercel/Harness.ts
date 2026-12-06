@@ -1376,10 +1376,12 @@ async function adopt(
 
   const sessions = rotation.sessions()
   const run = await ctx.world.runs.get(rotated.from, { resolveData: 'none' })
-  const expired = run.expiredAt !== undefined && new Date(run.expiredAt).getTime() <= Date.now()
-  const previous = expired ? undefined : await sessions.inspect(rotated.from)
+  const attribute = run.attributes?.[successorAttribute]
+  const previous =
+    run.status === 'completed' && attribute !== undefined
+      ? undefined
+      : await sessions.inspect(rotated.from)
   const named = (() => {
-    const attribute = run.attributes?.[successorAttribute]
     if (attribute !== undefined || !previous) return attribute
     const record = previous.effects.get(Journal.attempt(previous, { key: rotateKey }))
     return record?.status === 'completed' ? record.output : undefined

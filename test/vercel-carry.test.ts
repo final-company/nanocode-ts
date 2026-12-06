@@ -47,33 +47,38 @@ test('an unadopted rotated successor recovers a prompt stranded on its completed
   }
 })
 
-test('a carried run opens after the World deleted the data of every run before it', async () => {
-  const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
-  try {
-    const written = child(['run', dir, '1', '12', 'default'])
-    const head = written.runs.at(-1)!
-    assert.ok(written.runs.length >= 3, JSON.stringify(written.runs))
-    assert.deepEqual(head.carried, [head.run])
+for (const [label, until] of [
+  ['at the turn that rotated it', ['12', 'rotated']],
+  ['after 10 turns', ['10']],
+] as const)
+  test(`a rotated head run opens ${label} once the World purged every run before it`, async () => {
+    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
+    try {
+      const written = child(['run', dir, '1', ...until.slice(0, 1), 'default', ...until.slice(1)])
+      assert.ok(written.runs.length >= 3, JSON.stringify(written.runs))
 
-    const local = Path.dirname(createRequire(import.meta.url).resolve('@workflow/world-local'))
-    const [{ databaseFor }, { purgeRunData }] = (await Promise.all([
-      import(pathToFileURL(Path.join(local, 'db', 'index.js')).href),
-      import(pathToFileURL(Path.join(local, 'storage', 'run-retention.js')).href),
-    ])) as [
-      { databaseFor(dataDir: string): unknown },
-      { purgeRunData(db: unknown, runId: string): void },
-    ]
-    const db = databaseFor(Path.join(dir, 'world'))
-    for (const run of written.runs.slice(0, -1)) purgeRunData(db, run.run)
+      const local = Path.dirname(createRequire(import.meta.url).resolve('@workflow/world-local'))
+      const [{ databaseFor }, { purgeRunData }] = (await Promise.all([
+        import(pathToFileURL(Path.join(local, 'db', 'index.js')).href),
+        import(pathToFileURL(Path.join(local, 'storage', 'run-retention.js')).href),
+      ])) as [
+        { databaseFor(dataDir: string): unknown },
+        { purgeRunData(db: unknown, runId: string): void },
+      ]
+      const db = databaseFor(Path.join(dir, 'world'))
+      for (const run of written.runs.slice(0, -1)) purgeRunData(db, run.run)
 
-    const read = child(['read', dir, '0', '0', '1'])
-    assert.equal(read.answered, true)
-    const continued = child(['run', dir, '13', '24', '1'])
-    assert.deepEqual(continued.prompts, turns(1, 24))
-  } finally {
-    Fs.rmSync(dir, { force: true, recursive: true })
-  }
-})
+      const resumed = child(['resume', dir, written.lastRequest!, '0', '1'])
+      assert.equal(resumed.head, written.runs.at(-1)!.run)
+      assert.equal(resumed.answered, true)
+      assert.ok(resumed.batches! > 0)
+      const first = written.last! + 1
+      const continued = child(['run', dir, String(first), String(first + 11), '1'])
+      assert.deepEqual(continued.prompts, turns(1, first + 11))
+    } finally {
+      Fs.rmSync(dir, { force: true, recursive: true })
+    }
+  })
 
 for (const carry of ['1'])
   test(`a rotated session ${carry === '1' ? 'with' : 'without'} gateLog.rotate.carry resolves, reads and continues after the World deleted every earlier run's data`, () => {
