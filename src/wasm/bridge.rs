@@ -103,6 +103,16 @@ impl nanocode::claude::WireChunkStore for HostChunkStore {
         String::from_utf8(buf).ok().map(std::sync::Arc::from)
     }
 
+    fn read_range(&self, id: u64, range: std::ops::Range<usize>) -> Option<String> {
+        let lo = id as u32;
+        let hi = (id >> 32) as u32;
+        let mut buf = vec![0_u8; range.len()];
+        if unsafe { chunk_read(lo, hi, range.start, buf.as_mut_ptr(), buf.len()) } == 0 {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    }
+
     fn drop_chunk(&self, id: u64) {
         let lo = id as u32;
         let hi = (id >> 32) as u32;
