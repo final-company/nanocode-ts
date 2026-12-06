@@ -357,8 +357,38 @@ function pinSpecVersion(): void {
   process.env.WORKFLOW_SPEC_VERSION ??= '8'
 }
 
+const worldPageSize = 512
+
+type LocalWorldNode = {
+  env?: Record<string, string | undefined>
+  getBuiltinModule?: (id: string) => unknown
+}
+
+function createLocalWorld(): void {
+  const node = (globalThis as { process?: LocalWorldNode }).process
+  const env = node?.env
+  if (!env || typeof node.getBuiltinModule !== 'function') return
+  const target = env.WORKFLOW_TARGET_WORLD || (env.VERCEL_DEPLOYMENT_ID ? 'vercel' : 'local')
+  if (target !== 'local' && target !== '@workflow/world-local') return
+  const fs = node.getBuiltinModule('node:fs') as typeof import('node:fs') | undefined
+  const path = node.getBuiltinModule('node:path') as typeof import('node:path') | undefined
+  const sqlite = node.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
+  if (!fs || !path || !sqlite) return
+  const dir = env.WORKFLOW_LOCAL_DATA_DIR || '.workflow-data'
+  const file = path.join(dir, 'world.db')
+  if (fs.existsSync(file)) return
+  fs.mkdirSync(dir, { recursive: true })
+  const db = new sqlite.DatabaseSync(file)
+  try {
+    db.exec(`PRAGMA page_size = ${worldPageSize}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL`)
+  } finally {
+    db.close()
+  }
+}
+
 export function create(options: create.Options = {}): create.ReturnType {
   pinSpecVersion()
+  createLocalWorld()
   const tools = new Map((options.tools ?? []).map((tool) => [tool.name, tool]))
   const definitions = [...tools.values()].map((tool) => ({
     name: tool.name,
