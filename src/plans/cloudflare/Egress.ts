@@ -79,6 +79,10 @@ export function binding<E>(options: binding.Options<E>): (env: E) => PrivateBind
     const key = JSON.stringify([account, provider])
     const known = remembered.get(key)
     if (known) return known
+    if (remembered.size >= 1024) {
+      const oldest = remembered.keys().next().value
+      if (oldest !== undefined) remembered.delete(oldest)
+    }
     const created: Core.Remembered = { injection: undefined }
     remembered.set(key, created)
     return created

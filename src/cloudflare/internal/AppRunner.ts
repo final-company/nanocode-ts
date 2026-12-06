@@ -237,7 +237,11 @@ type HeldSpare = {
   spare: Contracts.SpareSocket
 }
 
-type Subscribing = { provider: Contracts.ModelProvider; result: Promise<boolean> }
+type Subscribing = {
+  model: string | undefined
+  provider: Contracts.ModelProvider
+  result: Promise<boolean>
+}
 
 type RunnerRef<E extends App.Env> = {
   abort: AbortController
@@ -771,8 +775,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   const subscribes =
     app.subscription ??
     (plans &&
-      ((account: string, env: E, provider: Contracts.ModelProvider) =>
-        plans.subscription(account, env as E & Plans.Env, planProvider(provider))))
+      ((account: string, env: E, provider: Contracts.ModelProvider, model?: string) =>
+        plans.subscription(account, env as E & Plans.Env, planProvider(provider, model))))
   const offered: readonly Contracts.Payer[] =
     app.payers ?? (plans || app.subscription ? ['deployment', 'plan'] : ['deployment'])
   const warm = new Map<string, WarmSession<E>>()
@@ -1310,11 +1314,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   ): Subscribing | undefined {
     const provider =
       (input.provider as Contracts.ModelProvider | undefined) ?? descriptor.provider ?? 'claude'
+    const model = (input.model as string | undefined) ?? descriptor.model
     const payer = (input.payer as Contracts.Payer | undefined) ?? descriptor.payer
     if (!subscribes || payer === 'deployment' || payer === 'wallet') return undefined
-    const result = Promise.resolve(subscribes(descriptor.account_id, env, provider))
+    const result = Promise.resolve(subscribes(descriptor.account_id, env, provider, model))
     result.catch(() => undefined)
-    return { provider, result }
+    return { model, provider, result }
   }
 
   async function resolveSubscription(
@@ -1325,10 +1330,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     started?: Subscribing,
   ): Promise<void> {
     if (!subscribes || payer === 'deployment' || payer === 'wallet') return
+    const model = descriptor.model
     const result =
-      started?.provider === provider
+      started?.provider === provider && started.model === model
         ? await started.result
-        : await subscribes(descriptor.account_id, env, provider)
+        : await subscribes(descriptor.account_id, env, provider, model)
     if (provider === 'codex') descriptor.codex_subscription = result
     else descriptor.subscription = result
   }
@@ -3712,7 +3718,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               },
               model,
               ...(session.ref.descriptor.payer ? { payer: session.ref.descriptor.payer } : {}),
-              provider,
+              provider: planProvider(provider, model),
               subscription: session.ref.descriptor.subscription,
             }),
           },

@@ -2586,6 +2586,7 @@ export declare namespace create {
       account: string,
       env: E,
       provider: Contracts.ModelProvider,
+      model?: string,
     ): Promise<boolean> | boolean
     tools?: {
       call(call: HostToolCall, env: E, signal: AbortSignal): Promise<unknown>

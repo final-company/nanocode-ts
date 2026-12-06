@@ -388,11 +388,20 @@ export function create(options: create.Options) {
     if (
       payer === 'plan' &&
       !(owner && (await harness.subscription?.({ account: owner, ...selection })))
-    )
-      return new Response(
-        `sign in to your ${selection.provider === 'codex' ? 'ChatGPT' : 'Claude'} plan first, or choose another payer`,
-        { status: 403 },
-      )
+    ) {
+      const planLabel =
+        selection.provider === 'antigravity'
+          ? 'Antigravity'
+          : selection.provider === 'codex' ||
+              (selection.provider === 'pi' &&
+                Boolean(selection.model) &&
+                !/^(claude|opus|sonnet|haiku|fable)/i.test(selection.model!))
+            ? 'ChatGPT'
+            : 'Claude'
+      return new Response(`sign in to your ${planLabel} plan first, or choose another payer`, {
+        status: 403,
+      })
+    }
     const config = {
       ...hand,
       ...(owner ? { account: owner } : {}),

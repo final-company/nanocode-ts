@@ -29,10 +29,17 @@ export function create(options: Options, account: Options['account']): create.Re
     (await routes(request)) ?? Response.json({ error: 'plan route not found' }, { status: 404 })
   const subscription = Egress.subscription(plans)
   return {
-    subscription: async (session) =>
-      Client.serves(session.provider, session.model)
-        ? await subscription({ ...session, provider: session.provider })
-        : undefined,
+    subscription: async (session) => {
+      const provider =
+        session.provider === 'pi'
+          ? !session.model || /^(claude|opus|sonnet|haiku|fable)/i.test(session.model)
+            ? 'claude'
+            : 'codex'
+          : session.provider
+      return Client.serves(provider, session.model)
+        ? await subscription({ ...session, provider })
+        : undefined
+    },
     routes: { GET: handle, POST: handle, DELETE: handle },
   }
 }

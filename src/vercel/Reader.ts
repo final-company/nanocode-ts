@@ -48,7 +48,7 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
         ...(session.code_mode === false ? { code_mode: false } : {}),
         ...(session.log_query ? { log_query: true } : {}),
         subscription: false,
-        endpoint: Gateway.endpoint(session.provider),
+        endpoint: Gateway.endpoint(session.provider, session.model),
         tools: (session.tools ?? []).map((name) => ({
           description: '',
           name,

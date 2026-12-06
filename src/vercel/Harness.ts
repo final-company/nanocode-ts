@@ -579,10 +579,10 @@ export function create(options: create.Options = {}): create.ReturnType {
                 ? { google: { auth: 'antigravity' as const } }
                 : {}),
               endpoint: plan
-                ? Gateway.planEndpoint(session.provider)
+                ? Gateway.planEndpoint(session.provider, session.model)
                 : wallet
-                  ? Gateway.walletEndpoint(session.provider)
-                  : (options.endpoint ?? Gateway.endpoint(session.provider)),
+                  ? Gateway.walletEndpoint(session.provider, session.model)
+                  : (options.endpoint ?? Gateway.endpoint(session.provider, session.model)),
               gateway: plan || wallet ? undefined : gateway,
               event_coalesce_ms: defaultEventCoalesceMs,
               stream_tool_input: true,
@@ -843,7 +843,7 @@ export function create(options: create.Options = {}): create.ReturnType {
             ...(options.gateLog?.durableSubagents ? { subagent_facts: 'list' } : {}),
             ...((session.code_mode ?? options.codeMode) === false ? { code_mode: false } : {}),
             subscription: false,
-            endpoint: options.endpoint ?? Gateway.endpoint(session.provider),
+            endpoint: options.endpoint ?? Gateway.endpoint(session.provider, session.model),
             gateway,
             ...(session.log_query ? { log_query: true } : {}),
             tools: definitions,

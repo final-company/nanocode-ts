@@ -2,7 +2,10 @@ import * as assert from 'node:assert/strict'
 import { test } from 'node:test'
 import * as Cloudflare from '../../src/plans/cloudflare/Egress.ts'
 import * as Egress from '../../src/plans/Egress.ts'
-import type * as Plans from '../../src/plans/Plans.ts'
+import * as Plans from '../../src/plans/Plans.ts'
+import * as Store from '../../src/plans/Store.ts'
+import * as VercelEgress from '../../src/plans/vercel/Egress.ts'
+import * as VercelGateway from '../../src/vercel/Gateway.ts'
 import * as Routes from '../../src/plans/Routes.ts'
 import { server } from './fixtures.ts'
 
@@ -269,4 +272,52 @@ test('the sign-in routes serve the signed-in account and refuse anonymous reques
     ))!.status,
     400,
   )
+})
+
+test('Plans.inject never puts raw Bearer tokens in generation and populates expires_at', async () => {
+  let issued = 0
+  const fake = server({
+    'POST https://platform.claude.com/v1/oauth/token': () => {
+      issued++
+      return Response.json({
+        access_token: `secret-access-${issued}`,
+        refresh_token: `secret-refresh-${issued}`,
+        expires_in: 3600,
+        scope: 'user:profile user:inference',
+        token_type: 'Bearer',
+        account: { uuid: 'acct-1' },
+        organization: { uuid: 'org-1' },
+      })
+    },
+    'GET https://api.anthropic.com/api/oauth/profile': () =>
+      Response.json({ account: { uuid: 'acct-1' }, organization: { uuid: 'org-1' } }),
+  })
+  const acct = Plans.account(Store.memory(), { account: 'owner', fetch: fake.fetch })
+  const started = await acct.signIn({ provider: 'claude' })
+  assert.equal(started.provider, 'claude')
+  const state = new URL(
+    (started as { authorization_url: string }).authorization_url,
+  ).searchParams.get('state')!
+  await acct.complete({ provider: 'claude', code: `code-1#${state}` })
+  const injection = await acct.inject('claude')
+  assert.equal(injection.generation, '0')
+  assert.ok(!injection.generation.includes('secret-access-'))
+  assert.equal(typeof injection.expires_at, 'number')
+  await acct.rejected('claude', { generation: injection.generation })
+  const refreshed = await acct.inject('claude')
+  assert.equal(refreshed.generation, '1')
+  assert.equal(refreshed.headers.authorization, 'Bearer secret-access-2')
+})
+
+test('Vercel plans caches accounts per owner and resolves pi endpoints by model family', () => {
+  const resolver = VercelEgress.plans({
+    secret: '0123456789abcdef0123456789abcdef',
+    store: Store.memory(),
+  })
+  assert.equal(resolver('acct-a'), resolver('acct-a'))
+  assert.notEqual(resolver('acct-a'), resolver('acct-b'))
+  assert.match(VercelGateway.planEndpoint('pi', 'claude-sonnet-5-5'), /api\.anthropic\.com/)
+  assert.match(VercelGateway.planEndpoint('pi', 'gpt-6.2-sol'), /chatgpt\.com\/backend-api\/codex/)
+  assert.match(VercelGateway.endpoint('pi', 'gpt-6.2-sol'), /\/v1$/)
+  assert.match(VercelGateway.endpoint('pi', 'claude-sonnet-5-5'), /\/v1\/messages$/)
 })

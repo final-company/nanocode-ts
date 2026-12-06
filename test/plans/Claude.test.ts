@@ -136,3 +136,45 @@ test('a token expiring within the refresh margin refreshes before use and dedupl
   assert.equal(second.headers.authorization, 'Bearer access-2')
   assert.equal(fake.issued(), 2)
 })
+
+test('transient 503 during refresh preserves the refresh token and recovers on retry', async () => {
+  let failRefresh = false
+  let issued = 0
+  const fake = server({
+    'POST https://platform.claude.com/v1/oauth/token': ({ body }) => {
+      const parsed = JSON.parse(body) as { grant_type: string }
+      if (parsed.grant_type === 'refresh_token' && failRefresh)
+        return Response.json({ error: 'temporarily_unavailable' }, { status: 503 })
+      issued++
+      return Response.json({
+        access_token: `access-${issued}`,
+        refresh_token: `refresh-${issued}`,
+        expires_in: 3600,
+        scope: 'user:profile user:inference user:sessions:claude_code',
+        token_type: 'Bearer',
+        account: { uuid: 'account-1' },
+        organization: { uuid: 'org-1' },
+      })
+    },
+    'GET https://api.anthropic.com/api/oauth/profile': () =>
+      Response.json({ account: { uuid: 'account-1' }, organization: { uuid: 'org-1' } }),
+  })
+  const store = Store.memory()
+  const plan = Claude.create(store, { key: 'plan', fetch: fake.fetch })
+  const login = await plan.start()
+  const state = new URL(login.authorization_url).searchParams.get('state')!
+  await plan.complete(`code-1#${state}`)
+
+  const first = await plan.authorization()
+  assert.equal(first.generation, 0)
+  await plan.reject(String(first.generation))
+
+  failRefresh = true
+  await assert.rejects(plan.authorization(), Claude.ProviderRejectedError)
+  assert.equal((await plan.status()).state, 'authenticated')
+
+  failRefresh = false
+  const recovered = await plan.authorization()
+  assert.equal(recovered.headers.authorization, 'Bearer access-2')
+  assert.equal(recovered.generation, 1)
+})

@@ -129,3 +129,29 @@ test('only auth.openai.com or a loopback issuer may sign in', () => {
     ChatGpt.InvalidError,
   )
 })
+
+test('a revoked refresh token clears stored credentials and rejects expired tokens', async () => {
+  let revoke = false
+  const fake = openai({ expiresIn: 3600 })
+  const wrapped: typeof fake.fetch = (url, init) => {
+    if (revoke && String(url).endsWith('/oauth/token'))
+      return Promise.resolve(
+        Response.json({ error: { code: 'refresh_token_reused' } }, { status: 400 }),
+      )
+    return fake.fetch(url, init)
+  }
+  const store = Store.memory()
+  const { plan: initial } = await signedIn(store, fake)
+  assert.equal((await initial.status()).state, 'authenticated')
+  const plan = ChatGpt.create(store, { key: 'plan', fetch: wrapped, issuer })
+
+  revoke = true
+  const realNow = Date.now
+  Date.now = () => realNow() + 4_000_000
+  try {
+    await assert.rejects(plan.credential(), ChatGpt.LoginRequiredError)
+    assert.equal((await plan.status()).state, 'signed_out')
+  } finally {
+    Date.now = realNow
+  }
+})

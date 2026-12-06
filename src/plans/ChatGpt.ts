@@ -36,6 +36,7 @@ export type Status =
 export type Credential = {
   access_token: string
   account_id: string
+  expires_at: number | null
   fedramp: boolean
   /** Generation of the credential, which a rejected request names to `recover`. */
   generation: number
@@ -186,8 +187,10 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
         ['refresh_token_expired', 'refresh_token_reused', 'refresh_token_invalidated'].includes(
           code,
         )
-      )
+      ) {
+        await commit(reloaded.revision, {}).catch(() => undefined)
         throw new LoginRequiredError(code)
+      }
       throw new HostError(code)
     }
 
@@ -210,9 +213,24 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
     if (!stored) throw new NotAuthenticatedError('ChatGPT subscription is not authenticated')
     validate(stored)
     if (typeof stored.expires_at === 'number' && stored.expires_at <= Http.now() + refreshEarlyMs) {
-      await refreshIfCurrent(stored.generation).catch(() => undefined)
+      let refreshError: unknown
+      try {
+        await refreshIfCurrent(stored.generation)
+      } catch (error) {
+        refreshError = error
+      }
       const refreshed = (await load()).state.credential
-      if (!refreshed) throw new NotAuthenticatedError('ChatGPT subscription is not authenticated')
+      if (!refreshed) {
+        if (refreshError instanceof LoginRequiredError) throw refreshError
+        throw new NotAuthenticatedError('ChatGPT subscription is not authenticated')
+      }
+      if (
+        refreshError !== undefined &&
+        (refreshError instanceof LoginRequiredError ||
+          refreshError instanceof NotAuthenticatedError ||
+          (typeof refreshed.expires_at === 'number' && refreshed.expires_at <= Http.now()))
+      )
+        throw refreshError
       return snapshot(refreshed)
     }
     return snapshot(stored)
@@ -366,6 +384,7 @@ function snapshot(credential: StoredCredential): Credential {
   return {
     access_token: credential.access_token,
     account_id: credential.account_id,
+    expires_at: credential.expires_at ?? null,
     fedramp: credential.fedramp,
     generation: credential.generation,
   }

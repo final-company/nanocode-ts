@@ -62,7 +62,11 @@ export type Status =
 export type Login = { authorization_url: string; expires_at: number }
 
 /** Request headers of a signed-in plan, and the token they carry so a rejection can name it. */
-export type Authorization = { headers: { authorization: string; 'anthropic-beta': string } }
+export type Authorization = {
+  headers: { authorization: string; 'anthropic-beta': string }
+  expires_at: number
+  generation: number
+}
 
 /** Claude plan of one store key. */
 export type Subscription = {
@@ -139,8 +143,8 @@ type State =
   | { kind: 'AccountOnHold' }
   | { kind: 'Pending'; verifier: string; state: string; redirect: string; expires_at: number }
   | { kind: 'Exchanging' }
-  | { kind: 'Validating'; token: Token; prior: Identity | null }
-  | { kind: 'Ready'; token: Token; identity: Identity }
+  | { kind: 'Validating'; token: Token; prior: Identity | null; generation?: number }
+  | { kind: 'Ready'; token: Token; identity: Identity; generation?: number }
 
 type Envelope = { version: 1; binding: string; state: State }
 
@@ -211,6 +215,7 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
     revision: number,
     token: Token,
     prior: Identity | null,
+    generation: number,
   ): Promise<void> => {
     const response = await request(
       'GET',
@@ -225,7 +230,12 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
     )
     if (response.status !== 200) {
       if (response.status === 401)
-        await save(revision, { kind: 'Validating', token: { ...token, expires_at: 0 }, prior })
+        await save(revision, {
+          kind: 'Validating',
+          token: { ...token, expires_at: 0 },
+          prior,
+          generation,
+        })
       throw new ProviderRejectedError(`the profile endpoint answered HTTP ${response.status}`)
     }
 
@@ -251,7 +261,7 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
       await save(revision, { kind: 'SignedOut' })
       throw new InvalidError('the signed-in account changed')
     }
-    await save(revision, { kind: 'Ready', token, identity })
+    await save(revision, { kind: 'Ready', token, identity, generation })
   }
 
   const exchange = async (
@@ -259,19 +269,36 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
     body: Record<string, string>,
     old: Token | undefined,
     prior: Identity | null,
+    nextGeneration: number,
+    priorGeneration?: number,
   ): Promise<void> => {
     let claim = claimed
+    const restore = async () => {
+      if (old && prior)
+        await save(claim, {
+          kind: 'Ready',
+          token: old,
+          identity: prior,
+          generation: priorGeneration ?? 0,
+        }).catch(() => undefined)
+    }
     const headers = { 'content-type': 'application/json' }
-    let response = await request('POST', settings.token_url, headers, JSON.stringify(body), 30_000)
-    if (response.status === 400 && old && providerError(response.body) === 'invalid_scope') {
-      claim = await save(claim, { kind: 'Exchanging' })
-      response = await request(
-        'POST',
-        settings.token_url,
-        headers,
-        JSON.stringify({ ...body, scope: old.scopes.join(' ') }),
-        30_000,
-      )
+    let response: { status: number; body: string }
+    try {
+      response = await request('POST', settings.token_url, headers, JSON.stringify(body), 30_000)
+      if (response.status === 400 && old && providerError(response.body) === 'invalid_scope') {
+        claim = await save(claim, { kind: 'Exchanging' })
+        response = await request(
+          'POST',
+          settings.token_url,
+          headers,
+          JSON.stringify({ ...body, scope: old.scopes.join(' ') }),
+          30_000,
+        )
+      }
+    } catch (error) {
+      await restore()
+      throw error
     }
     if (response.status !== 200) {
       const error = providerError(response.body)
@@ -283,6 +310,7 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
         await save(claim, { kind: 'SignedOut' })
         throw new LoginRequiredError('the sign-in was refused; sign in again')
       }
+      await restore()
       throw new ProviderRejectedError(
         `the token endpoint answered HTTP ${response.status}${error ? ` (${error})` : ''}`,
       )
@@ -343,17 +371,28 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
       ),
     }
 
-    const next = await save(claim, { kind: 'Validating', token, prior })
+    const next = await save(claim, {
+      kind: 'Validating',
+      token,
+      prior,
+      generation: nextGeneration,
+    })
     const loaded = await load()
     if (loaded.revision !== next || loaded.state.kind !== 'Validating')
       throw new ConflictError('the stored state changed')
-    await validateProfile(loaded.revision, loaded.state.token, loaded.state.prior)
+    await validateProfile(
+      loaded.revision,
+      loaded.state.token,
+      loaded.state.prior,
+      loaded.state.generation ?? nextGeneration,
+    )
   }
 
   const refreshToken = async (
     revision: number,
     token: Token,
     prior: Identity | null,
+    generation: number,
   ): Promise<void> => {
     if (token.refresh_expires_at !== null && Http.now() >= token.refresh_expires_at) {
       await save(revision, { kind: 'SignedOut' })
@@ -380,26 +419,35 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
       },
       token,
       prior,
+      generation + 1,
+      generation,
     )
   }
 
-  const resumeValidation = (revision: number, token: Token, prior: Identity | null) =>
+  const resumeValidation = (
+    revision: number,
+    token: Token,
+    prior: Identity | null,
+    generation: number,
+  ) =>
     token.expires_at - Http.now() <= settings.refresh_margin_millis
-      ? refreshToken(revision, token, prior)
-      : validateProfile(revision, token, prior)
+      ? refreshToken(revision, token, prior, generation)
+      : validateProfile(revision, token, prior, generation)
 
   const resolve = async (): Promise<Authorization> => {
     for (let attempt = 0; attempt < retries; attempt++) {
       const { revision, state } = await load()
       try {
         switch (state.kind) {
-          case 'Ready':
+          case 'Ready': {
+            const generation = state.generation ?? 0
             if (state.token.expires_at - Http.now() > settings.refresh_margin_millis)
-              return headersOf(state.token)
-            await refreshToken(revision, state.token, state.identity)
+              return headersOf(state.token, generation)
+            await refreshToken(revision, state.token, state.identity, generation)
             continue
+          }
           case 'Validating':
-            await resumeValidation(revision, state.token, state.prior)
+            await resumeValidation(revision, state.token, state.prior, state.generation ?? 0)
             continue
           case 'Exchanging':
             throw new ExchangeUncertainError('a token exchange was interrupted; sign in again')
@@ -448,7 +496,8 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
     },
     async complete(input) {
       const { revision, state } = await load()
-      if (state.kind === 'Validating') await resumeValidation(revision, state.token, state.prior)
+      if (state.kind === 'Validating')
+        await resumeValidation(revision, state.token, state.prior, state.generation ?? 0)
       else if (state.kind === 'Pending') {
         if (Http.now() >= state.expires_at)
           throw new LoginRequiredError('the sign-in expired; start again')
@@ -466,6 +515,7 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
           },
           undefined,
           null,
+          0,
         )
       } else if (state.kind === 'Exchanging')
         throw new ExchangeUncertainError('a token exchange was interrupted; sign in again')
@@ -502,17 +552,16 @@ export function create(store: Store.Store, options: create.Options): Subscriptio
     async reject(authorization) {
       for (let attempt = 0; attempt < retries; attempt++) {
         const { revision, state } = await load()
-        if (
-          state.kind !== 'Ready' ||
-          authorization !== bearer(state.token.access) ||
-          state.token.expires_at === 0
-        )
+        if (state.kind !== 'Ready' || state.token.expires_at === 0) return
+        const generation = state.generation ?? 0
+        if (authorization !== String(generation) && authorization !== bearer(state.token.access))
           return
         try {
           await save(revision, {
             kind: 'Ready',
             token: { ...state.token, expires_at: 0 },
             identity: state.identity,
+            generation,
           })
           return
         } catch (error) {
@@ -582,8 +631,12 @@ function ordered(settings: Config): Config {
   }
 }
 
-function headersOf(token: Token): Authorization {
-  return { headers: { authorization: bearer(token.access), 'anthropic-beta': oauthBeta } }
+function headersOf(token: Token, generation: number): Authorization {
+  return {
+    headers: { authorization: bearer(token.access), 'anthropic-beta': oauthBeta },
+    expires_at: token.expires_at,
+    generation,
+  }
 }
 
 function bearer(value: string): string {

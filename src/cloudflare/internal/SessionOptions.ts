@@ -487,16 +487,23 @@ export function runtime<E extends App.Env>(
         host.dispatching()
         return listing
       }
+      const descriptorProvider = descriptor.provider ?? 'claude'
+      const expectedProvider =
+        descriptorProvider === 'pi'
+          ? !descriptor.model || /^(claude|opus|sonnet|haiku|fable)/i.test(descriptor.model)
+            ? 'claude'
+            : 'codex'
+          : descriptorProvider
       const dispatch: App.ModelDispatch = {
         endpoint: request.endpoint,
         headers: request.headers,
         authority,
         length: request.length,
         origin: request.origin,
-        provider: request.provider ?? descriptor.provider ?? 'claude',
+        provider: request.provider ?? descriptorProvider,
         subagent: request.subagent,
         subscription:
-          request.provider != null && request.provider !== (descriptor.provider ?? 'claude')
+          request.provider != null && request.provider !== expectedProvider
             ? false
             : descriptor.subscription,
         ...(descriptor.payer ? { payer: descriptor.payer } : {}),

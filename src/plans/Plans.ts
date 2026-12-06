@@ -151,7 +151,11 @@ export function account(store: Store.Store, options: account.Options): Account {
       }
       if (provider === 'claude') {
         const authorization = await claude.authorization()
-        return { headers: authorization.headers, generation: authorization.headers.authorization }
+        return {
+          headers: authorization.headers,
+          generation: String(authorization.generation),
+          expires_at: authorization.expires_at,
+        }
       }
       const credential = await chatgpt.credential()
       const headers: Record<string, string> = {
@@ -162,6 +166,7 @@ export function account(store: Store.Store, options: account.Options): Account {
       return {
         headers,
         generation: String(credential.generation),
+        ...(typeof credential.expires_at === 'number' ? { expires_at: credential.expires_at } : {}),
       }
     },
     async rejected(provider, rejectedOptions) {
