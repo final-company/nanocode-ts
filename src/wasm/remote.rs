@@ -128,6 +128,7 @@ impl ToolSelections {
                 include: Some(
                     nanocode::pi::HAND_TOOLS
                         .iter()
+                        .chain(["Bash", "Edit", "Read", "Write", "exec_command"].iter())
                         .map(|name| (*name).to_owned())
                         .collect(),
                 ),

@@ -1988,7 +1988,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .add_shared_tools(
                 hands
                     .iter()
-                    .filter(|_| !(claude_direct && matches!(family, Provider::Claude)))
+                    .filter(|_| !(matches!(family, Provider::Pi) || (claude_direct && matches!(family, Provider::Claude))))
                     .chain(shared.iter())
                     .cloned()
                     .chain(search(family))

@@ -546,6 +546,9 @@ export async function runSeam9(seed: number): Promise<SeamResult> {
   assert.ok(appRunnerSrc.includes('Contracts.wireProvider(provider, model)'))
   assert.ok(runtimeSrc.includes('!Contracts.isOpenAiModel(init.model)'))
   assert.ok(wasmSrc.includes('Provider::Antigravity | Provider::Pi => true'))
+  assert.ok(wasmSrc.includes('matches!(family, Provider::Pi)'))
+  const remoteSrc = Fs.readFileSync(new URL('../../src/wasm/remote.rs', import.meta.url), 'utf8')
+  assert.ok(remoteSrc.includes('["Bash", "Edit", "Read", "Write", "exec_command"]'))
 
   for (const piModel of [...ANTHROPIC_MODELS, ...OPENAI_MODELS]) {
     const piCfg = SessionOptions.config(
