@@ -12,9 +12,7 @@
   "exclude": [
     "src/cloudflare/App.ts",
     "src/cloudflare/Forward.ts",
-    "src/cloudflare/GateShard.ts",
     "src/cloudflare/Gateway.ts",
-    "src/cloudflare/Handoff.ts",
     "src/cloudflare/Limit.ts",
     "src/cloudflare/Listings.ts",
     "src/cloudflare/Objects.ts",

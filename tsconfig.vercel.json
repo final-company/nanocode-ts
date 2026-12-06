@@ -8,8 +8,6 @@
     "src/machines/vercel/*.ts",
     "src/plans/relay/*.ts",
     "src/plans/vercel/*.ts",
-    "src/sandbox/VercelSandbox.ts",
-    "src/sandbox/vercel.ts",
     "src/vercel/*.ts",
     "src/vercel/internal/*.ts"
   ]

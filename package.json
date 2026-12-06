@@ -53,21 +53,9 @@
       "types": "./dist/cloudflare/index.d.ts",
       "default": "./dist/cloudflare/index.js"
     },
-    "./cloudflare/gate-shard": {
-      "types": "./dist/cloudflare/GateShard.d.ts",
-      "default": "./dist/cloudflare/GateShard.js"
-    },
-    "./cloudflare/limit": {
-      "types": "./dist/cloudflare/Limit.d.ts",
-      "default": "./dist/cloudflare/Limit.js"
-    },
     "./cloudflare/objects": {
       "types": "./dist/cloudflare/Objects.d.ts",
       "default": "./dist/cloudflare/Objects.js"
-    },
-    "./cloudflare/pool": {
-      "types": "./dist/cloudflare/Pool.d.ts",
-      "default": "./dist/cloudflare/Pool.js"
     },
     "./cloudflare/transport": {
       "types": "./dist/cloudflare/Transport.d.ts",
@@ -88,10 +76,6 @@
     "./react": {
       "types": "./dist/react/index.d.ts",
       "default": "./dist/react/index.js"
-    },
-    "./highlight": {
-      "types": "./dist/Highlight.d.ts",
-      "default": "./dist/Highlight.js"
     },
     "./models": {
       "types": "./dist/models.d.ts",
@@ -141,18 +125,6 @@
       "types": "./dist/plans/relay/index.d.ts",
       "default": "./dist/plans/relay/index.js"
     },
-    "./plans/vercel": {
-      "types": "./dist/plans/vercel/index.d.ts",
-      "default": "./dist/plans/vercel/index.js"
-    },
-    "./sandbox/cloudflare": {
-      "types": "./dist/sandbox/cloudflare.d.ts",
-      "default": "./dist/sandbox/cloudflare.js"
-    },
-    "./sandbox/vercel": {
-      "types": "./dist/sandbox/vercel.d.ts",
-      "default": "./dist/sandbox/vercel.js"
-    },
     "./nanocode_board.wasm": "./dist/nanocode_board.wasm",
     "./nanocode_wasm.wasm": "./dist/nanocode_wasm.wasm",
     "./nanocode_wasm_gates.wasm": "./dist/nanocode_wasm_gates.wasm",
@@ -187,7 +159,6 @@
   "peerDependencies": {
     "@pierre/highlights": "^0.2.0",
     "@vercel/oidc": "^3.2.0",
-    "@vercel/sandbox": "^3.9.0",
     "durable-harness": "0.0.1-beta.6 || 0.0.2",
     "postgres": "^4.1.1",
     "react": "^19.0.0",
@@ -198,9 +169,6 @@
       "optional": true
     },
     "@vercel/oidc": {
-      "optional": true
-    },
-    "@vercel/sandbox": {
       "optional": true
     },
     "durable-harness": {
@@ -223,7 +191,6 @@
     "@types/react": "19.3.0",
     "@types/ws": "8.18.2",
     "@vercel/oidc": "3.2.0",
-    "@vercel/sandbox": "3.9.0",
     "@workflow/world-local": "5.6.2",
     "durable-harness": "0.0.2",
     "esbuild": "0.28.2",

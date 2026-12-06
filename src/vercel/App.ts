@@ -172,26 +172,18 @@ export function create(options: create.Options) {
     authorize,
     maxPromptCharacters,
     chaos,
-    marks,
-    traceAudience,
-    runAhead,
-    drive,
     directDriveMs,
-    deadlineMarginMs,
     defaultSelection: chosenDefault,
-    gateLog,
     hands: chosenHands,
     plans: planOptions,
-    payers: chosenPayers,
     payerHarnesses,
-    replicaBytes,
     warmDriveMs,
     ...rest
   } = options
   const hands = chosenHands ?? {}
   const plans = planOptions ? Plans.create(planOptions, account) : undefined
   const harness = { ...rest, hands, subscription: rest.subscription ?? plans?.subscription }
-  const payers: readonly Contracts.Payer[] = chosenPayers ?? [
+  const payers: readonly Contracts.Payer[] = [
     'deployment',
     ...(harness.subscription ? (['plan'] as const) : []),
     ...(harness.wallet ? (['wallet'] as const) : []),
@@ -202,36 +194,27 @@ export function create(options: create.Options) {
     model: first.id,
     thinking: first.efforts.includes('low') ? 'low' : first.effort,
   }
-  const durability = options.durability ?? 'on'
-  const replicas =
-    replicaBytes === undefined ? undefined : Journal.replicas({ bytes: replicaBytes })
-  const kernel = durability === 'on' && runAhead === true ? 'on' : 'strict'
   const warming = new Map<string, AbortSignal>()
   const nanocode = Harness.create({
     subagents: true,
-    streamToolInput: true,
     ...harness,
     provider: defaultSelection.provider,
     model: defaultSelection.model,
     thinking: defaultSelection.thinking,
     gateLog: {
-      retainedTurns: gateLog?.retainedTurns ?? Harness.defaultRetainedTurns,
+      retainedTurns: Harness.defaultRetainedTurns,
       rotate: {
-        carry: gateLog?.rotate?.carry,
-        events: gateLog?.rotate?.events ?? Harness.defaultRotateEvents,
-        growth: gateLog?.rotate?.growth,
+        events: Harness.defaultRotateEvents,
         sessions: () => agent.sessions,
       },
     },
-    ...(replicas ? { replicas } : {}),
     ...(warmDriveMs ? { warmed: (id: string) => warming.get(id) } : {}),
   })
   const agent = durableAgent({
     harness: nanocode,
-    durability: kernel,
-    marks: marks ?? false,
+    durability: 'strict',
+    marks: false,
     ...(directDriveMs ? { directDriveMs } : {}),
-    ...(deadlineMarginMs ? { deadlineMarginMs } : {}),
   })
   const head = async (id: string) => Harness.head(await getWorld(), id)
   const sessions: typeof agent.sessions = {
@@ -250,23 +233,18 @@ export function create(options: create.Options) {
       }
     },
   }
-  const turns =
-    drive === 'queue'
-      ? undefined
-      : createDriveRoute({
-          after: (work) => waitUntil(work()),
-          drive: (id, meta) => sessions.drive(id, meta),
-        })
+  const turns = createDriveRoute({
+    after: (work) => waitUntil(work()),
+    drive: (id, meta) => sessions.drive(id, meta),
+  })
   const sending = new AsyncHooks.AsyncLocalStorage<Sending>()
   const submit = (id: string, text: string, kind: string) => {
     const current = sending.getStore()
     if (current) current.submitting = performance.now()
-    const sent = sessions.send(
-      id,
-      text,
-      kind as Parameters<typeof sessions.send>[2],
-      turns ? { wake: 'backstop', waitUntil } : {},
-    )
+    const sent = sessions.send(id, text, kind as Parameters<typeof sessions.send>[2], {
+      wake: 'backstop',
+      waitUntil,
+    })
     if (current)
       sent.then(
         () => (current.settled = performance.now()),
@@ -276,8 +254,7 @@ export function create(options: create.Options) {
   }
   const chat = chatRoute(
     {
-      start: () =>
-        sessions.start({ config: { durability: kernel === 'on' ? 'run-ahead' : 'strict' } }),
+      start: () => sessions.start({ config: { durability: 'strict' } }),
       send: (id, text, kind) => sessions.send(id, text, kind),
       inspect: (id) => agent.sessions.inspect(id),
       liveEnd: (id) => {
@@ -303,7 +280,7 @@ export function create(options: create.Options) {
         const submission = await (current?.sent && current.text === text && current.kind === kind
           ? current.sent
           : submit(id, text, kind))
-        turns?.drive(id, { why: kind })
+        turns.drive(id, { why: kind })
         return submission
       },
     },
@@ -407,12 +384,12 @@ export function create(options: create.Options) {
     const config = {
       ...hand,
       ...(owner ? { account: owner } : {}),
-      durability: kernel === 'on' ? 'run-ahead' : 'strict',
+      durability: 'strict',
       nanocode: { ...selection, ...(payer ? { payer } : {}) } satisfies Omit<
         Harness.Session,
         'session_id'
       >,
-      traceAudience: traceAudience ?? (authorize === 'public' ? 'public' : 'unknown'),
+      traceAudience: authorize === 'public' ? 'public' : 'unknown',
     }
     const { sessionId } = await agent.sessions.start({ config })
     return { sessionId, ...hand }
@@ -428,7 +405,7 @@ export function create(options: create.Options) {
     const state = await sessions.inspect(sessionId).catch(() => undefined)
     if (!state) return Response.json({ error: 'no such session' }, { status: 404 })
     await Journal.load(await getWorld(), state)
-    const journal = Journal.read(state, replicas)
+    const journal = Journal.read(state)
     try {
       return await Files.response(
         SqlFileSystem.create(
@@ -671,27 +648,13 @@ export declare namespace create {
     account?(request: Request): string | null | undefined | Promise<string | null | undefined>
     authorize?: Authorize
     chaos?: boolean
-    deadlineMarginMs?: number
     defaultSelection?: Selection
     directDriveMs?: number
-    drive?: 'route' | 'queue'
-    durability?: 'on' | 'strict'
-    gateLog?: {
-      retainedTurns: number
-      rotate?:
-        | { carry?: boolean | undefined; events: number; growth?: number | undefined }
-        | undefined
-    }
     harnesses: SelectionHarness[]
-    marks?: boolean
     payerHarnesses?: Partial<Record<Contracts.Payer, SelectionHarness[]>>
-    payers?: readonly Contracts.Payer[]
     plans?: Plans.Options
     maxPromptCharacters?: number
-    replicaBytes?: number
-    runAhead?: boolean
     tools?: HostTool[]
-    traceAudience?: string
     warmDriveMs?: number
   }
 }
