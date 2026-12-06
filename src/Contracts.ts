@@ -93,14 +93,17 @@ export type AgentEnvironment = {
   git_status?: string
 }
 
+export type CyberAccessProgram = 'daybreak_blue' | 'daybreak_red' | 'standard'
+
 export type CodexOptions = {
   compact_instructions?: boolean
+  cyber_access_program?: CyberAccessProgram
   lean_tool_arguments?: boolean
   lenient_patches?: boolean
   max_output_tokens?: number
   min_wait_ms?: number
-  verification_requested?: boolean
   single_verification?: boolean
+  verification_requested?: boolean
 }
 
 export type AgentConfiguration = {

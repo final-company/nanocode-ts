@@ -67,7 +67,8 @@ use nanocode::{
     CodexHarness, Model, OpenAi,
     agent::ExecutionEnvironment,
     codex::{
-        CONTEXT_WINDOW_TOKENS, OpenAiAuth, auto_compact_token_limit,
+        CONTEXT_WINDOW_TOKENS, CyberAccessProgram as SdkCyberAccessProgram, OpenAiAuth,
+        auto_compact_token_limit,
         transport::{ChatGateway, ResponsesGateway, ResponsesTransport},
     },
 };
@@ -116,11 +117,32 @@ enum RefusalFallback {
     Session,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CyberAccessProgram {
+    DaybreakBlue,
+    DaybreakRed,
+    Standard,
+}
+
+#[cfg(feature = "full")]
+impl CyberAccessProgram {
+    const fn into_sdk(self) -> SdkCyberAccessProgram {
+        match self {
+            Self::DaybreakBlue => SdkCyberAccessProgram::DaybreakBlue,
+            Self::DaybreakRed => SdkCyberAccessProgram::DaybreakRed,
+            Self::Standard => SdkCyberAccessProgram::Standard,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodexOptions {
     #[serde(default)]
     compact_instructions: bool,
+    #[serde(default)]
+    cyber_access_program: Option<CyberAccessProgram>,
     #[serde(default)]
     lean_tool_arguments: bool,
     #[serde(default)]
@@ -130,9 +152,9 @@ struct CodexOptions {
     #[serde(default)]
     min_wait_ms: Option<std::num::NonZeroU64>,
     #[serde(default)]
-    verification_requested: bool,
-    #[serde(default)]
     single_verification: bool,
+    #[serde(default)]
+    verification_requested: bool,
 }
 
 impl CodexOptions {
@@ -1215,6 +1237,7 @@ fn codex_harness(
     auto_compact_window_tokens: Option<u64>,
     environment: Option<ExecutionEnvironment>,
     orchestration: CodexOrchestration,
+    finish_check: bool,
     persist_finish: bool,
     options: CodexOptions,
     instructions: &dyn Fn(Option<&str>) -> String,
@@ -1271,6 +1294,10 @@ fn codex_harness(
             .auto_compact_token_limit(window.saturating_mul(9) / 10),
         None => openai,
     };
+    let openai = match options.cyber_access_program {
+        Some(program) => openai.cyber_access_program(Some(program.into_sdk())),
+        None => openai,
+    };
     let client = openai.build().map_err(configuration)?;
     let harness = CodexHarness::new(client).codesign(codesign);
     let harness = match orchestration {
@@ -1281,15 +1308,16 @@ fn codex_harness(
     let harness = harness.configure(move |codex| {
         let codex = codex
             .per_session_prompt_cache_key()
+            .finish_check(finish_check)
             .persist_finish(persist_finish)
             .lean_custom_tool_arguments(options.lean_tool_arguments)
             .verification_requested(options.verification_requested)
             .single_verification(options.single_verification);
-        let custom = !Model::ALL.contains(&codex.selected_model());
         let codex = match options.max_output_tokens {
-            Some(tokens) if custom => codex.max_output_tokens(tokens.get()),
-            _ => codex,
+            Some(tokens) => codex.max_output_tokens(tokens.get()),
+            None => codex,
         };
+        let custom = !Model::ALL.contains(&codex.selected_model());
         let codex = if compact_instructions && custom {
             codex.compact_instructions()
         } else {
@@ -1659,6 +1687,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 config.auto_compact_window_tokens,
                 codex_environment.as_ref().map(Environment::codex),
                 config.codex_orchestration,
+                config.finish_check,
                 config.persist_finish,
                 codex_options,
                 &instructions,

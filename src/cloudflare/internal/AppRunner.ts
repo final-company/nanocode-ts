@@ -169,6 +169,12 @@ const codexLimits = ['context_window', 'max_output_tokens', 'min_wait_ms'] as co
 
 const codexOrchestrations: readonly Contracts.CodexOrchestration[] = ['code_mode', 'direct', 'jobs']
 
+const cyberAccessPrograms: readonly Contracts.CyberAccessProgram[] = [
+  'daybreak_blue',
+  'daybreak_red',
+  'standard',
+]
+
 const defaultMaxWarmSessions = 4
 
 const encoder = new TextEncoder()
@@ -609,6 +615,14 @@ export function invalidTurn(
     if (input[lever] !== undefined && typeof input[lever] !== 'boolean')
       return json({ error: `${lever} must be a boolean` }, 400)
   if (
+    input.cyber_access_program !== undefined &&
+    !cyberAccessPrograms.includes(input.cyber_access_program as Contracts.CyberAccessProgram)
+  )
+    return json(
+      { error: `cyber_access_program must be one of ${cyberAccessPrograms.join(', ')}` },
+      400,
+    )
+  if (
     input.tool_result_tokens !== undefined &&
     !(Number.isSafeInteger(input.tool_result_tokens) && (input.tool_result_tokens as number) > 0)
   )
@@ -703,6 +717,7 @@ export function shapeTurn(descriptor: App.SessionDescriptor, input: Record<strin
   for (const lever of finishLevers) target[lever] = input[lever]
   for (const name of codexSwitches) target[name] = input[name]
   for (const name of codexLimits) target[name] = input[name]
+  target.cyber_access_program = input.cyber_access_program
 }
 
 export function create<E extends App.Env>(options: create.Options<E>): create.ReturnType<E> {

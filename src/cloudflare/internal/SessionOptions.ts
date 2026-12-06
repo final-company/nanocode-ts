@@ -102,6 +102,8 @@ export function codexOptions(
 ): Contracts.CodexOptions | undefined {
   const options: Contracts.CodexOptions = {}
   for (const name of codexSwitches) if (descriptor[name] === true) options[name] = true
+  if (descriptor.cyber_access_program !== undefined)
+    options.cyber_access_program = descriptor.cyber_access_program
   if (descriptor.max_output_tokens !== undefined)
     options.max_output_tokens = descriptor.max_output_tokens
   if (descriptor.min_wait_ms !== undefined) options.min_wait_ms = descriptor.min_wait_ms

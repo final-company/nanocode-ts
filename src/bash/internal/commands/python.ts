@@ -313,6 +313,8 @@ export function pythonCommands(
       engine: psh === undefined ? undefined : await Psh.load(await psh),
       host,
       maxBytes,
+      maxConcurrency: options.maxConcurrency,
+      maxRetainBytes: options.maxRetainBytes,
       packages: options.packages,
       stdin,
       cpuMs: options.cpuMs,
@@ -565,6 +567,8 @@ async function executeRust(
     engine: Psh.Instance | undefined
     host: Host | undefined
     maxBytes: number
+    maxConcurrency?: number | undefined
+    maxRetainBytes?: number | undefined
     packages?: PythonOptions['packages']
     sci?: readonly string[] | undefined
     stdin: string
@@ -753,6 +757,12 @@ async function executeRust(
       ? RustPython.runAsync(module, {
           files,
           fresh: known.length > 0 || retriedStdlib,
+          ...(options.maxConcurrency === undefined
+            ? {}
+            : { maxConcurrency: options.maxConcurrency }),
+          ...(options.maxRetainBytes === undefined
+            ? {}
+            : { maxRetainBytes: options.maxRetainBytes }),
           request: request(),
           retry,
           spawn: suspended,
@@ -763,6 +773,12 @@ async function executeRust(
           RustPython.run(module, {
             files,
             fresh: known.length > 0 || retriedStdlib,
+            ...(options.maxConcurrency === undefined
+              ? {}
+              : { maxConcurrency: options.maxConcurrency }),
+            ...(options.maxRetainBytes === undefined
+              ? {}
+              : { maxRetainBytes: options.maxRetainBytes }),
             request: request(),
             spawn,
             stopped,
@@ -802,7 +818,7 @@ async function executeRust(
   }
   const nests = (child: RustPython.Child) =>
     child.argv.some((word) => word.includes('python')) &&
-    !RustPython.fits(module, ctx.limits.maxMemoryBytes)
+    !RustPython.fits(module, ctx.limits.maxMemoryBytes, options.maxConcurrency)
   const resumed = async (
     child: RustPython.Child,
     at: number,
@@ -1114,6 +1130,7 @@ async function runSci(
     result = await sci.run(
       {
         argv: ctx.args,
+        ...(run.cpuMs === undefined ? {} : { cpuMs: run.cpuMs }),
         cwd: ctx.cwd,
         ...(dirs.size ? { dirs: [...dirs].sort() } : {}),
         env: { ...ctx.env, PWD: ctx.cwd },
@@ -1122,6 +1139,7 @@ async function runSci(
         memory: ctx.limits.maxMemoryBytes,
         ...(Object.keys(modes).length ? { modes } : {}),
         stdin: encode(run.stdin),
+        ...(run.stepsPerMs === undefined ? {} : { stepsPerMs: run.stepsPerMs }),
         timeMs: ctx.limits.timeoutMs,
       },
       ctx.signal,

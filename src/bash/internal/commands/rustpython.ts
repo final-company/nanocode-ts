@@ -885,14 +885,59 @@ function decodeRan(bytes: Uint8Array): Ran {
 type RunOptions = {
   files: SyncFileSystem
   fresh?: boolean
+  maxConcurrency?: number | undefined
+  maxRetainBytes?: number | undefined
   request: Request
   stopped: () => boolean
   tape?: Tape
 }
 
+type Semaphore = {
+  active: number
+  waiters: (() => void)[]
+}
+
+const semaphores = new WeakMap<WebAssembly.Module, Semaphore>()
+
+async function acquire(
+  module: WebAssembly.Module,
+  maxConcurrency: number | undefined,
+): Promise<(() => void) | undefined> {
+  if (maxConcurrency === undefined || maxConcurrency <= 0) return undefined
+  let state = semaphores.get(module)
+  if (!state) {
+    state = { active: 0, waiters: [] }
+    semaphores.set(module, state)
+  }
+  while (state.active >= maxConcurrency) {
+    await new Promise<void>((resolve) => {
+      state.waiters.push(resolve)
+    })
+  }
+  state.active++
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    state.active--
+    const next = state.waiters.shift()
+    if (next) next()
+  }
+}
+
 const busy = new WeakMap<WebAssembly.Module, Set<Instance>>()
 
-export function fits(module: WebAssembly.Module, memory: number): boolean {
+export function fits(
+  module: WebAssembly.Module,
+  memory: number,
+  maxConcurrency?: number | undefined,
+): boolean {
+  if (
+    maxConcurrency !== undefined &&
+    maxConcurrency > 0 &&
+    (semaphores.get(module)?.active ?? 0) >= maxConcurrency
+  )
+    return false
   let used = 0
   let image = 0
   for (const instance of busy.get(module) ?? []) {
@@ -927,15 +972,31 @@ function warmer(instance: Instance, kept: Instance | undefined): boolean {
   return (instance.exports.python_held?.() ?? 0) > (kept.exports.python_held?.() ?? 0)
 }
 
-function keeps(instance: Pick<Instance, 'exports' | 'held' | 'initial'>, memory: number): boolean {
-  const grown = instance.exports.memory.buffer.byteLength - instance.initial
+function keeps(
+  instance: Pick<Instance, 'exports' | 'held' | 'initial'>,
+  memory: number,
+  maxRetainBytes?: number | undefined,
+): boolean {
+  const bytes = instance.exports.memory.buffer.byteLength
+  if (maxRetainBytes !== undefined && bytes > maxRetainBytes) return false
+  const grown = bytes - instance.initial
   const held = instance.exports.python_held?.()
   if (held === undefined) return grown <= memory / 2
   return held - instance.held <= memory && grown <= memory + memory / 2
 }
 
-function end(module: WebAssembly.Module, instance: Instance, len: number, request: Request): Ran {
-  if (!instance.spare && keeps(instance, request.memory) && warmer(instance, instances.get(module)))
+function end(
+  module: WebAssembly.Module,
+  instance: Instance,
+  len: number,
+  request: Request,
+  maxRetainBytes?: number | undefined,
+): Ran {
+  if (
+    !instance.spare &&
+    keeps(instance, request.memory, maxRetainBytes) &&
+    warmer(instance, instances.get(module))
+  )
     instances.set(module, instance)
   return decodeRan(
     new Uint8Array(
@@ -967,14 +1028,24 @@ export async function run(
   module: WebAssembly.Module,
   options: RunOptions & { spawn?: Spawn },
 ): Promise<Ran> {
-  const instance = await take(module, options.fresh)
+  const done = await acquire(module, options.maxConcurrency)
+  let instance: Instance | undefined
   try {
+    instance = await take(module, options.fresh)
     begin(instance, options)
-    return end(module, instance, instance.exports.python_run(), options.request)
+    return end(
+      module,
+      instance,
+      instance.exports.python_run(),
+      options.request,
+      options.maxRetainBytes,
+    )
   } catch (error) {
+    if (!instance) throw error
     throw failed(instance, error)
   } finally {
-    release(module, instance)
+    if (instance) release(module, instance)
+    done?.()
   }
 }
 
@@ -982,16 +1053,20 @@ export async function runAsync(
   module: WebAssembly.Module,
   options: RunOptions & { retry?: () => Promise<boolean>; spawn?: Suspended },
 ): Promise<Ran> {
-  const instance = await take(module, options.fresh)
+  const done = await acquire(module, options.maxConcurrency)
+  let instance: Instance | undefined
   try {
+    instance = await take(module, options.fresh)
     begin(instance, options)
     instance.retry = options.retry
     const len = (await instance.call!()) as number
-    return end(module, instance, len, options.request)
+    return end(module, instance, len, options.request, options.maxRetainBytes)
   } catch (error) {
+    if (!instance) throw error
     throw failed(instance, error)
   } finally {
-    release(module, instance)
+    if (instance) release(module, instance)
+    done?.()
   }
 }
 

@@ -100,6 +100,7 @@ export type SessionDescriptor = SessionAuthority & {
   codex_orchestration?: Contracts.CodexOrchestration
   codex_subscription?: boolean
   compact_instructions?: boolean
+  cyber_access_program?: Contracts.CyberAccessProgram
   context_window?: number
   deadline?: Contracts.Deadline
   escalate?: Contracts.Escalate

@@ -1602,6 +1602,7 @@ const valued = new Set([
   '--root',
   '--upgrade-strategy',
   '--report',
+  '-p',
   '--python',
   '--format',
   '--exclude',

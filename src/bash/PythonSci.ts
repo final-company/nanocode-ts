@@ -231,15 +231,26 @@ function forward(spawn: Spawn, seen: { now: Snapshot }): Subprocess {
   return async (request) => {
     const fs = request.fs.sync
     if (!fs) throw new Error("python-sci: a subprocess needs the run's synchronous file system")
+    const before = snapshot(fs)
     const result = await spawn({
       cwd: request.cwd,
       env: request.env,
       script: request.script,
       stdin: request.stdin,
-      ...diff(seen.now, snapshot(fs)),
+      ...diff(seen.now, before),
     })
-    applySync(fs, result)
-    seen.now = snapshot(fs)
+    const mutated =
+      result.files.length > 0 ||
+      (result.dirs?.length ?? 0) > 0 ||
+      (result.links?.length ?? 0) > 0 ||
+      (result.deleted?.length ?? 0) > 0 ||
+      Object.keys(result.modes ?? {}).length > 0
+    if (mutated) {
+      applySync(fs, result)
+      seen.now = snapshot(fs)
+    } else {
+      seen.now = before
+    }
     return { status: result.status, stderr: result.stderr, stdout: result.stdout }
   }
 }
@@ -247,15 +258,22 @@ function forward(spawn: Spawn, seen: { now: Snapshot }): Subprocess {
 export async function run(
   request: SciRequest,
   options: {
-    module: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
     data: Data
+    maxConcurrency?: number | undefined
+    maxMemoryBytes?: number | undefined
+    maxRetainBytes?: number | undefined
+    module: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
     // The calling shell, for the commands the script starts (PythonSci.rpc passes it over the binding).
     spawn?: Spawn | undefined
   },
   signal?: AbortSignal,
 ): Promise<SciResult> {
+  const memoryLimit =
+    options.maxMemoryBytes === undefined
+      ? request.memory
+      : Math.min(request.memory, options.maxMemoryBytes)
   const memory = MemoryFileSystem.create({
-    maxFileBytes: Math.max(request.memory || 0, 64 * 1024 * 1024),
+    maxFileBytes: Math.max(memoryLimit || 0, 64 * 1024 * 1024),
   })
   const fs = memory.sync!
   if (request.cwd && request.cwd !== '/') mkdirpSync(fs, request.cwd)
@@ -281,18 +299,22 @@ export async function run(
     links: new Map(request.links ?? []),
     modes: new Map(Object.entries(request.modes ?? {})),
   }
-  const seen = { now: options.spawn ? snapshot(fs) : given }
+  const seen = options.spawn ? { now: snapshot(fs) } : undefined
   const shell = await Bash.create({
     commands: Node.commands({ fetch: safeGlobalFetch }),
     fs: memory,
     cwd: request.cwd,
     env: request.env,
     fetch: safeGlobalFetch,
-    limits: { timeoutMs: request.timeMs, maxMemoryBytes: request.memory },
+    limits: { timeoutMs: request.timeMs, maxMemoryBytes: memoryLimit },
     python: {
-      module: options.module,
+      ...(request.cpuMs === undefined ? {} : { cpuMs: request.cpuMs }),
       data: options.data,
-      ...(options.spawn ? { subprocess: forward(options.spawn, seen) } : {}),
+      maxConcurrency: options.maxConcurrency ?? 1,
+      maxRetainBytes: options.maxRetainBytes ?? 40 * 1024 * 1024,
+      module: options.module,
+      ...(request.stepsPerMs === undefined ? {} : { stepsPerMs: request.stepsPerMs }),
+      ...(options.spawn && seen ? { subprocess: forward(options.spawn, seen) } : {}),
     },
   })
   const result = await shell.exec(['python3', ...request.argv].map(quote).join(' '), {
@@ -317,7 +339,13 @@ export async function run(
 
 export async function serve(
   request: Request,
-  options: { module: WebAssembly.Module | (() => Promise<WebAssembly.Module>); data: Data },
+  options: {
+    data: Data
+    maxConcurrency?: number | undefined
+    maxMemoryBytes?: number | undefined
+    maxRetainBytes?: number | undefined
+    module: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
+  },
 ): Promise<Response> {
   if (request.method !== 'POST') return new Response('POST a python-sci request', { status: 405 })
   const { header, files } = unpack<Omit<SciRequest, 'files' | 'stdin'> & { stdin?: string }>(
@@ -346,6 +374,7 @@ export function assets(
         return new Uint8Array(await response.arrayBuffer())
       }),
     )
+    if (parts.length === 1) return parts[0]!
     const joined = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
     let at = 0
     for (const part of parts) {
