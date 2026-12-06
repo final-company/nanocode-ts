@@ -302,7 +302,7 @@ async function fake(request: Request, env: Env): Promise<Response> {
   model.requests++
   model.last_messages = body.messages.length
   model.last_request_bytes = raw.length
-  const last = body.messages.at(-1)!
+  const last = body.messages.findLast((message) => message.role !== 'system')!
   const result = Array.isArray(last.content)
     ? (last.content as { type: string; content?: unknown }[]).find(
         (block) => block.type === 'tool_result',
