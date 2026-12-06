@@ -77,6 +77,10 @@
       "types": "./dist/react/index.d.ts",
       "default": "./dist/react/index.js"
     },
+    "./highlight": {
+      "types": "./dist/Highlight.d.ts",
+      "default": "./dist/Highlight.js"
+    },
     "./models": {
       "types": "./dist/models.d.ts",
       "default": "./dist/models.js"
