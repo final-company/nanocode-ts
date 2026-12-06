@@ -261,7 +261,11 @@ function create<S extends Contracts.MessageSocket>(
         case 'remote_poll':
           if (frames.length) return { frames: frames.splice(0) }
           if (failure !== undefined) return { closed: failure }
-          if (waiter) throw new Error('remote_poll is already pending')
+          if (waiter) {
+            const stale = waiter
+            waiter = undefined
+            stale.resolve({ closed: 'superseded by newer remote_poll' })
+          }
           return new Promise((resolve) => {
             waiter = { id, resolve }
           })

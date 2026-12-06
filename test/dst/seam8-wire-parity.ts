@@ -214,6 +214,30 @@ export async function runSeam8(seed: number): Promise<SeamResult> {
     (appRunnerSrc.match(/setThinking\(/g) ?? []).length >= 4,
     'AppRunner must apply setThinking across both warm reuse branches and queued turns',
   )
+  const leaseSrc = Fs.readFileSync(
+    Path.resolve(import.meta.dirname, '../../src/cloudflare/internal/Lease.ts'),
+    'utf8',
+  )
+  assert.ok(
+    leaseSrc.includes("'thinking'") && leaseSrc.includes("'max_output_tokens'"),
+    'Lease.boundKeys must persist thinking and max_output_tokens across cold alarm resumes',
+  )
+  const remoteSrc = Fs.readFileSync(
+    Path.resolve(import.meta.dirname, '../../src/Remote.ts'),
+    'utf8',
+  )
+  assert.ok(
+    !remoteSrc.includes("throw new Error('remote_poll is already pending')"),
+    'Remote.ts must supersede stale remote_poll waiters instead of wedging the hand',
+  )
+  const egressSrc = Fs.readFileSync(
+    Path.resolve(import.meta.dirname, '../../src/plans/Egress.ts'),
+    'utf8',
+  )
+  assert.ok(
+    egressSrc.includes("name.toLowerCase() === 'anthropic-beta'"),
+    'Egress.headers must merge anthropic-beta case-insensitively with comma splitting',
+  )
 
   return {
     invariants: [

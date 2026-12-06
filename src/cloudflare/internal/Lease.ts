@@ -111,11 +111,13 @@ const boundKeys = [
   'codex_orchestration',
   'executor',
   'hand',
+  'max_output_tokens',
   'model',
   'model_provider',
   'payer',
   'run_config',
   'subagents',
+  'thinking',
 ] as const
 
 export function bound(metadata: Metadata.Metadata, options: bound.Options): Record<string, string> {

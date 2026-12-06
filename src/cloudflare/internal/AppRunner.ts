@@ -1907,16 +1907,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
         if (activeId !== requestId) {
           remoteSql.commitNext({ clear_pending_turn: activeId })
-          const wanted = (next.metadata as { thinking?: unknown } | null)?.thinking
-          if (
-            typeof wanted === 'string' &&
-            thinkingLevels.includes(wanted as Contracts.Thinking) &&
-            wanted !== appliedThinking
-          ) {
-            await runtime.setThinking(wanted as Contracts.Thinking)
-            appliedThinking = wanted as Contracts.Thinking
-            ref.descriptor.thinking = appliedThinking
-          }
+        }
+        const wanted = (next.metadata as { thinking?: unknown } | null)?.thinking
+        if (
+          typeof wanted === 'string' &&
+          thinkingLevels.includes(wanted as Contracts.Thinking) &&
+          wanted !== appliedThinking
+        ) {
+          await runtime.setThinking(wanted as Contracts.Thinking)
+          appliedThinking = wanted as Contracts.Thinking
+          ref.descriptor.thinking = appliedThinking
         }
         const driven = await runtime.drive(activeId)
         await settleSteering(ref)
@@ -2177,8 +2177,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (descriptor.model !== undefined) entries[`model:${scope}`] = descriptor.model
     if (descriptor.payer !== undefined) entries[`payer:${scope}`] = descriptor.payer
     entries[`hand:${scope}`] = descriptor.hand ?? ''
+    if (descriptor.max_output_tokens !== undefined)
+      entries[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
     if (descriptor.subagents !== undefined)
       entries[`subagents:${scope}`] = String(descriptor.subagents)
+    if (descriptor.thinking !== undefined) entries[`thinking:${scope}`] = descriptor.thinking
     return entries
   }
 
@@ -2374,7 +2377,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         .then((result) => result.held)
         .catch(() => false)
       shapeTurn(descriptor, input)
-      descriptor.thinking = input.thinking as Contracts.Thinking | undefined
+      if (
+        descriptor.max_output_tokens === undefined &&
+        existing.metadata.max_output_tokens !== undefined
+      ) {
+        const boundMax = Number(existing.metadata.max_output_tokens)
+        if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
+      }
+      const warmBoundThinking =
+        typeof existing.metadata.thinking === 'string' &&
+        thinkingLevels.includes(existing.metadata.thinking as Contracts.Thinking)
+          ? (existing.metadata.thinking as Contracts.Thinking)
+          : undefined
+      descriptor.thinking = (input.thinking as Contracts.Thinking | undefined) ?? warmBoundThinking
       descriptor.web_search = input.web_search as boolean | undefined
       descriptor.project_instructions =
         (input.project_instructions as string | undefined) || undefined
@@ -2449,7 +2464,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (boundError) return { error: boundError }
 
     shapeTurn(descriptor, input)
-    descriptor.thinking = input.thinking as Contracts.Thinking | undefined
+    if (
+      descriptor.max_output_tokens === undefined &&
+      begun.metadata.max_output_tokens !== undefined
+    ) {
+      const boundMax = Number(begun.metadata.max_output_tokens)
+      if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
+    }
+    const coldBoundThinking =
+      typeof begun.metadata.thinking === 'string' &&
+      thinkingLevels.includes(begun.metadata.thinking as Contracts.Thinking)
+        ? (begun.metadata.thinking as Contracts.Thinking)
+        : undefined
+    descriptor.thinking = (input.thinking as Contracts.Thinking | undefined) ?? coldBoundThinking
     descriptor.web_search = input.web_search as boolean | undefined
     descriptor.project_instructions =
       (input.project_instructions as string | undefined) || undefined
@@ -2551,9 +2578,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
       executor: descriptor.executor_id ?? '',
       model_provider: descriptor.provider ?? 'claude',
+      ...(descriptor.max_output_tokens === undefined
+        ? {}
+        : { max_output_tokens: String(descriptor.max_output_tokens) }),
       ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
       ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
       ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
+      ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
     }
 
     const ref: RunnerRef<E> = {
@@ -2597,10 +2628,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         bind: metadataBindEntries(scope, descriptor),
         session_id: begun.session_id,
       })
-    } else if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? '')) {
-      remoteSql.commitNext({
-        bind: { [`hand:${scope}`]: descriptor.hand ?? '' },
-      })
+    } else {
+      const updated: Record<string, string> = {}
+      if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? ''))
+        updated[`hand:${scope}`] = descriptor.hand ?? ''
+      if (descriptor.thinking !== undefined && descriptor.thinking !== begun.metadata.thinking)
+        updated[`thinking:${scope}`] = descriptor.thinking
+      if (
+        descriptor.max_output_tokens !== undefined &&
+        String(descriptor.max_output_tokens) !== begun.metadata.max_output_tokens
+      )
+        updated[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
+      if (Object.keys(updated).length > 0) remoteSql.commitNext({ bind: updated })
     }
 
     const open = () =>

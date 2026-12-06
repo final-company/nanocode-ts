@@ -92,11 +92,13 @@ export function headers(incoming: Iterable<[string, string]>, injection: Plans.I
   for (const [name, value] of incoming)
     if (!dropped.has(name.toLowerCase())) merged.append(name, value)
   for (const [name, value] of Object.entries(injection.headers)) {
-    if (name === 'anthropic-beta') {
+    if (name.toLowerCase() === 'anthropic-beta') {
       const betas = new Set(
-        [...(merged.get(name)?.split(',') ?? []), value].map((beta) => beta.trim()).filter(Boolean),
+        [...(merged.get('anthropic-beta')?.split(',') ?? []), ...value.split(',')]
+          .map((beta) => beta.trim())
+          .filter(Boolean),
       )
-      merged.set(name, [...betas].join(','))
+      merged.set('anthropic-beta', [...betas].join(','))
     } else merged.set(name, value)
   }
   return merged
