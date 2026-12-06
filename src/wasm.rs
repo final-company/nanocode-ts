@@ -2003,6 +2003,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 model_prefix: None,
             })
             .sender(Arc::new(transport::WorkerTransport::CODEX))
+            .headless(config.headless)
             .auto_compact_window_tokens(config.auto_compact_window_tokens);
         if let Some(max_tokens) = root.max_tokens {
             harness = harness.max_output_tokens(max_tokens);

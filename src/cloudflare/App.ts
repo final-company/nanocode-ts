@@ -480,7 +480,10 @@ export function compose<E extends Env>(
     private readonly handRequested = new Map<string, number>()
     private handRequestsPruned = 0
     private readonly handSockets = new Map<WebSocket, HandExecutor>()
-    private readonly handUpdates = new Map<string, { bytes: number; frames: string[] }>()
+    private readonly handUpdates = new Map<
+      string,
+      { bytes: number; frames: string[]; overflowed: boolean }
+    >()
     private handVersion = 0
     private leaseActiveAt: number | null = null
     private leaseEpoch = 0
@@ -1700,10 +1703,12 @@ export function compose<E extends Env>(
       const key = handRequestKey(identity.hand, identity.runtime, parsed.id)
       if (parsed.type === 'update') {
         const entry = this.handUpdates.get(key)
-        if (!entry) return
-        const max = this.handLimits().max_frame_bytes
+        if (!entry || entry.overflowed) return
+        const max = 16 * this.handLimits().max_frame_bytes
         if (entry.bytes + text.length > max) {
-          this.handUpdates.delete(key)
+          entry.bytes = max
+          entry.frames = []
+          entry.overflowed = true
         } else {
           entry.bytes += text.length
           entry.frames.push(text)
@@ -1711,9 +1716,11 @@ export function compose<E extends Env>(
         return
       }
       if (parsed.type === 'reply') {
-        const updates = this.handUpdates.get(key)?.frames ?? []
+        const entry = this.handUpdates.get(key)
+        const updates = entry?.frames ?? []
+        const incomplete = entry?.overflowed === true && text.includes('"delivered":true')
         this.handUpdates.delete(key)
-        if (this.handRequested.delete(key)) {
+        if (!incomplete && this.handRequested.delete(key)) {
           this.ctx.storage.transactionSync(() => {
             this.ctx.storage.sql.exec(
               'UPDATE hand_requests SET reply = ?, replied = ? WHERE hand = ? AND runtime = ? AND id = ?',
@@ -1738,14 +1745,16 @@ export function compose<E extends Env>(
             }
           })
         }
-        const completed =
-          updates.length > 0 && text.includes('"delivered":true')
-            ? Replies.complete(text, updates)
-            : text
-        const waiters = this.handReplies.get(key)
-        if (waiters) {
-          this.handReplies.delete(key)
-          for (const waiter of waiters) waiter(completed)
+        if (!incomplete) {
+          const completed =
+            updates.length > 0 && text.includes('"delivered":true')
+              ? Replies.complete(text, updates)
+              : text
+          const waiters = this.handReplies.get(key)
+          if (waiters) {
+            this.handReplies.delete(key)
+            for (const waiter of waiters) waiter(completed)
+          }
         }
       }
     }
@@ -1820,7 +1829,7 @@ export function compose<E extends Env>(
       for (const row of rows) {
         const key = handRequestKey(identity.hand, identity.runtime, row.id)
         this.handRequested.set(key, row.deadline)
-        this.handUpdates.set(key, { bytes: 0, frames: [] })
+        this.handUpdates.set(key, { bytes: 0, frames: [], overflowed: false })
       }
       if (prune) this.handRequestsPruned = now
     }
@@ -1903,7 +1912,7 @@ export function compose<E extends Env>(
         .toArray()) {
         const key = handRequestKey(row.hand, row.runtime, row.id)
         this.handRequested.set(key, row.deadline)
-        this.handUpdates.set(key, { bytes: 0, frames: [] })
+        this.handUpdates.set(key, { bytes: 0, frames: [], overflowed: false })
       }
     }
 
@@ -2537,7 +2546,7 @@ export function compose<E extends Env>(
 export declare namespace create {
   type Limits = Pick<
     Contracts.AgentConfiguration,
-    'auto_compact_window_tokens' | 'max_tokens' | 'subagent_models'
+    'auto_compact_window_tokens' | 'headless' | 'max_tokens' | 'subagent_models'
   >
 
   type Options<E extends Env> = {
