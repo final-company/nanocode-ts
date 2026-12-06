@@ -436,6 +436,12 @@ export async function localEngine(
     chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
       pusher.chunkRead(lo, hi, at, pointer, length),
     chunk_drop: (lo: number, hi: number) => pusher.chunkDrop(lo, hi),
+    row_read: (key: number, keyLength: number, pointer: number, length: number) => {
+      const body = host.rowRead?.(bytes(key, keyLength).slice(), length)
+      if (!body || body.byteLength !== length) return 0
+      bytes(pointer, length).set(body)
+      return 1
+    },
     dispatch: (id: number, pointer: number, length: number) =>
       host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (
@@ -911,6 +917,19 @@ async function create(
         },
         panicked: (bytes) => {
           internal.fail(new Error(state.decoder.decode(bytes)))
+        },
+        rowRead: (key, length) => {
+          if (state.sql.sync_reads !== true) return null
+          const rows = state.sql.transaction(
+            'log',
+            'gate_row_read',
+            [['SELECT body FROM mws_template WHERE digest = ?', key.buffer as ArrayBuffer]],
+            'read',
+          )
+          if (rows instanceof Promise) return null
+          const body = rows[0]?.[0]?.[0]
+          if (!(body instanceof ArrayBuffer) || body.byteLength !== length) return null
+          return new Uint8Array(body)
         },
       }
     },
@@ -3268,6 +3287,7 @@ async function configure(
     published: options.published !== undefined,
     restarts: options.log_restarts,
     retain_finished: options.log_retained_turns,
+    row_reads: soleWriter(sql) && sql.sync_reads === true && options.engine === undefined,
     sole_writer: soleWriter(sql),
     value_limit: sql.value_limit,
     websocket_message_bytes_max: options.websocket_message_bytes_max,
@@ -3610,6 +3630,12 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
       active.pusher.chunkRead(lo, hi, at, pointer, length),
     chunk_drop: (lo: number, hi: number) => active.pusher.chunkDrop(lo, hi),
+    row_read: (key: number, keyLength: number, pointer: number, length: number) => {
+      const body = active.host.rowRead?.(bytes(key, keyLength).slice(), length)
+      if (!body || body.byteLength !== length) return 0
+      bytes(pointer, length).set(body)
+      return 1
+    },
     dispatch: (id: number, pointer: number, length: number) =>
       active.host.dispatch(id, bytes(pointer, length)),
     dispatch_body: (

@@ -288,7 +288,7 @@ impl GateStore for HostShards {
                 stage.extend_from_slice(&count.to_le_bytes());
                 for (key, value) in &write.rows[row_index..end] {
                     push_prefixed(&mut stage, key)?;
-                    push_prefixed(&mut stage, value)?;
+                    push_prefixed(&mut stage, &value.read())?;
                 }
                 let reply = call_with_body(
                     json!({
@@ -325,7 +325,7 @@ impl GateStore for HostShards {
             body.extend_from_slice(&rows_len.to_le_bytes());
             for (key, value) in remaining {
                 push_prefixed(&mut body, key)?;
-                push_prefixed(&mut body, value)?;
+                push_prefixed(&mut body, &value.read())?;
             }
             let dropped_len = u32::try_from(write.dropped.len())
                 .map_err(|_| backend("too many dropped snapshot rows"))?;

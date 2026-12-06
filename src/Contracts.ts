@@ -410,6 +410,7 @@ export type SqlReach = { readonly reach: 'none' | 'others'; readonly from?: unkn
 export type SqlHost = {
   readonly dialect?: 'sqlite' | 'postgres'
   readonly sole_writer?: boolean
+  readonly sync_reads?: boolean
   readonly value_limit?: number
   transaction(
     kind: SqlKind,
@@ -486,6 +487,7 @@ export type EngineHost = {
   cancel(id: number): void
   reply(id: number, bytes: Uint8Array): void
   panicked(bytes: Uint8Array): void
+  rowRead?(key: Uint8Array, length: number): Uint8Array | null
 }
 
 export type EngineCall = 'command' | 'complete' | 'complete_bytes'

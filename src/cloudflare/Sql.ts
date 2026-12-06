@@ -97,6 +97,7 @@ export function create(storage: Storage, options: create.Options = {}): Host {
       }
     },
     sole_writer: true,
+    sync_reads: true,
     value_limit: valueLimit,
   }
 }

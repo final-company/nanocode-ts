@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn chunk_get(id_lo: u32, id_hi: u32, pointer: *mut u8, length: usize) -> u32;
     fn chunk_read(id_lo: u32, id_hi: u32, at: usize, pointer: *mut u8, length: usize) -> u32;
     fn chunk_drop(id_lo: u32, id_hi: u32);
+    fn row_read(key: *const u8, key_length: usize, pointer: *mut u8, length: usize) -> u32;
     fn dispatch_body(
         id: u32,
         pointer: *const u8,
@@ -62,6 +63,16 @@ impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
 
     fn save(&self, setup: u64, bytes: Vec<u8>) {
         unsafe { snapshot_write(setup, bytes.as_ptr(), bytes.len()) };
+    }
+}
+
+#[cfg(feature = "agents")]
+pub struct HostRowSource;
+
+#[cfg(feature = "agents")]
+impl nanocode_sync::RowSource for HostRowSource {
+    fn read(&self, key: &[u8], out: &mut [u8]) -> bool {
+        unsafe { row_read(key.as_ptr(), key.len(), out.as_mut_ptr(), out.len()) != 0 }
     }
 }
 

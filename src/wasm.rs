@@ -722,6 +722,8 @@ enum Command {
         #[serde(default)]
         retain_finished: Option<usize>,
         #[serde(default)]
+        row_reads: bool,
+        #[serde(default)]
         sole_writer: bool,
         #[serde(default)]
         value_limit: Option<usize>,
@@ -4557,10 +4559,17 @@ fn execute(command: Command) -> Executed {
             published,
             restarts,
             retain_finished,
+            row_reads,
             sole_writer,
             value_limit,
             websocket_message_bytes_max,
         } => executed(async move {
+            #[cfg(feature = "agents")]
+            if row_reads {
+                nanocode_sync::install_row_source(Arc::new(bridge::HostRowSource));
+            }
+            #[cfg(not(feature = "agents"))]
+            let _ = row_reads;
             BLOB_THRESHOLD.set(blob_threshold);
             gates::configure_acknowledges(acknowledges);
             gates::configure_at_risk(at_risk);
