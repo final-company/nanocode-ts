@@ -492,6 +492,7 @@ export function compose<E extends Env>(
     private leaseActiveAt: number | null = null
     private leaseEpoch = 0
     private leaseHeartbeatAt: number | null = null
+    private leaseRequestId: string | null = null
     private recovering = false
     private readonly observesPublished: boolean
     private readonly selfTickets = new Map<string, SelfTicket>()
@@ -591,6 +592,7 @@ export function compose<E extends Env>(
       }
       this.leaseHeartbeatAt = null
       this.leaseActiveAt = null
+      this.leaseRequestId = null
       await this.recover()
     }
 
@@ -600,8 +602,13 @@ export function compose<E extends Env>(
       if (request.handoff) {
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
+        this.leaseRequestId = null
+      } else if (request.delay_ms === 0 && (this.recovering || this.isLeaseActive())) {
+        return
       }
-      await this.writeAlarm(Date.now() + request.delay_ms)
+      const target = Date.now() + request.delay_ms
+      if (!request.handoff && typeof this.alarmAt === 'number' && this.alarmAt <= target) return
+      await this.writeAlarm(target)
     }
 
     async claimSelfTicket(ticket: string): Promise<SelfTicket | null> {
@@ -718,6 +725,7 @@ export function compose<E extends Env>(
         ;(hardCap as unknown as { unref: () => void }).unref()
       }
       this.recovering = true
+      let completed = false
       try {
         const response = await this.dispatchSelf(
           'recover',
@@ -756,19 +764,29 @@ export function compose<E extends Env>(
             reader.releaseLock()
           }
         }
-        const completed = tail.includes('"dispatched":true')
-        if (!completed && this.alarmAt === null) {
-          await this.writeAlarm(Date.now() + recoveryDelayMs)
-        }
+        completed = tail.includes('"dispatched":true')
+      } catch (error) {
+        if (!controller.signal.aborted) throw error
+        // The 12-minute recovery slice hard cap elapsed cleanly; release the lease and hand off
+        // immediately to the next streaming SELF /recover slice without triggering alarm backoff.
+        this.leaseHeartbeatAt = null
+        this.leaseActiveAt = null
+        this.leaseRequestId = null
+        await this.writeAlarm(Date.now() + 250)
+        return
       } finally {
         this.recovering = false
         clearTimeout(hardCap)
+      }
+      if (!completed && this.alarmAt === null) {
+        await this.writeAlarm(Date.now() + recoveryDelayMs)
       }
     }
 
     private async releaseAlarm(): Promise<void> {
       this.leaseHeartbeatAt = null
       this.leaseActiveAt = null
+      this.leaseRequestId = null
       if (this.alarmAt === null) return
       this.alarmAt = null
       await this.ctx.storage.deleteAlarm()
@@ -794,11 +812,12 @@ export function compose<E extends Env>(
       )
     }
 
-    private touchLease(epoch: number): void {
+    private touchLease(epoch: number, requestId?: string | undefined): void {
       const now = Date.now()
       this.leaseEpoch = epoch
       this.leaseHeartbeatAt = now
       this.leaseActiveAt = now
+      if (requestId !== undefined) this.leaseRequestId = requestId
     }
 
     async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
@@ -832,6 +851,7 @@ export function compose<E extends Env>(
       if (!leased.reused) {
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
+        this.leaseRequestId = null
         for (const entry of this.connections.values()) entry.executor.claim({})
       }
       const child = this.metadata.get('child')
@@ -1009,12 +1029,13 @@ export function compose<E extends Env>(
 
     async heartbeat(request: {
       epoch: number
+      request_id?: string | undefined
     }): Promise<Lease.Stale | { cancelled?: string[]; hand_version: number; kind: 'ok' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      this.touchLease(epoch)
+      this.touchLease(epoch, request.request_id)
       return this.cancelled.size > 0
         ? { cancelled: [...this.cancelled], hand_version: this.handVersion, kind: 'ok' }
         : { hand_version: this.handVersion, kind: 'ok' }
@@ -1311,12 +1332,21 @@ export function compose<E extends Env>(
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const meta = this.describeRead({ scope: request.scope })
-      if (
-        !meta.has_gates ||
-        meta.session_id === undefined ||
+      const queued =
+        request.request_id !== undefined &&
         meta.pending_turns.some((turn) => turn.request_id === request.request_id)
-      )
-        return meta
+      if (!meta.has_gates || meta.session_id === undefined || queued) return meta
+      if (
+        request.request_id !== undefined &&
+        this.isLeaseActive() &&
+        this.leaseRequestId === request.request_id
+      ) {
+        return {
+          ...meta,
+          active_running: true,
+          ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
+        }
+      }
       return {
         ...meta,
         read_ahead: Lease.readAhead(this.store, {

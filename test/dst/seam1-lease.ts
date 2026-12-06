@@ -612,6 +612,34 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         )
 
         // First alarm dispatches to SELF, whose stream truncates -> safety alarm must remain armed!
+        // First verify polling GET /turns/:id with ctx + env.SELF while lease is stale does NOT
+        // hijack recovery into a 30s ctx.waitUntil(resumeSession); it must arm the DO recovery
+        // alarm for streaming SELF /recover instead.
+        let pollWaitUntils = 0
+        const pollCtx = {
+          passThroughOnException() {},
+          waitUntil(_p: Promise<unknown>) {
+            pollWaitUntils++
+          },
+        }
+        const stalePollRes = await appB.fetch(
+          new Request('https://test.local/sessions/' + selfName + '/turns/self-rec-' + seed),
+          selfEnv,
+          pollCtx as unknown as ExecutionContext,
+        )
+        assert.equal(stalePollRes.status, 200)
+        assert.equal(
+          pollWaitUntils,
+          0,
+          'GET /turns/:id with env.SELF must delegate stale-lease recovery to DO alarm/SELF, not ctx.waitUntil',
+        )
+        const armedAlarm = await selfDoMap.get(selfKey)!.state.storage.getAlarm()
+        assert.ok(
+          armedAlarm !== null,
+          'GET /turns/:id with env.SELF must leave DO recovery alarm armed for SELF /recover',
+        )
+        assert.equal(selfDispatches, 0, 'polling itself must not invoke SELF directly')
+
         await selfStub.alarm()
         assert.equal(selfDispatches, 1)
         const selfEntry = selfDoMap.get(selfKey)!
@@ -630,6 +658,42 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         )
         assert.equal(readRes.status, 200)
         assert.equal(((await readRes.json()) as { status: string }).status, 'completed')
+
+        // Cross-isolate GET /turns/:id while a turn is actively running (fresh lease + heartbeat
+        // with request_id) must short-circuit via active_running with ZERO read-only WASM opens.
+        const fastReqId = 'self-fast-' + seed
+        const fastPost = await appA.fetch(
+          new Request('https://test.local/sessions/' + selfName + '/turns', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: 'fast active poll', request_id: fastReqId }),
+          }),
+          selfEnv,
+          createExecutionContext(true) as unknown as ExecutionContext,
+        )
+        assert.equal(fastPost.status, 202)
+        const doInst = selfStub as unknown as {
+          begin(r: { scope: string }): Promise<{ epoch?: number; kind: string }>
+          heartbeat(r: { epoch: number; request_id?: string }): Promise<{ kind: string }>
+        }
+        const leased = await doInst.begin({ scope: 'owner' })
+        assert.equal(leased.kind, 'leased')
+        await doInst.heartbeat({ epoch: leased.epoch!, request_id: fastReqId })
+        selfDoMap
+          .get(selfKey)!
+          .state.sqlStorage.exec('DELETE FROM pending_turns WHERE request_id = ?', fastReqId)
+        const opensBefore = runtimeRegistry.totalCreated
+        const activePoll = await appB.fetch(
+          new Request('https://test.local/sessions/' + selfName + '/turns/' + fastReqId),
+          selfEnv,
+        )
+        assert.equal(activePoll.status, 200)
+        assert.equal(((await activePoll.json()) as { status: string }).status, 'running')
+        assert.equal(
+          runtimeRegistry.totalCreated,
+          opensBefore,
+          'cross-isolate GET /turns/:id while active_running must not instantiate a WASM runtime',
+        )
 
         // Missing env.SELF must throw explicitly (never fall back to in-DO WASM!).
         const noSelfDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()

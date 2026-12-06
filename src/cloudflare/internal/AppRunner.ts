@@ -40,6 +40,8 @@ import {
 } from './SessionOptions.ts'
 
 export type ReadMeta = {
+  active_cancelled?: boolean | undefined
+  active_running?: boolean | undefined
   attached_hands: Lease.AttachedHand[]
   has_gates: boolean
   has_subagent_events?: boolean | undefined
@@ -113,6 +115,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }>
   heartbeat?(request: {
     epoch: number
+    request_id?: string | undefined
   }): Promise<Lease.Stale | { cancelled?: string[]; hand_version?: number; kind: 'ok' }>
   markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta>
@@ -1928,7 +1931,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const heartbeat = ref.stub.heartbeat
       ? setInterval(() => {
           void ref.stub
-            .heartbeat?.({ epoch: ref.epoch })
+            .heartbeat?.({ epoch: ref.epoch, request_id: driveEntry.requestId })
             .then(async (res) => {
               if (res.kind === 'stale') {
                 ref.abort.abort(new Error('runner lease moved'))
@@ -3764,18 +3767,30 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (found) return json(found)
     }
     const meta = await stub.readOpen({ request_id: requestId, scope })
+    if (meta.active_running) {
+      return json({
+        request_id: requestId,
+        status: meta.active_cancelled ? 'cancelled' : 'running',
+      })
+    }
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
       if (!meta.lease_fresh && !driving.has(key) && !resuming.has(key)) {
-        let parsedSeed: Record<string, unknown> = {}
-        try {
-          parsedSeed = JSON.parse(queuedTurn.input) as Record<string, unknown>
-        } catch {}
-        if (ctx)
-          ctx.waitUntil(
-            resumeSession(env, params, parsedSeed, { ifIdle: true, maxDurationMs: 20_000 }),
-          )
-        else await resumeSession(env, params, parsedSeed, { ifIdle: true })
+        if (ctx && env.SELF) {
+          // Delegate recovery to DO alarm() -> streaming SELF /recover so long turns never get
+          // trapped inside Cloudflare Workers' 30s post-response ctx.waitUntil cap.
+          await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
+        } else {
+          let parsedSeed: Record<string, unknown> = {}
+          try {
+            parsedSeed = JSON.parse(queuedTurn.input) as Record<string, unknown>
+          } catch {}
+          if (ctx)
+            ctx.waitUntil(
+              resumeSession(env, params, parsedSeed, { ifIdle: true, maxDurationMs: 20_000 }),
+            )
+          else await resumeSession(env, params, parsedSeed, { ifIdle: true })
+        }
       }
       const updated = warm.get(key)
       if (updated?.runtime.reusable) {
@@ -3807,9 +3822,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     if (!found) return json({ error: 'request not found' }, 404)
     if (unfinishedStatuses.has(found.report.status) && !meta.lease_fresh && !driving.has(key)) {
-      if (ctx)
+      if (ctx && env.SELF) {
+        await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
+      } else if (ctx) {
         ctx.waitUntil(resumeSession(env, params, {}, { ifIdle: true, maxDurationMs: 20_000 }))
-      else await resumeSession(env, params, {}, { ifIdle: true })
+      } else {
+        await resumeSession(env, params, {}, { ifIdle: true })
+      }
       const updated = warm.get(key)
       if (updated?.runtime.reusable) {
         const refreshed = await withWarmRead(key, updated.runtime, () =>
