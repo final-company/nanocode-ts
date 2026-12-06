@@ -3,8 +3,8 @@ import wasm from 'nanocode-ts/nanocode_wasm_gates.wasm'
 import * as AgentRuntime from '../src/AgentRuntime.ts'
 import * as Sql from '../src/cloudflare/Sql.ts'
 
-// A Durable Object that drives a fast-lane Claude session on its own SQLite storage: turns, a
-// manual compact, and later turns, answering with the model request bodies each phase sent.
+// A Durable Object that drives a Claude session on its own SQLite storage: turns, a manual
+// compact, and later turns, answering with the model request bodies each phase sent.
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()

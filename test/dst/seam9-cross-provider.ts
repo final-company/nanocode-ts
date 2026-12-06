@@ -7,7 +7,6 @@ import * as PlanModels from '../../src/client/Plans.ts'
 import type * as App from '../../src/cloudflare/App.ts'
 import * as Gateway from '../../src/cloudflare/Gateway.ts'
 import * as SessionOptions from '../../src/cloudflare/internal/SessionOptions.ts'
-import { FastClaudeSession } from '../../src/internal/FastClaude.ts'
 import * as PlansEgress from '../../src/plans/Egress.ts'
 import * as ServerEvents from '../../src/client/ServerEvents.ts'
 import * as VercelGateway from '../../src/vercel/Gateway.ts'
@@ -583,19 +582,6 @@ export async function runSeam9(seed: number): Promise<SeamResult> {
     ops++
   }
 
-  for (const openaiModel of OPENAI_MODELS) {
-    const fast = FastClaudeSession.eligible(
-      {},
-      {
-        model: openaiModel,
-        provider: 'claude',
-        scope: 'scope_fast',
-        session_id: 'sess_fast',
-      },
-    )
-    assert.equal(fast.ok, false)
-    ops++
-  }
   ops += 3
 
   return {

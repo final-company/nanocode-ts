@@ -1,4 +1,3 @@
-import { FastClaudeSession } from './internal/FastClaude.ts'
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
 import * as Resume from './internal/Resume.ts'
@@ -451,8 +450,6 @@ export async function localEngine(
     output_length(): number
     poll(): void
     resume(pointer: number, length: number): number
-    fast_load?: (pointer: number, length: number) => number
-    fast_seal?: (pointer: number, length: number) => number
   } & Record<Contracts.EngineCall, (id: number, pointer: number, length: number) => void>
   let exports: Exports | undefined
   let sql: ((statements: Uint8Array) => Uint8Array) | undefined
@@ -555,32 +552,6 @@ export async function localEngine(
         reply = new Uint8Array(0)
       }
     },
-    ...(wasm.fast_load
-      ? {
-          fast_load(input: Uint8Array, read: (statements: Uint8Array) => Uint8Array) {
-            sql = read
-            try {
-              const pointer = wasm.allocate(input.byteLength)
-              new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
-              const at = wasm.fast_load!(pointer, input.byteLength)
-              return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
-            } finally {
-              sql = undefined
-              reply = new Uint8Array(0)
-            }
-          },
-        }
-      : {}),
-    ...(wasm.fast_seal
-      ? {
-          fast_seal(input: Uint8Array) {
-            const pointer = wasm.allocate(input.byteLength)
-            new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
-            const at = wasm.fast_seal!(pointer, input.byteLength)
-            return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
-          },
-        }
-      : {}),
   }
 }
 
@@ -648,7 +619,6 @@ async function create(
     opened: boolean
     queries: Map<number, string>
     cold: Cold | undefined
-    fast: FastClaudeSession | undefined
     speculative: Speculative | undefined
     warming: Promise<void> | undefined
     lastInit: Record<string, unknown> | undefined
@@ -747,7 +717,6 @@ async function create(
     opened: false,
     queries: new Map<number, string>(),
     cold: undefined,
-    fast: undefined,
     speculative: undefined,
     warming: undefined,
     lastInit: undefined,
@@ -1996,7 +1965,6 @@ async function create(
     },
 
     async command(op: string, fields: object): Promise<unknown> {
-      state.fast = undefined
       if (state.cold) await internal.warm()
       return internal.send(op, fields)
     },
@@ -2527,32 +2495,6 @@ async function create(
         !init.remote &&
         (init.gateway === undefined || init.gateway === 'vercel') &&
         !init.mcp_servers?.length
-      if (state.engine) {
-        const fastCheck = FastClaudeSession.eligible(
-          state.engine,
-          init as unknown as Record<string, unknown>,
-          state.options as unknown as Record<string, unknown>,
-          hostOptions,
-          soleWriter(sql),
-        )
-        if (fastCheck.ok) {
-          state.fast = new FastClaudeSession(
-            state.engine,
-            sql,
-            init as unknown as Record<string, unknown>,
-            state.options as unknown as Record<string, unknown>,
-            fastCheck.persistent,
-          )
-          state.cold = {
-            config: init,
-            endpoint: config.endpoint,
-            session_id: config.session_id,
-            tools: init.tools,
-            used: false,
-          }
-          return
-        }
-      }
       if (resumable && state.warming === undefined) {
         state.cold = {
           config: init,
@@ -2627,11 +2569,6 @@ async function create(
         metadata: unknown
       },
     ): Promise<Contracts.Submitted> {
-      if (state.fast) {
-        const res = state.fast.submit(scope, input)
-        if (res !== 'fallback') return res
-        state.fast = undefined
-      }
       if (state.cold && !state.cold.used) await internal.speculate(state.cold, input)
       return (await internal.command('submit', { scope, ...input })) as Contracts.Submitted
     },
@@ -2686,11 +2623,6 @@ async function create(
     },
 
     async turn(scope: string, request_id: string): Promise<Contracts.TurnView | null> {
-      if (state.fast) {
-        const res = state.fast.turn(scope, request_id)
-        if (res !== 'fallback') return res ?? null
-        state.fast = undefined
-      }
       return (
         (await internal.command('turn', { scope, request_id })) as {
           turn: Contracts.TurnView | null
@@ -2699,11 +2631,6 @@ async function create(
     },
 
     async pending(scope: string): Promise<Contracts.TurnView[]> {
-      if (state.fast) {
-        const res = state.fast.pending(scope)
-        if (res !== 'fallback') return res
-        state.fast = undefined
-      }
       return ((await internal.command('pending', { scope })) as { turns: Contracts.TurnView[] })
         .turns
     },
@@ -2824,16 +2751,6 @@ async function create(
     },
 
     async drive(next?: string): Promise<Contracts.Driven> {
-      if (state.fast) {
-        const fast = state.fast
-        const res = await fast.drive(next)
-        if (res !== 'fallback') return res
-        const pendingSubmit = fast.takePendingSubmit()
-        state.fast = undefined
-        if (pendingSubmit) {
-          await internal.command('submit', { scope: pendingSubmit.scope, ...pendingSubmit.input })
-        }
-      }
       if (self.closed) throw state.failure ?? new Error('agent runtime is closed')
       state.counters.runs++
       let result: Contracts.Driven

@@ -534,8 +534,6 @@ export type Engine = {
   ): void
   close?(): void
   resume?(input: Uint8Array, sql: (statements: Uint8Array) => Uint8Array): Uint8Array
-  fast_load?(input: Uint8Array, sql: (statements: Uint8Array) => Uint8Array): Uint8Array
-  fast_seal?(input: Uint8Array): Uint8Array
 }
 
 export type EngineFactory = (module: WebAssembly.Module, host: EngineHost) => Promise<Engine>

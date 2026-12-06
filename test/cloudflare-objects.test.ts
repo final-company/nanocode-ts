@@ -330,7 +330,7 @@ describe('Cloudflare session objects in their own script', () => {
 })
 
 describe('A Claude session on Durable Object SQLite', () => {
-  test('A manual compact hands later turns to the full runtime, also after a restart', async () => {
+  test('Turns after a manual compact send its summary, also after a restart', async () => {
     const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-compact-'))
     const file = await configureCompact(dir)
     const run = async (worker: Running, steps: unknown[]) => {
