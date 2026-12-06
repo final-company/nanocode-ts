@@ -16,7 +16,7 @@ const DDL_STMTS: readonly [string, ...Contracts.SqlValue[]][] = [
   ],
   ['CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)'],
   [
-    'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID',
+    'CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL)',
   ],
   [
     "INSERT INTO nanocode_formats (component, version) VALUES ('gatelog', 1) ON CONFLICT (component) DO NOTHING",
