@@ -96,7 +96,6 @@ export type SessionDescriptor = SessionAuthority & {
   brief_final?: boolean
   brief_finish?: boolean
   claude_orchestration?: Contracts.ClaudeOrchestration
-  clearing_cache_floors?: boolean
   codesign?: boolean
   codex_orchestration?: Contracts.CodexOrchestration
   codex_subscription?: boolean
@@ -138,7 +137,6 @@ export type SessionDescriptor = SessionAuthority & {
   subagents?: boolean
   subscription: boolean
   thinking?: Contracts.Thinking
-  tool_result_clearing?: Contracts.ToolResultClearing
   tool_result_tokens?: number
   verification_requested?: boolean
   web_search?: boolean

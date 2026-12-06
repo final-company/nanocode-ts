@@ -1987,7 +1987,6 @@ async function create(
               request_id: input.request_id,
               resend_turns: resend,
               session_id: cold.session_id,
-              snapshots: hostOptions.gate_snapshots === true,
               tools: cold.tools.map((tool) => ({ effect: tool.effect, name: tool.name })),
             },
             sql: state.sql,
@@ -3225,7 +3224,6 @@ async function configure(
       ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
       : undefined,
     gate_shard: options.gate_shard !== undefined,
-    gate_snapshots: options.gate_snapshots === true,
     live: options.live !== undefined,
     memory_budget: options.memory_budget,
     model_boundaries: options.log_model_boundaries,

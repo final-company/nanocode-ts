@@ -47,8 +47,6 @@ struct Request {
     request_id: String,
     resend_turns: u64,
     session_id: String,
-    #[serde(default)]
-    snapshots: bool,
     tools: Vec<HostTool>,
 }
 
@@ -206,18 +204,14 @@ enum Lean {
     Done(Resumed),
 }
 
-fn reader_store(snapshots: bool) -> Result<Arc<dyn GateStore>, String> {
+fn reader_store() -> Result<Arc<dyn GateStore>, String> {
     let reader = SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?;
-    Ok(Arc::new(if snapshots {
-        reader.with_snapshots()
-    } else {
-        reader
-    }))
+    Ok(Arc::new(reader))
 }
 
 #[inline(never)]
 fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Lean, String> {
-    let store = reader_store(request.snapshots)?;
+    let store = reader_store()?;
     let session = Session::new(request.session_id.clone());
     let gates = ready(GateSession::read(store, session, policy))
         .and_then(|result| result.map_err(|error| format!("{error:?}")))?;
@@ -268,7 +262,7 @@ fn recovered_turn(
 
 #[inline(never)]
 fn full(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
-    let store = reader_store(request.snapshots)?;
+    let store = reader_store()?;
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
     let (result, resumable) = ready(recovered(
         store,

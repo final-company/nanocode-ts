@@ -159,17 +159,15 @@ thread_local! {
     static PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static SNAPSHOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (bool, bool, bool, Option<SharedGates>, Option<u64>, bool, bool);
+pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>, bool, bool);
 
 pub(crate) fn save() -> Saved {
     let saved = (
         SHARDED.get(),
         SOLE.get(),
-        SNAPSHOTS.get(),
         STORE.with(|v| v.borrow_mut().take()),
         AT_RISK.get(),
         PINS.get(),
@@ -177,7 +175,6 @@ pub(crate) fn save() -> Saved {
     );
     SHARDED.set(false);
     SOLE.set(false);
-    SNAPSHOTS.set(false);
     AT_RISK.set(None);
     PINS.set(false);
     ACKNOWLEDGES.set(false);
@@ -187,11 +184,10 @@ pub(crate) fn save() -> Saved {
 pub(crate) fn restore(saved: Saved) {
     SHARDED.set(saved.0);
     SOLE.set(saved.1);
-    SNAPSHOTS.set(saved.2);
-    STORE.with(|v| *v.borrow_mut() = saved.3);
-    AT_RISK.set(saved.4);
-    PINS.set(saved.5);
-    ACKNOWLEDGES.set(saved.6);
+    STORE.with(|v| *v.borrow_mut() = saved.2);
+    AT_RISK.set(saved.3);
+    PINS.set(saved.4);
+    ACKNOWLEDGES.set(saved.5);
 }
 
 pub fn configure_at_risk(max: Option<u64>) {
@@ -217,15 +213,6 @@ pub fn configure_sole_writer(sole: bool) {
     SOLE.set(sole);
 }
 
-pub fn configure_snapshots(snapshots: bool) {
-    SNAPSHOTS.set(snapshots);
-    if snapshots {
-        nanocode::gates::log::sim::write_snapshots_at(
-            nanocode::gates::log::formats::CHUNKED_SNAPSHOT,
-        );
-    }
-}
-
 #[cfg(feature = "full")]
 pub(crate) fn reset_store() {
     STORE.with_borrow_mut(|cached| *cached = None);
@@ -238,12 +225,7 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     let opened: SharedGates = if SHARDED.get() {
         Arc::new(HostShards)
     } else if SOLE.get() {
-        let sole = SqlGates::sole(Arc::new(GateWorker::log())).await?;
-        Arc::new(if SNAPSHOTS.get() {
-            sole.with_snapshots()
-        } else {
-            sole
-        })
+        Arc::new(SqlGates::sole(Arc::new(GateWorker::log())).await?)
     } else {
         log_store().await?
     };

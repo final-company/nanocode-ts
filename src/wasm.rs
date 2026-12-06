@@ -145,7 +145,6 @@ impl CodexOptions {
 struct FinishLevers {
     brief_final: bool,
     brief_finish: bool,
-    clearing_cache_floors: bool,
     finish_ambiguity: bool,
     finish_check: bool,
     finish_check_min_requests: Option<std::num::NonZeroU32>,
@@ -320,8 +319,6 @@ struct Configuration {
     #[serde(default)]
     escalate: Option<Escalate>,
     #[serde(default)]
-    tool_result_clearing: Option<ToolResultClearing>,
-    #[serde(default)]
     tool_result_tokens: Option<std::num::NonZeroU64>,
     #[serde(default)]
     refusal_fallback: RefusalFallback,
@@ -339,8 +336,6 @@ struct Configuration {
     persist_finish: bool,
     #[serde(default)]
     omit_media_on_empty_cut: bool,
-    #[serde(default)]
-    clearing_cache_floors: bool,
     #[serde(default = "enabled")]
     codesign: bool,
     #[serde(default)]
@@ -426,13 +421,6 @@ struct Configuration {
 struct AttachedHand {
     connection: String,
     hand: String,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolResultClearing {
-    at_least_tokens: u64,
-    keep: usize,
 }
 
 #[derive(Clone, Deserialize)]
@@ -697,8 +685,6 @@ enum Command {
         blob_threshold: Option<usize>,
         #[serde(default)]
         gate_shard: bool,
-        #[serde(default)]
-        gate_snapshots: bool,
         #[serde(default)]
         live: Option<bool>,
         #[serde(default)]
@@ -1287,7 +1273,6 @@ fn claude_harness(
     refusal_fallback: RefusalFallback,
     levers: FinishLevers,
     escalation: Option<nanocode::claude::Escalation>,
-    tool_result_clearing: Option<ToolResultClearing>,
     tool_result_tokens: Option<std::num::NonZeroU64>,
     instructions: &dyn Fn(Option<&str>) -> String,
 ) -> (ClaudeHarness, ClaudeClient) {
@@ -1357,12 +1342,6 @@ fn claude_harness(
         }
         if let Some(escalation) = &escalation {
             claude = claude.escalate(escalation.clone());
-        }
-        if levers.clearing_cache_floors {
-            claude = claude.clearing_cache_floors();
-        }
-        if let Some(clearing) = tool_result_clearing {
-            claude = claude.tool_result_clearing(clearing.keep, clearing.at_least_tokens);
         }
         if let Some(limit) = tool_result_tokens {
             claude = claude.tool_result_tokens(limit);
@@ -1669,7 +1648,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             FinishLevers {
                 brief_final: config.brief_final,
                 brief_finish: config.brief_finish,
-                clearing_cache_floors: config.clearing_cache_floors,
                 finish_ambiguity: config.finish_ambiguity,
                 finish_check: config.finish_check,
                 finish_check_min_requests: config.finish_check_min_requests,
@@ -1694,7 +1672,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     .map(|ms| Duration::from_millis(ms.get())),
             },
             escalation,
-            config.tool_result_clearing,
             config.tool_result_tokens,
             &instructions,
         );
@@ -4480,7 +4457,6 @@ fn execute(command: Command) -> Executed {
             at_risk,
             blob_threshold,
             gate_shard,
-            gate_snapshots,
             live,
             memory_budget,
             model_boundaries,
@@ -4503,7 +4479,6 @@ fn execute(command: Command) -> Executed {
             gates::configure_pins(model_boundaries);
             gates::configure_shard(gate_shard);
             gates::configure_sole_writer(sole_writer);
-            gates::configure_snapshots(gate_snapshots);
             store::configure_pg(!gate_shard && !sole_writer);
             events::configure(live.unwrap_or(true), published.unwrap_or(true));
             MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));

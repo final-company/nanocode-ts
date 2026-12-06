@@ -115,7 +115,6 @@ export declare namespace render {
       request_id: string
       resend_turns: number
       session_id: string
-      snapshots?: boolean | undefined
       tools: readonly { effect?: string | undefined; name: string }[]
     }
     sql: Contracts.SqlHost

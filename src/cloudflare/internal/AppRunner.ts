@@ -613,23 +613,6 @@ export function invalidTurn(
     !(Number.isSafeInteger(input.tool_result_tokens) && (input.tool_result_tokens as number) > 0)
   )
     return json({ error: 'tool_result_tokens must be a positive whole number' }, 400)
-  if (input.tool_result_clearing !== undefined) {
-    const clearing = input.tool_result_clearing as Record<string, unknown> | null
-    if (
-      !(
-        typeof clearing === 'object' &&
-        clearing !== null &&
-        Object.keys(clearing).every((key) => key === 'at_least_tokens' || key === 'keep') &&
-        [clearing.at_least_tokens, clearing.keep].every(
-          (value) => Number.isSafeInteger(value) && (value as number) >= 0,
-        )
-      )
-    )
-      return json(
-        { error: 'tool_result_clearing must be { at_least_tokens, keep } of whole numbers' },
-        400,
-      )
-  }
   if (
     input.result_effort !== undefined &&
     !resultEfforts.includes(input.result_effort as Contracts.Effort)
@@ -708,7 +691,6 @@ export function shapeTurn(descriptor: App.SessionDescriptor, input: Record<strin
   target.codesign = input.codesign
   target.deadline = input.deadline
   target.escalate = input.escalate
-  target.tool_result_clearing = input.tool_result_clearing
   target.tool_result_tokens = input.tool_result_tokens
   target.finish_check_min_requests = input.finish_check_min_requests
   target.finish_retries = input.finish_retries
@@ -1613,7 +1595,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ...(openOptions.readOnly
         ? {}
         : { blobs: RemoteSql.blobs(() => ref.stub, { epoch: openOptions.epoch }) }),
-      gate_snapshots: true,
       live: (events) => ref.live(events),
       log_migrate_unfinished: true,
       ...(openOptions.readOnly ? { log_migrated: true } : {}),

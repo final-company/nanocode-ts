@@ -73,7 +73,6 @@ export const codexSwitches = [
 export const finishLevers = [
   'brief_final',
   'brief_finish',
-  'clearing_cache_floors',
   'finish_ambiguity',
   'finish_check',
   'fold_finish',
@@ -211,9 +210,6 @@ export function config<E extends App.Env>(
     ...(descriptor.codesign === false ? { codesign: false } : {}),
     ...(descriptor.deadline === undefined ? {} : { deadline: descriptor.deadline }),
     ...(descriptor.escalate === undefined ? {} : { escalate: descriptor.escalate }),
-    ...(descriptor.tool_result_clearing === undefined
-      ? {}
-      : { tool_result_clearing: descriptor.tool_result_clearing }),
     ...(descriptor.tool_result_tokens === undefined
       ? {}
       : { tool_result_tokens: descriptor.tool_result_tokens }),

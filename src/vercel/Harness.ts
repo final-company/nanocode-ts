@@ -466,7 +466,6 @@ export function create(options: create.Options = {}): create.ReturnType {
           log_retained_turns: gates.retained_turns,
           resume: true,
           ...(layout.migrating ? { log_migrate_unfinished: true } : {}),
-          ...(options.gateLog?.snapshots ? { gate_snapshots: true } : {}),
           published: (events) => {
             for (const logged of events) {
               const call = modelCall(logged)
@@ -1132,7 +1131,6 @@ export declare namespace create {
       durableSubagents?: boolean
       retainedTurns: number
       rotate?: Rotate | undefined
-      snapshots?: boolean
     }
     gateway?: 'vercel'
     github?: {
