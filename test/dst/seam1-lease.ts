@@ -220,7 +220,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
           if (!entry) return 0
           try {
             const row = entry.state.sqlStorage
-              .exec<{ value: string }>("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+              .exec<{ value: string }>("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
               .toArray()[0]
             return row ? Number(row.value) : 0
           } catch {
@@ -404,7 +404,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         ).get((envA.SESSIONS as unknown as { idFromName(n: string): unknown }).idFromName(longKey))
         epochBefore = Number(
           longEntry.state.storage.sql
-            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
             .toArray()[0]?.value ?? 0,
         )
         await longStub.alarm()
@@ -417,7 +417,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         await longCtx.flush()
         epochAfter = Number(
           longEntry.state.storage.sql
-            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
             .toArray()[0]?.value ?? 0,
         )
       } finally {
@@ -494,7 +494,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         assert.ok(obsEntry, 'observed session DO must exist')
         const epochBefore = Number(
           obsEntry.state.storage.sql
-            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
             .toArray()[0]?.value ?? 0,
         )
 
@@ -519,7 +519,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
 
         const epochDuring = Number(
           obsEntry.state.storage.sql
-            .exec("SELECT value FROM metadata WHERE key = 'runner_epoch'")
+            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
             .toArray()[0]?.value ?? 0,
         )
         assert.equal(

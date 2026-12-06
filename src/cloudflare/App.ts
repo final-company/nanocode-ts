@@ -995,7 +995,7 @@ export function compose<E extends Env>(
     }): Promise<Lease.Stale | { kind: 'queued' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
-      const stored = this.ctx.storage.transactionSync(() => {
+      const stored = this.metadata.transaction(() => {
         const epoch = Lease.current(this.metadata)
         if (epoch !== request.epoch) return { epoch, kind: 'stale' as const }
         if (request.bind) {

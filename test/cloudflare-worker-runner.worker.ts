@@ -474,7 +474,8 @@ export class ChildrenSession extends children.AgentSession {
     for (const row of sql
       .exec<{ key: string; value: string }>('SELECT key, value FROM metadata')
       .toArray())
-      metadata[row.key] = row.value
+      if (row.key === '') Object.assign(metadata, JSON.parse(row.value))
+      else metadata[row.key] = row.value
     return { metadata, tables }
   }
 }
@@ -636,7 +637,8 @@ export class AgentSession extends BaseSession {
       for (const row of this.doState.storage.sql
         .exec<{ key: string; value: string }>('SELECT key, value FROM metadata')
         .toArray()) {
-        metadata[row.key] = row.value
+        if (row.key === '') Object.assign(metadata, JSON.parse(row.value))
+        else metadata[row.key] = row.value
       }
     }
     const out = {

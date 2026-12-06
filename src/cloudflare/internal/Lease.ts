@@ -310,7 +310,7 @@ export function transaction(
   options: transaction.Options,
 ): transaction.ReturnType {
   try {
-    return store.storage.transactionSync(() => {
+    return options.metadata.transaction(() => {
       const epoch = current(options.metadata)
       if (epoch !== options.epoch) return { epoch, kind: 'stale' }
       if (options.bind) {
