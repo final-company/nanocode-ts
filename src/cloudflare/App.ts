@@ -606,8 +606,15 @@ export function compose<E extends Env>(
       } else if (request.delay_ms === 0 && (this.recovering || this.isLeaseActive())) {
         return
       }
-      const target = Date.now() + request.delay_ms
-      if (!request.handoff && typeof this.alarmAt === 'number' && this.alarmAt <= target) return
+      const now = Date.now()
+      const target = now + request.delay_ms
+      if (
+        !request.handoff &&
+        typeof this.alarmAt === 'number' &&
+        this.alarmAt > now &&
+        this.alarmAt <= target
+      )
+        return
       await this.writeAlarm(target)
     }
 
@@ -693,6 +700,7 @@ export function compose<E extends Env>(
       }
       const descriptor: SessionDescriptor = {
         account_id: authority.account_id,
+        codex_subscription: false,
         session_id: this.metadata.get('session_id') ?? '',
         session_name: authority.session_name,
         subscription: false,
@@ -713,6 +721,11 @@ export function compose<E extends Env>(
         }
         return
       }
+      if (!this.env.SELF) {
+        throw new Error(
+          'AgentSession requires env.SELF service binding to dispatch recover to the stateless Worker (in-DO runner execution is disabled)',
+        )
+      }
       // Arm a safety recovery alarm before dispatching to the stateless Worker so that if the
       // Worker isolate dies mid-stream, the DO still retries recovery. Keep the HTTP stream open
       // for the recovery slice so Cloudflare Workers never enforces the 30s ctx.waitUntil limit.
@@ -726,6 +739,8 @@ export function compose<E extends Env>(
       }
       this.recovering = true
       let completed = false
+      let aborted = false
+      let failed = false
       try {
         const response = await this.dispatchSelf(
           'recover',
@@ -745,10 +760,9 @@ export function compose<E extends Env>(
         const status = response.status
         if (status < 200 || status >= 300) {
           await response.body?.cancel().catch(() => undefined)
-          throw new Error('SELF recovery dispatch failed with status ' + status)
-        }
-        let tail = ''
-        if (response.body) {
+          failed = true
+        } else if (response.body) {
+          let tail = ''
           const reader = response.body.getReader()
           const decoder = new TextDecoder()
           try {
@@ -763,23 +777,36 @@ export function compose<E extends Env>(
           } finally {
             reader.releaseLock()
           }
+          completed = tail.includes('"dispatched":true')
+        } else {
+          const text = await response.text()
+          completed = text.includes('"dispatched":true')
         }
-        completed = tail.includes('"dispatched":true')
-      } catch (error) {
-        if (!controller.signal.aborted) throw error
-        // The 12-minute recovery slice hard cap elapsed cleanly; release the lease and hand off
-        // immediately to the next streaming SELF /recover slice without triggering alarm backoff.
-        this.leaseHeartbeatAt = null
-        this.leaseActiveAt = null
-        this.leaseRequestId = null
-        await this.writeAlarm(Date.now() + 250)
-        return
+      } catch {
+        if (controller.signal.aborted) {
+          aborted = true
+        } else {
+          failed = true
+        }
       } finally {
         this.recovering = false
         clearTimeout(hardCap)
       }
-      if (!completed && this.alarmAt === null) {
-        await this.writeAlarm(Date.now() + recoveryDelayMs)
+      if (this.deleted) return
+      if (aborted || failed || !completed) {
+        this.leaseHeartbeatAt = null
+        this.leaseActiveAt = null
+        this.leaseRequestId = null
+        const delay = aborted ? 250 : recoveryDelayMs
+        const now = Date.now()
+        if (
+          aborted ||
+          typeof this.alarmAt !== 'number' ||
+          this.alarmAt <= now ||
+          this.alarmAt > now + delay
+        ) {
+          await this.writeAlarm(now + delay)
+        }
       }
     }
 
@@ -1119,7 +1146,13 @@ export function compose<E extends Env>(
         if (!resolved) return { error: 'hand is not connected', kind: 'refused' }
         if (request.request.op === 'remote_catalog') resolved.entry.executor.claim({})
         try {
-          const value = await resolved.entry.executor.execute(request.request, request.id)
+          const outgoing = this.mergePendingResumeFrames(
+            request.request,
+            request.scope,
+            resolved.entry.hand,
+            resolved.entry.executor,
+          )
+          const value = await resolved.entry.executor.execute(outgoing, request.id)
           if (
             attempt === 0 &&
             request.request.op === 'remote_poll' &&
@@ -2193,8 +2226,18 @@ export function compose<E extends Env>(
         hand,
         runtime ?? '',
       )
-      if (!runtime) return
-      const pending = this.ctx.storage.sql
+      const pending = this.pendingHandRequestIds(scope, hand, executor)
+      if (!pending.length) return
+      try {
+        executor.socket.send(JSON.stringify({ pending, type: 'resume' }))
+      } catch {}
+    }
+
+    private pendingHandRequestIds(scope: string, hand: string, executor: HandExecutor): number[] {
+      if (!this.tables.has('hand_requests')) return []
+      const runtime = runtimeOf(executor.catalog)
+      if (!runtime) return []
+      return this.ctx.storage.sql
         .exec<{ id: number }>(
           'SELECT id FROM hand_requests WHERE scope = ? AND hand = ? AND runtime = ? AND reply IS NULL',
           scope,
@@ -2203,10 +2246,35 @@ export function compose<E extends Env>(
         )
         .toArray()
         .map((row) => row.id)
-      if (!pending.length) return
-      try {
-        executor.socket.send(JSON.stringify({ pending, type: 'resume' }))
-      } catch {}
+    }
+
+    private mergePendingResumeFrames(
+      request: Lease.HandExecuteRequest['request'],
+      scope: string,
+      hand: string,
+      executor: HandExecutor,
+    ): Lease.HandExecuteRequest['request'] {
+      if (request.op !== 'remote_send' || !Array.isArray(request.frames)) return request
+      let pending: number[] | undefined
+      let changed = false
+      const frames = request.frames.map((frame: string) => {
+        if (typeof frame !== 'string' || !frame.includes('"resume"')) return frame
+        try {
+          const parsed = JSON.parse(frame) as { pending?: unknown; type?: unknown }
+          if (parsed.type !== 'resume' || !Array.isArray(parsed.pending)) return frame
+          pending ??= this.pendingHandRequestIds(scope, hand, executor)
+          if (pending.length === 0) return frame
+          const merged = new Set<number>()
+          for (const id of parsed.pending) if (typeof id === 'number') merged.add(id)
+          for (const id of pending) merged.add(id)
+          if (merged.size === parsed.pending.length) return frame
+          changed = true
+          return JSON.stringify({ ...parsed, pending: [...merged] })
+        } catch {
+          return frame
+        }
+      })
+      return changed ? { ...request, frames } : request
     }
 
     private restoreHands(): void {

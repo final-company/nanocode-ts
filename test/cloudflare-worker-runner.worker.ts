@@ -11,6 +11,7 @@ type Env = App.Env & {
   CHILD_FINAL_DELAY_MS?: string
   LOG_URL?: string
   MODEL_DELAY_FIXED_MS?: string
+  NO_WORKSPACE?: string
   PYTHON_SCI?: string
   REMOTE_CHILDREN?: string
   SUBSCRIBED?: string
@@ -58,9 +59,83 @@ function textOf(content: unknown): string {
 let modelSeq = 0
 
 // A Codex (Responses API) reply: one assistant message.
-function responsesReply(model: string | undefined): Response {
+function responsesReply(
+  model: string | undefined,
+  input: readonly unknown[] = [],
+  tools: readonly { name?: string; type?: string }[] = [],
+): Response {
   modelSeq++
   const id = 'resp_' + modelSeq
+  const inputText = JSON.stringify(input)
+  const hasToolOutput = input.some(
+    (entry) =>
+      typeof entry === 'object' &&
+      entry !== null &&
+      ((entry as { type?: unknown }).type === 'function_call_output' ||
+        (entry as { type?: unknown }).type === 'custom_tool_call_output'),
+  )
+  if (!hasToolOutput && inputText.includes('USE_HAND_TOOL')) {
+    const tool = tools.find((t) => t.name === 'bash' || t.name === 'exec')
+    const isCustom = tool?.type === 'custom' || (!tool && inputText.includes('codex'))
+    const toolName = tool?.name ?? (isCustom ? 'exec' : 'bash')
+    const callItem = isCustom
+      ? {
+          call_id: 'call_' + modelSeq,
+          id: 'ctc_' + modelSeq,
+          input: 'text("codex-hand")',
+          name: toolName,
+          status: 'completed',
+          type: 'custom_tool_call',
+        }
+      : {
+          arguments:
+            toolName === 'exec'
+              ? JSON.stringify({ code: 'text("codex-hand")' })
+              : JSON.stringify({ command: 'echo hand' }),
+          call_id: 'call_' + modelSeq,
+          id: 'fc_' + modelSeq,
+          name: toolName,
+          status: 'completed',
+          type: 'function_call',
+        }
+    const events = [
+      { response: { id, status: 'in_progress' }, type: 'response.created' },
+      {
+        item: isCustom
+          ? { ...callItem, input: '', status: 'in_progress' }
+          : { ...callItem, arguments: '', status: 'in_progress' },
+        output_index: 0,
+        type: 'response.output_item.added',
+      },
+      isCustom
+        ? {
+            delta: (callItem as { input: string }).input,
+            item_id: callItem.id,
+            output_index: 0,
+            type: 'response.custom_tool_call_input.delta',
+          }
+        : {
+            delta: (callItem as { arguments: string }).arguments,
+            item_id: callItem.id,
+            output_index: 0,
+            type: 'response.function_call_arguments.delta',
+          },
+      { item: callItem, output_index: 0, type: 'response.output_item.done' },
+      {
+        response: {
+          id,
+          model: model ?? 'gpt-6.1-sol',
+          output: [callItem],
+          status: 'completed',
+          usage: { input_tokens: 8, output_tokens: 4, total_tokens: 12 },
+        },
+        type: 'response.completed',
+      },
+    ]
+    return new Response(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+      headers: { 'content-type': 'text/event-stream', 'x-request-id': 'req_' + id },
+    })
+  }
   const item = {
     content: [{ text: 'codex reply', type: 'output_text' }],
     id: 'msg_' + modelSeq,
@@ -122,6 +197,7 @@ async function fakeModel(
     model?: string
     output_config?: unknown
     reasoning?: unknown
+    tools?: { name?: string }[]
   }
   const list = recordedRequests.get(sessionName) ?? []
   if (Array.isArray(body.input)) {
@@ -132,7 +208,7 @@ async function fakeModel(
       subscription: dispatch.subscription === true,
     })
     recordedRequests.set(sessionName, list)
-    return responsesReply(body.model)
+    return responsesReply(body.model, body.input, body.tools)
   }
   const messages = body.messages ?? []
   list.push({
@@ -183,6 +259,10 @@ async function fakeModel(
   const id = 'msg_' + modelSeq
   const useTool = !toolResult && promptText.includes('USE_TOOL')
   const bash = !toolResult && /USE_BASH (.+)$/.exec(promptText)?.[1]
+  const handTool = !toolResult && promptText.includes('USE_HAND_TOOL')
+  const handToolName =
+    (body.tools ?? []).find((t) => t.name === 'bash' || t.name === 'Bash' || t.name === 'exec')
+      ?.name ?? 'bash'
   const firstUserText =
     messages
       .map((message) => (message.role === 'user' ? textOf(message.content) : ''))
@@ -206,23 +286,33 @@ async function fakeModel(
           type: 'input_json_delta',
         },
       ]
-    : bash
+    : handTool
       ? [
-          { id: 'toolu_' + modelSeq, input: {}, name: 'Bash', type: 'tool_use' },
-          { partial_json: JSON.stringify({ command: bash }), type: 'input_json_delta' },
+          { id: 'toolu_' + modelSeq, input: {}, name: handToolName, type: 'tool_use' },
+          {
+            partial_json: JSON.stringify(
+              handToolName === 'exec' ? { code: 'text("hand")' } : { command: 'echo hand' },
+            ),
+            type: 'input_json_delta',
+          },
         ]
-      : useTool
+      : bash
         ? [
-            { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
-            {
-              partial_json: JSON.stringify({ key: 'alpha' }),
-              type: 'input_json_delta',
-            },
+            { id: 'toolu_' + modelSeq, input: {}, name: 'Bash', type: 'tool_use' },
+            { partial_json: JSON.stringify({ command: bash }), type: 'input_json_delta' },
           ]
-        : [
-            { text: '', type: 'text' },
-            { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
-          ]
+        : useTool
+          ? [
+              { id: 'toolu_' + modelSeq, input: {}, name: 'Lookup', type: 'tool_use' },
+              {
+                partial_json: JSON.stringify({ key: 'alpha' }),
+                type: 'input_json_delta',
+              },
+            ]
+          : [
+              { text: '', type: 'text' },
+              { text: 'reply:' + promptText.slice(0, 64), type: 'text_delta' },
+            ]
 
   return sse([
     [
@@ -248,7 +338,7 @@ async function fakeModel(
       'message_delta',
       {
         delta: {
-          stop_reason: useTool || bash || execCode ? 'tool_use' : 'end_turn',
+          stop_reason: useTool || bash || execCode || handTool ? 'tool_use' : 'end_turn',
           stop_sequence: null,
         },
         type: 'message_delta',
@@ -524,6 +614,20 @@ export const nanocode = App.create<Env>({
   },
 })
 
+export const handOnly = App.create<Env>({
+  authenticate: (request, env) =>
+    Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
+  egress: (env) =>
+    Forward.create({ fetch: (request, dispatch) => fakeModel(request, env, dispatch) }),
+  hands: 'attached',
+  recoveryDelayMs: 1_000,
+  remoteTimeoutMs: 2_000,
+  subagents: false,
+  workspace: false,
+})
+
+export class HandOnlySession extends handOnly.AgentSession {}
+
 const BaseSession = nanocode.AgentSession
 
 const trackedRpcs = [
@@ -780,6 +884,7 @@ export default {
     }
 
     if (env.REMOTE_CHILDREN === '1') return children.fetch(request, env, ctx)
+    if (env.NO_WORKSPACE === '1') return handOnly.fetch(request, env, ctx)
     return nanocode.fetch(request, env, ctx)
   },
 } satisfies ExportedHandler<Env>

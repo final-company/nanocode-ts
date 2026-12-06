@@ -1580,6 +1580,333 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.equal(fenced.valid_blob_put, 'stored')
     Assert.deepEqual(fenced.valid_blob_bytes, [4, 5, 6])
   })
+
+  test('Cold workerd DO restart mid-hand-tool-call recovers Pi, Claude, and Codex after HOST_CRASHED and preserves pending resume IDs', async () => {
+    const restartDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-restart-'))
+    const modules = await bundleWorker(restartDir)
+    const capnp = writeCapnp(restartDir, modules, { NO_WORKSPACE: '1' }, 'HandOnlySession')
+    let worker = await launchWorkerd(restartDir, capnp)
+
+    const fnDef = (name: string) => ({
+      description: 'run bash',
+      name,
+      parameters: {
+        properties: { command: { type: 'string' } },
+        required: ['command'],
+        type: 'object',
+      },
+      strict: false,
+      type: 'function',
+    })
+
+    const cases: Array<{
+      defs: unknown[]
+      label: string
+      preserveReply?: boolean
+      turn: Record<string, unknown>
+    }> = [
+      {
+        defs: [fnDef('bash')],
+        label: 'pi-anthropic-crash',
+        turn: {
+          hand: 'slot',
+          model: 'claude-haiku-5-5',
+          prompt: 'USE_HAND_TOOL pi anthropic restart',
+          provider: 'pi',
+          request_id: 'r1',
+        },
+      },
+      {
+        defs: [fnDef('bash')],
+        label: 'pi-openai-crash',
+        turn: {
+          hand: 'slot',
+          model: 'gpt-6.1-sol',
+          prompt: 'USE_HAND_TOOL pi openai restart',
+          provider: 'pi',
+          request_id: 'r1',
+        },
+      },
+      {
+        defs: [fnDef('Bash')],
+        label: 'claude-direct-crash',
+        turn: {
+          claude_orchestration: 'direct',
+          hand: 'slot',
+          model: 'claude-haiku-5-5',
+          prompt: 'USE_HAND_TOOL claude direct restart',
+          provider: 'claude',
+          request_id: 'r1',
+        },
+      },
+      {
+        defs: [],
+        label: 'claude-codemode-crash',
+        turn: {
+          claude_orchestration: 'code_mode',
+          hand: 'slot',
+          model: 'claude-haiku-5-5',
+          prompt: 'USE_EXEC_AFTER_CRASH text("claude-restart")',
+          provider: 'claude',
+          request_id: 'r1',
+        },
+      },
+      {
+        defs: [],
+        label: 'codex-crash',
+        turn: {
+          codex_orchestration: 'code_mode',
+          hand: 'slot',
+          model: 'gpt-6.1-sol',
+          prompt: 'USE_HAND_TOOL codex restart',
+          provider: 'codex',
+          request_id: 'r1',
+        },
+      },
+      {
+        defs: [],
+        label: 'claude-codemode-retained-reply',
+        preserveReply: true,
+        turn: {
+          claude_orchestration: 'code_mode',
+          hand: 'slot',
+          model: 'claude-haiku-5-5',
+          prompt: 'USE_EXEC text("retained-check")',
+          provider: 'claude',
+          request_id: 'r1',
+        },
+      },
+    ]
+
+    try {
+      for (const entry of cases) {
+        const session = 'do-restart-' + entry.label
+        const mintRes = await fetch(worker.base + '/sessions/' + session + '/hands', {
+          headers: authHeaders,
+          method: 'POST',
+        })
+        Assert.equal(mintRes.status, 200)
+        const { token: handToken } = (await mintRes.json()) as { token: string }
+
+        const connectHand = async (
+          runtimeId: string,
+          options: {
+            onResume?: (pending: number[], ws: WebSocket) => void
+            replyNew: boolean
+          },
+        ) => {
+          const ws = new WebSocket(
+            worker.base.replace(/^http:/, 'ws:') + '/sessions/' + session + '/hands/slot',
+            ['bearer', handToken],
+          )
+          await new Promise<void>((resolve, reject) => {
+            ws.addEventListener('open', () => resolve(), { once: true })
+            ws.addEventListener('error', (error) => reject(error), { once: true })
+          })
+          let seenReq!: (id: number) => void
+          const gotReq = new Promise<number>((resolve) => {
+            seenReq = resolve
+          })
+          const resumeFrames: number[][] = []
+          ws.addEventListener('message', (event) => {
+            if (typeof event.data !== 'string') return
+            const frame = JSON.parse(event.data) as {
+              id?: number
+              operation?: Record<string, unknown>
+              pending?: number[]
+              type?: string
+            }
+            if (frame.type === 'resume' && Array.isArray(frame.pending)) {
+              resumeFrames.push(frame.pending)
+              options.onResume?.(frame.pending, ws)
+              return
+            }
+            if (frame.type === 'request' && typeof frame.id === 'number') {
+              const op = frame.operation ?? {}
+              const isCancel = 'Cancel' in op || 'CancelTurn' in op
+              const isExec = 'Execute' in op || 'Wait' in op
+              if (!isCancel) seenReq(frame.id)
+              if (options.replyNew || isCancel) {
+                ws.send(
+                  JSON.stringify({
+                    id: frame.id,
+                    result: {
+                      Ok: isCancel
+                        ? null
+                        : isExec
+                          ? { cell: null, output: 'recovered-ok', success: true }
+                          : { is_error: false, text: 'recovered-ok' },
+                    },
+                    type: 'reply',
+                  }),
+                )
+              }
+            }
+          })
+          ws.send(
+            JSON.stringify({
+              capabilities: [],
+              definitions: entry.defs,
+              name: 'slot',
+              resumable: true,
+              runtime_id: runtimeId,
+              tools_only: false,
+              type: 'catalog',
+            }),
+          )
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          return { gotReq, resumeFrames, ws }
+        }
+
+        const first = await connectHand('rt-before-' + entry.label, { replyNew: false })
+        const queued = await postTurn(worker.base, session, entry.turn, false)
+        Assert.equal(queued.status, 202, entry.label + ': ' + queued.body)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const reqId = await Promise.race([
+          first.gotReq,
+          new Promise<number>((_, reject) => {
+            timer = setTimeout(async () => {
+              const t = await (
+                await fetch(worker.base + '/sessions/' + session + '/turns/r1', {
+                  headers: authHeaders,
+                })
+              ).text()
+              const r = await (
+                await fetch(worker.base + '/test/requests?session=' + session, {
+                  headers: authHeaders,
+                })
+              ).text()
+              reject(
+                new Error(
+                  entry.label +
+                    ': timed out; turn=' +
+                    t.slice(0, 200) +
+                    ' reqsTail=' +
+                    r.slice(-900),
+                ),
+              )
+            }, 3000)
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer)
+        })
+        first.ws.close()
+
+        // Cold DO restart mid-tool-call (simulates prod deploy or DO eviction).
+        await stopWorkerd(worker)
+        worker = await launchWorkerd(restartDir, capnp)
+
+        let sawEmptyResumeWhilePending = false
+        let replayed = false
+        const second = await connectHand(
+          entry.preserveReply ? 'rt-before-' + entry.label : 'rt-after-' + entry.label,
+          {
+            onResume: (pending, ws) => {
+              if (!entry.preserveReply) return
+              if (!replayed && !pending.includes(reqId)) {
+                sawEmptyResumeWhilePending = true
+                return
+              }
+              if (!replayed && pending.includes(reqId)) {
+                // Delay replay slightly so SELF /recover opens RemoteClient before the reply lands,
+                // verifying mergePendingResumeFrames does not clobber pending with [].
+                setTimeout(() => {
+                  if (sawEmptyResumeWhilePending || replayed) return
+                  replayed = true
+                  ws.send(
+                    JSON.stringify({
+                      id: reqId,
+                      result: { Ok: { cell: null, output: 'retained-reply-ok', success: true } },
+                      type: 'reply',
+                    }),
+                  )
+                }, 250)
+              }
+            },
+            replyNew: true,
+          },
+        )
+
+        try {
+          let report: Record<string, unknown> = {}
+          const deadline = Date.now() + 15_000
+          while (Date.now() < deadline) {
+            const res = await fetch(worker.base + '/sessions/' + session + '/turns/r1', {
+              headers: authHeaders,
+            })
+            Assert.equal(res.status, 200)
+            report = (await res.json()) as Record<string, unknown>
+            if (report.status === 'completed' || report.status === 'failed') break
+            await new Promise((resolve) => setTimeout(resolve, 150))
+          }
+          if (report.status !== 'completed') {
+            const reqsDbg = await (
+              await fetch(worker.base + '/test/requests?session=' + session, {
+                headers: authHeaders,
+              })
+            ).text()
+            const evsDbg = await (
+              await fetch(worker.base + '/sessions/' + session + '/events?after=0&limit=50', {
+                headers: authHeaders,
+              })
+            ).text()
+            Assert.equal(
+              report.status,
+              'completed',
+              entry.label +
+                ': report=' +
+                JSON.stringify(report) +
+                ' reqs=' +
+                reqsDbg.slice(0, 800) +
+                ' evs=' +
+                evsDbg.slice(0, 1200) +
+                ' log=' +
+                worker.log().slice(-4000),
+            )
+          }
+          const reqs = (await (
+            await fetch(worker.base + '/test/requests?session=' + session, { headers: authHeaders })
+          ).json()) as { requests: { messages: unknown[] }[] }
+          Assert.ok(
+            reqs.requests.length >= 1,
+            entry.label + ': expected post-restart model request, got 0',
+          )
+          const serialized = JSON.stringify(reqs.requests)
+          if (entry.preserveReply) {
+            Assert.equal(
+              sawEmptyResumeWhilePending,
+              false,
+              entry.label +
+                ': RemoteClient overwrote pending resume IDs with []: ' +
+                JSON.stringify(second.resumeFrames),
+            )
+            Assert.ok(
+              serialized.includes('retained-reply-ok'),
+              entry.label +
+                ': expected retained reply in model request: ' +
+                serialized.slice(0, 400),
+            )
+            Assert.ok(
+              !serialized.includes('interrupted by a host crash'),
+              entry.label + ': should not synthesize HOST_CRASHED when reply was retained',
+            )
+          } else {
+            Assert.ok(
+              serialized.includes('interrupted by a host crash'),
+              entry.label +
+                ': expected HOST_CRASHED result in post-restart model request: ' +
+                serialized.slice(0, 400),
+            )
+          }
+        } finally {
+          second.ws.close()
+        }
+      }
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(restartDir, { force: true, recursive: true })
+    }
+  })
 })
 describe('Cloudflare WorkerRunner steer into a running turn', () => {
   let dir: string

@@ -220,7 +220,9 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
           if (!entry) return 0
           try {
             const row = entry.state.sqlStorage
-              .exec<{ value: string }>("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
+              .exec<{ value: string }>(
+                "SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''",
+              )
               .toArray()[0]
             return row ? Number(row.value) : 0
           } catch {
@@ -404,7 +406,9 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         ).get((envA.SESSIONS as unknown as { idFromName(n: string): unknown }).idFromName(longKey))
         epochBefore = Number(
           longEntry.state.storage.sql
-            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
+            .exec(
+              "SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''",
+            )
             .toArray()[0]?.value ?? 0,
         )
         await longStub.alarm()
@@ -417,7 +421,9 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         await longCtx.flush()
         epochAfter = Number(
           longEntry.state.storage.sql
-            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
+            .exec(
+              "SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''",
+            )
             .toArray()[0]?.value ?? 0,
         )
       } finally {
@@ -494,7 +500,9 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         assert.ok(obsEntry, 'observed session DO must exist')
         const epochBefore = Number(
           obsEntry.state.storage.sql
-            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
+            .exec(
+              "SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''",
+            )
             .toArray()[0]?.value ?? 0,
         )
 
@@ -519,7 +527,9 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
 
         const epochDuring = Number(
           obsEntry.state.storage.sql
-            .exec("SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''")
+            .exec(
+              "SELECT json_extract(value, '$.runner_epoch') AS value FROM metadata WHERE key = ''",
+            )
             .toArray()[0]?.value ?? 0,
         )
         assert.equal(
@@ -560,6 +570,7 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       const selfDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
       const selfCtx = createExecutionContext(true)
       let selfDispatches = 0
+      let fakeNow = Date.now()
       const selfEnv = baseEnv(
         selfDoMap,
         appA.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
@@ -572,7 +583,15 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
               status: 200,
             })
           }
-          // Second dispatch runs with waitUntil disabled, proving recovery completes over the
+          // Second dispatch simulates Cloudflare returning 503 Worker exceeded resource limits.
+          if (selfDispatches === 2) {
+            return new Response('Worker exceeded resource limits', { status: 503 })
+          }
+          // Third dispatch simulates a transient transport/reset error mid-dispatch.
+          if (selfDispatches === 3) {
+            throw new Error('connection reset during SELF recovery')
+          }
+          // Fourth dispatch runs with waitUntil disabled, proving recovery completes over the
           // open streaming HTTP response rather than post-response ctx.waitUntil.
           return appA.fetch(request, env, selfCtx as unknown as ExecutionContext)
         },
@@ -643,14 +662,50 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
         await selfStub.alarm()
         assert.equal(selfDispatches, 1)
         const selfEntry = selfDoMap.get(selfKey)!
+        const alarmAfterTruncate = await selfEntry.state.storage.getAlarm()
         assert.ok(
-          (await selfEntry.state.storage.getAlarm()) !== null,
-          'safety alarm must remain armed when SELF recovery stream truncates',
+          alarmAfterTruncate !== null && alarmAfterTruncate >= fakeNow,
+          'safety alarm must remain armed in the future when SELF recovery stream truncates',
         )
 
-        // Second alarm dispatches to SELF -> streaming /recover completes even with waitUntil dropped.
+        // Second alarm hits 503 Worker exceeded resource limits -> must NOT throw out of alarm()
+        // and must keep a future retry alarm armed.
         await selfStub.alarm()
         assert.equal(selfDispatches, 2)
+        const alarmAfter503 = await selfEntry.state.storage.getAlarm()
+        assert.ok(
+          alarmAfter503 !== null && alarmAfter503 >= fakeNow,
+          'alarm() must re-arm cleanly instead of throwing when SELF returns 503',
+        )
+
+        // Third alarm hits a transport error -> must NOT throw out of alarm() and must re-arm.
+        await selfStub.alarm()
+        assert.equal(selfDispatches, 3)
+        const alarmAfterThrow = await selfEntry.state.storage.getAlarm()
+        assert.ok(
+          alarmAfterThrow !== null && alarmAfterThrow >= fakeNow,
+          'alarm() must re-arm cleanly instead of throwing on SELF transport error',
+        )
+
+        // Stale past alarmAt must NEVER block armRecoveryAlarm from scheduling a future alarm.
+        const armStub = selfStub as unknown as {
+          armRecoveryAlarm(r: { delay_ms: number }): Promise<void>
+        }
+        await armStub.armRecoveryAlarm({ delay_ms: 0 })
+        const armedPast = await selfEntry.state.storage.getAlarm()
+        assert.ok(armedPast !== null, 'armRecoveryAlarm(0) must schedule an alarm')
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        const beforeRearm = Date.now()
+        await armStub.armRecoveryAlarm({ delay_ms: 500 })
+        const rearmedFuture = await selfEntry.state.storage.getAlarm()
+        assert.ok(
+          rearmedFuture !== null && rearmedFuture >= beforeRearm + 400,
+          'armRecoveryAlarm must overwrite a stale past alarmAt with a fresh future alarm',
+        )
+
+        // Fourth alarm dispatches to SELF -> streaming /recover completes even with waitUntil dropped.
+        await selfStub.alarm()
+        assert.equal(selfDispatches, 4)
 
         const readRes = await appA.fetch(
           new Request('https://test.local/sessions/' + selfName + '/turns/self-rec-' + seed),

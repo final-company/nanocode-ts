@@ -3579,11 +3579,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         stub,
       })
       if (acquired.busy) return 'busy'
-      if (acquired.error || !acquired.session) return 'done'
+      if (acquired.error || !acquired.session) {
+        const status = acquired.error?.status ?? 500
+        return status >= 400 && status < 500 && status !== 408 && status !== 429 ? 'done' : 'busy'
+      }
       const session = acquired.session
       const deferredQueued = acquired.deferredQueued ?? []
       const delivery = attachEventDelivery(session.ref, stub, scope)
-      const pending = await session.runtime.pending(scope).catch(() => [])
+      let pending: Awaited<ReturnType<typeof session.runtime.pending>>
+      try {
+        pending = await session.runtime.pending(scope)
+      } catch {
+        await evict(key, session)
+        return 'busy'
+      }
       if (
         deferredQueued.length === 0 &&
         pending.length === 0 &&
@@ -3764,7 +3773,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           )
         )
       })
-      if (found) return json(found)
+      if (found && !unfinishedStatuses.has(found.status)) return json(found)
     }
     const meta = await stub.readOpen({ request_id: requestId, scope })
     if (meta.active_running) {
