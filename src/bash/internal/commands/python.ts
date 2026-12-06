@@ -874,7 +874,10 @@ async function executeRust(
       const ran = spawn(child)
       return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
-  const forceSite = ctx.env['VIRTUAL_UID'] !== undefined && ctx.env['VIRTUAL_UID'] !== '0'
+  const hasSitecustomize =
+    (await ctx.fs.stat(sitePackages + '/sitecustomize.py').catch(() => undefined))?.kind === 'file'
+  const forceSite =
+    hasSitecustomize || (ctx.env['VIRTUAL_UID'] !== undefined && ctx.env['VIRTUAL_UID'] !== '0')
   let effectiveArgv: readonly string[] =
     (forceSite ? wrapWithSitecustomize(ctx.args) : undefined) ?? ctx.args
   let retriedStdlib = forceSite && effectiveArgv !== ctx.args

@@ -1430,13 +1430,15 @@ export function commands(deps: RunnerDeps): Record<string, Command.Handler> {
       let totalPassed = 0
       let totalSkipped = 0
 
+      let preloaded = false
       for (const file of files) {
         const rel = file.startsWith(ctx.cwd + '/') ? file.slice(ctx.cwd.length + 1) : file
         const api = createTestApi()
         const t0 = Date.now()
         let fileResults: TestCaseResult[] = []
         try {
-          await deps.runTestFile(ctx, file, parsed.requires, api)
+          await deps.runTestFile(ctx, file, preloaded ? [] : parsed.requires, api)
+          preloaded = true
           fileResults = await api.runSuites({ file: rel, filter: parsed.filter })
         } catch (err) {
           fileResults = [

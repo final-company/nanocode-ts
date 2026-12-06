@@ -631,6 +631,16 @@ function resolveFileSpecifier(
   const subpath = specifier.slice(pkgName.length).replace(/^\/+/, '')
   let cur = fromDir
   for (;;) {
+    const selfPkgRaw = backing.read((cur === '/' ? '' : cur) + '/package.json')
+    if (selfPkgRaw) {
+      try {
+        const selfPkg = JSON.parse(decode(selfPkgRaw)) as { name?: unknown }
+        if (selfPkg.name === pkgName) {
+          const selfHit = resolvePackageEntry(backing, cur, subpath, condition)
+          if (selfHit) return selfHit
+        }
+      } catch {}
+    }
     const pkgDir = (cur === '/' ? '' : cur) + '/node_modules/' + pkgName
     if (backing.isDir(pkgDir)) {
       const hit = resolvePackageEntry(backing, pkgDir, subpath, condition)
@@ -2171,20 +2181,24 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       moduleCache.set(hit, out)
       return out
     }
-    const modObj: { exports: unknown } = { exports: {} }
+    const exportsMap: Record<string, unknown> = {}
+    moduleCache.set(hit, exportsMap)
+    const modObj: { exports: unknown } = { exports: exportsMap }
     const ran = Js.executeSync(maybeStrip(hit, text), {
       filename: hit,
       globals: baseGlobals(hit, modObj),
       importMeta: { dirname: dirname(hit), filename: hit, url: 'file://' + encodeURI(hit) },
       loadModuleSync,
     })
-    const exportsMap =
-      Object.keys(ran.exports).length > 0
-        ? ran.exports
-        : modObj.exports && typeof modObj.exports === 'object'
-          ? { ...(modObj.exports as Record<string, unknown>), default: modObj.exports }
-          : { default: modObj.exports }
-    moduleCache.set(hit, exportsMap)
+    if (Object.keys(ran.exports).length > 0) {
+      Object.assign(exportsMap, ran.exports)
+    } else if (modObj.exports && typeof modObj.exports === 'object') {
+      if (modObj.exports !== exportsMap)
+        Object.assign(exportsMap, modObj.exports as Record<string, unknown>)
+      if (!Object.hasOwn(exportsMap, 'default')) exportsMap['default'] = modObj.exports
+    } else {
+      exportsMap['default'] = modObj.exports
+    }
     return exportsMap
   }
 
@@ -2201,7 +2215,9 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       moduleCache.set(hit, out)
       return out
     }
-    const modObj: { exports: unknown } = { exports: {} }
+    const exportsMap: Record<string, unknown> = {}
+    moduleCache.set(hit, exportsMap)
+    const modObj: { exports: unknown } = { exports: exportsMap }
     const ran = await Js.execute(maybeStrip(hit, text), {
       filename: hit,
       globals: baseGlobals(hit, modObj),
@@ -2209,19 +2225,26 @@ export async function run(ctx: Command.Context, options: Options = {}): Promise<
       loadModule,
       loadModuleSync,
     })
-    const exportsMap =
-      Object.keys(ran.exports).length > 0
-        ? ran.exports
-        : modObj.exports && typeof modObj.exports === 'object'
-          ? { ...(modObj.exports as Record<string, unknown>), default: modObj.exports }
-          : { default: modObj.exports }
-    moduleCache.set(hit, exportsMap)
+    if (Object.keys(ran.exports).length > 0) {
+      Object.assign(exportsMap, ran.exports)
+    } else if (modObj.exports && typeof modObj.exports === 'object') {
+      if (modObj.exports !== exportsMap)
+        Object.assign(exportsMap, modObj.exports as Record<string, unknown>)
+      if (!Object.hasOwn(exportsMap, 'default')) exportsMap['default'] = modObj.exports
+    } else {
+      exportsMap['default'] = modObj.exports
+    }
     return exportsMap
   }
 
   let exitCode = 0
   try {
-    for (const spec of preload) await loadModule(spec, currentCwd + '/<preload>')
+    for (const spec of preload) {
+      const resolvedPreload = backing.read(resolvePath(currentCwd, spec))
+        ? resolvePath(currentCwd, spec)
+        : spec
+      await loadModule(resolvedPreload, currentCwd + '/<preload>')
+    }
     if (testMode) {
       const targets = testFiles.length
         ? testFiles
