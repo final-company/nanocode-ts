@@ -720,6 +720,45 @@ export function shapeTurn(descriptor: App.SessionDescriptor, input: Record<strin
   target.cyber_access_program = input.cyber_access_program
 }
 
+export function configDigest(
+  descriptor: App.SessionDescriptor,
+  provider: Contracts.ModelProvider,
+  model: string | undefined,
+  attachedHands: readonly Lease.AttachedHand[],
+): string {
+  return JSON.stringify([
+    provider,
+    model ?? '',
+    descriptor.subscription,
+    descriptor.codex_subscription,
+    descriptor.claude_orchestration ?? 'code_mode',
+    descriptor.codex_orchestration ?? 'code_mode',
+    descriptor.executor_id ?? '',
+    descriptor.hand ?? '',
+    descriptor.payer ?? '',
+    descriptor.subagents ?? null,
+    descriptor.web_search ?? null,
+    descriptor.project_instructions ?? '',
+    descriptor.codesign ?? null,
+    descriptor.deadline ?? null,
+    descriptor.escalate ?? null,
+    descriptor.tool_result_clearing ?? null,
+    descriptor.tool_result_tokens ?? null,
+    descriptor.finish_check_min_requests ?? null,
+    descriptor.finish_retries ?? null,
+    descriptor.late_finish_check_ms ?? null,
+    descriptor.result_effort ?? null,
+    descriptor.yield_floor_ms ?? null,
+    descriptor.stall_nudge_ms ?? null,
+    descriptor.yield_share ?? null,
+    descriptor.refusal_fallback ?? null,
+    ...finishLevers.map((lever) => descriptor[lever] ?? null),
+    ...codexSwitches.map((name) => descriptor[name] ?? null),
+    ...codexLimits.map((name) => descriptor[name] ?? null),
+    attachedHands,
+  ])
+}
+
 export function create<E extends App.Env>(options: create.Options<E>): create.ReturnType<E> {
   const app = options.app
   const valueLimit = options.valueLimit
@@ -1291,29 +1330,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     else descriptor.subscription = result
   }
 
-  function configDigest(
-    descriptor: App.SessionDescriptor,
-    provider: Contracts.ModelProvider,
-    model: string | undefined,
-    attachedHands: readonly Lease.AttachedHand[],
-  ): string {
-    return JSON.stringify([
-      provider,
-      model ?? '',
-      descriptor.subscription,
-      descriptor.codex_subscription,
-      descriptor.claude_orchestration ?? 'code_mode',
-      descriptor.codex_orchestration ?? 'code_mode',
-      descriptor.executor_id ?? '',
-      descriptor.hand ?? '',
-      descriptor.payer ?? '',
-      descriptor.subagents ?? null,
-      descriptor.web_search ?? null,
-      descriptor.project_instructions ?? '',
-      attachedHands,
-    ])
-  }
-
   async function openRuntime(openOptions: {
     attachedHands: Lease.AttachedHand[]
     descriptor: App.SessionDescriptor
@@ -1878,6 +1894,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ;(heartbeat as unknown as { unref: () => void }).unref()
     }
 
+    let appliedThinking = descriptor.thinking
     try {
       for (;;) {
         if (driveEntry.evicting) throw new Error('session evicted')
@@ -1896,7 +1913,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           continue
         }
 
-        if (activeId !== requestId) remoteSql.commitNext({ clear_pending_turn: activeId })
+        if (activeId !== requestId) {
+          remoteSql.commitNext({ clear_pending_turn: activeId })
+          const wanted = (next.metadata as { thinking?: unknown } | null)?.thinking
+          if (
+            typeof wanted === 'string' &&
+            thinkingLevels.includes(wanted as Contracts.Thinking) &&
+            wanted !== appliedThinking
+          ) {
+            await runtime.setThinking(wanted as Contracts.Thinking)
+            appliedThinking = wanted as Contracts.Thinking
+            ref.descriptor.thinking = appliedThinking
+          }
+        }
         const driven = await runtime.drive(activeId)
         await settleSteering(ref)
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
@@ -2005,11 +2034,25 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         typeof parsed.thinking === 'string' &&
         thinkingLevels.includes(parsed.thinking as Contracts.Thinking)
       ) {
+        await runtime.setThinking(parsed.thinking as Contracts.Thinking)
         ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
-        await runtime.setThinking(parsed.thinking as Contracts.Thinking).catch(() => undefined)
       }
+      const images =
+        app.workspace === false ||
+        !Array.isArray(parsed.images) ||
+        parsed.images.length === 0 ||
+        !parsed.images.every((path): path is string => typeof path === 'string') ||
+        (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
+          ? []
+          : await Files.promptImages(SqlFileSystem.create(remoteSql, { scope }), parsed.images, {
+              root: app.workspace?.cwd ?? '/workspace',
+            })
       await runtime.submit(scope, {
         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
+        ...(images.length ? { images } : {}),
+        ...(Number.isSafeInteger(parsed.instruction_revision)
+          ? { instruction_revision: parsed.instruction_revision as number }
+          : {}),
         metadata: ref.descriptor,
         prompt: parsed.prompt,
         request_id: queued.request_id,
@@ -2025,6 +2068,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         scope,
         sessionId: queuedOptions.sessionId,
       })
+    }
+  }
+
+  async function applyThinking(
+    runtime: AgentRuntime.AgentRuntime,
+    thinking: Contracts.Thinking,
+  ): Promise<Response | undefined> {
+    try {
+      await runtime.setThinking(thinking)
+      return undefined
+    } catch (error) {
+      if (error instanceof RemoteSql.StaleLeaseError || !runtime.reusable) throw error
+      return json({ error: error instanceof Error ? error.message : String(error) }, 400)
     }
   }
 
@@ -2359,12 +2415,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       )
       if (existing.configKey === nextConfigKey && (await held)) {
         existing.ref.abort = new AbortController()
-        existing.ref.descriptor = descriptor
         existing.ref.env = env
         existing.ref.stub = stub
+        if (descriptor.thinking !== undefined) {
+          const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
+          if (thinkingError) return { error: thinkingError }
+        }
+        existing.ref.descriptor = descriptor
         existing.lastUsedAt = Date.now()
-        if (descriptor.thinking !== undefined)
-          await existing.runtime.setThinking(descriptor.thinking).catch(() => undefined)
         return { session: existing }
       }
     }
@@ -2453,11 +2511,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing.attachedHands = attachedHands
       existing.ref.abort = new AbortController()
       existing.ref.attachedHands = attachedHands
-      existing.ref.descriptor = descriptor
       existing.ref.env = env
       existing.ref.stub = stub
-      if (descriptor.thinking !== undefined)
-        await existing.runtime.setThinking(descriptor.thinking).catch(() => undefined)
       if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
       if (begun.sideband) applySideband(existing.ref, begun.sideband)
       if (begun.pending_turns?.length)
@@ -2470,6 +2525,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           scope,
           sessionId: existing.sessionId,
         })
+      if (descriptor.thinking !== undefined) {
+        const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
+        if (thinkingError) return { error: thinkingError }
+      }
+      existing.ref.descriptor = descriptor
       if (begun.has_subagent_events) existing.ref.hasSubagentEvents = true
       if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
         existing.metadata.codex_calls = begun.metadata.codex_calls
@@ -2620,6 +2680,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await drainDelivery.flush()
     }
 
+    if (input.thinking !== undefined) {
+      descriptor.thinking = input.thinking as Contracts.Thinking
+      let thinkingError: Response | undefined
+      try {
+        thinkingError = await applyThinking(runtime, descriptor.thinking)
+      } catch (error) {
+        await runtime.dispose().catch(() => undefined)
+        throw error
+      }
+      if (thinkingError) {
+        await runtime.dispose().catch(() => undefined)
+        return { error: thinkingError }
+      }
+    }
+
     const session: WarmSession<E> = {
       attachedHands,
       configKey: configDigest(
@@ -2668,6 +2743,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const session = warm.get(key)
     if (!active || !session || active.runtime !== session.runtime || !session.runtime.reusable)
       return undefined
+    if (input.thinking !== undefined) descriptor.thinking = input.thinking as Contracts.Thinking
     const prep = await withWarmRead(key, session.runtime, async () => {
       const rejected = await session.runtime.admit(
         requestId,
@@ -2680,6 +2756,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return {
           response: json({ error: 'session provider is immutable; create a new session' }, 409),
         }
+      if (
+        descriptor.thinking !== undefined &&
+        typeof session.runtime.checkThinking === 'function'
+      ) {
+        try {
+          await session.runtime.checkThinking(descriptor.thinking)
+        } catch (error) {
+          if (error instanceof RemoteSql.StaleLeaseError || !session.runtime.reusable) throw error
+          return {
+            response: json({ error: error instanceof Error ? error.message : String(error) }, 400),
+          }
+        }
+      }
       const images =
         app.workspace === false ||
         !Array.isArray(input.images) ||
@@ -2738,8 +2827,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           session.ref.env = env
           session.ref.stub = stub
           session.ref.waitUntil = (promise) => ctx.waitUntil(promise)
-          if (descriptor.thinking !== undefined)
-            await session.runtime.setThinking(descriptor.thinking).catch(() => undefined)
+          if (descriptor.thinking !== undefined) {
+            await session.runtime.setThinking(descriptor.thinking)
+            session.ref.descriptor.thinking = descriptor.thinking
+          }
           session.remoteSql.commitNext({ clear_pending_turn: requestId })
           await driveToCompletion({
             activeKey: key,
@@ -2984,6 +3075,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     if (!streaming) {
       if (ctx) {
+        if (input.thinking !== undefined) descriptor.thinking = input.thinking as Contracts.Thinking
         const behind = await queueBehindDrive({
           body,
           ctx,
@@ -3830,7 +3922,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return json(
             await withWarmRead(key, held.runtime, () =>
               held.runtime.subagents.agentsPage({
-                ...(afterId === undefined ? {} : { after_agent_id: afterId }),
+                ...(afterId === undefined ? {} : { after: afterId }),
                 limit: pageLimit,
               }),
             ),
@@ -3842,7 +3934,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         try {
           return json(
             await runtime.subagents.agentsPage({
-              ...(afterId === undefined ? {} : { after_agent_id: afterId }),
+              ...(afterId === undefined ? {} : { after: afterId }),
               limit: pageLimit,
             }),
           )

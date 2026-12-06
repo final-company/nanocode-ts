@@ -307,7 +307,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       pushed.delete(slot)
       if (!target) return new Uint8Array(0)
       if (target.pooled && target.bytes) {
-        return target.bytes.subarray(0, target.offset)
+        return target.bytes.slice(0, target.offset)
       }
       if (target.total === 0) return new Uint8Array(0)
       flushTail(target)
@@ -429,7 +429,6 @@ export async function localEngine(
   snapshots.set(module, stored)
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(exports!.memory.buffer, pointer, length)
-  let inlineBuffer: Uint8Array | undefined
   const pusher = createBodyPusher(bytes)
   const imports = {
     body_begin: (slot: number, length: number) => pusher.begin(slot, length),
@@ -461,14 +460,7 @@ export async function localEngine(
       length: number,
       body: number,
       bodyLength: number,
-    ) => {
-      const src = bytes(body, bodyLength)
-      if (!inlineBuffer || inlineBuffer.byteLength < bodyLength)
-        inlineBuffer = new Uint8Array(bodyLength)
-      const dst = new Uint8Array(inlineBuffer.buffer, 0, bodyLength)
-      dst.set(src)
-      host.dispatch(id, bytes(pointer, length), dst)
-    },
+    ) => host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
     dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
       host.dispatch(id, bytes(pointer, length), pusher.take(slot)),
     cancel: (id: number) => host.cancel(id),

@@ -1,6 +1,7 @@
 //
 import * as Bash from './Bash.ts'
 import type { SyncFileSystem } from './FileSystem.ts'
+import * as Fs from './internal/Fs.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
 import * as Node from './Node.ts'
 import type { Data, Sci, SciRequest, SciResult, Spawn, SpawnRequest, Subprocess } from './Python.ts'
@@ -320,7 +321,7 @@ export async function run(
   const result = await shell.exec(['python3', ...request.argv].map(quote).join(' '), {
     cwd: request.cwd,
     env: request.env,
-    stdin: new TextDecoder().decode(request.stdin),
+    stdin: Fs.decode(request.stdin),
     timeoutMs: request.timeMs,
     ...(signal ? { signal } : {}),
   })
@@ -332,6 +333,7 @@ export async function run(
     status: result.exitCode,
     stdout: result.stdout,
     stderr: result.stderr,
+    truncated: result.truncated,
     ...changed,
     deleted,
   }

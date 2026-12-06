@@ -50,6 +50,7 @@ export declare namespace dispatch {
 }
 
 export function endpoint(provider: Contracts.ModelProvider): string {
+  if (provider === 'antigravity') return 'https://generativelanguage.googleapis.com'
   return provider === 'codex' ? `${url()}/v1` : `${url()}/v1/messages`
 }
 
@@ -61,6 +62,8 @@ export function planEndpoint(provider: Contracts.ModelProvider): string {
 }
 
 export function walletEndpoint(provider: Contracts.ModelProvider): string {
+  if (provider === 'antigravity')
+    throw new Error('the Tempo gateway does not support the antigravity provider')
   return provider === 'codex' ? Tempo.endpoint : Tempo.anthropic
 }
 

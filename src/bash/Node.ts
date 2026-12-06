@@ -2118,7 +2118,8 @@ export function commands(options: Options = {}): Record<string, Command.Handler>
         return 0
       }
       if (args[1] === 'install') return 0
-      return 0
+      ctx.stderr.write('playwright: use the Python or Node playwright API in this workspace\n')
+      return 1
     }
     const localBin = resolvePath(ctx.cwd, 'node_modules/.bin/' + bin)
     const stat = await ctx.fs.stat(localBin).catch(() => null)
@@ -2134,7 +2135,7 @@ export function commands(options: Options = {}): Record<string, Command.Handler>
     }
     if (ctx.args[0] === 'install') return Promise.resolve(0)
     ctx.stderr.write('playwright: use the Python or Node playwright API in this workspace\n')
-    return Promise.resolve(0)
+    return Promise.resolve(1)
   }
 
   return {

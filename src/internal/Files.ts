@@ -52,7 +52,8 @@ function textual(bytes: Uint8Array): string | undefined {
   if (head.includes(0)) return undefined
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(
-      bytes.length > 8192 ? head.subarray(0, head.length - 4) : head,
+      head,
+      bytes.length > 8192 ? { stream: true } : undefined,
     )
   } catch {
     return undefined

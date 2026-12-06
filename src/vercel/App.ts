@@ -193,6 +193,8 @@ export function create(options: create.Options) {
     provider: harnesses[0]!.id,
     model: first.id,
     thinking: first.efforts.includes('low') ? 'low' : first.effort,
+    ...(first.maxTokens ? { max_tokens: first.maxTokens } : {}),
+    ...(first.serviceTier ? { service_tier: first.serviceTier } : {}),
   }
   const warming = new Map<string, AbortSignal>()
   const nanocode = Harness.create({
@@ -349,7 +351,17 @@ export function create(options: create.Options) {
     const offered = (payer && payerHarnesses?.[payer]) || harnesses
     const selection = (() => {
       const chosen = { effort: body.effort, harness: body.harness, model: body.model }
-      if (body.harness === undefined && body.model === undefined) return defaultSelection
+      if (body.harness === undefined && body.model === undefined) {
+        if (body.effort === undefined) return defaultSelection
+        const withDefault = {
+          effort: body.effort,
+          harness: defaultSelection.provider,
+          model: defaultSelection.model,
+        }
+        if (gateway) return served(withDefault)
+        const matched = select(offered, withDefault)
+        return matched ? { ...defaultSelection, ...matched } : undefined
+      }
       if (gateway) return served(chosen)
       return select(offered, chosen)
     })()

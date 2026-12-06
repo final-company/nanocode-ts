@@ -92,6 +92,7 @@ export type SciResult = {
   links?: [path: string, target: string][]
   modes?: Record<string, number>
   deleted?: string[]
+  truncated?: boolean
 }
 
 // A command a remote python3 run starts with subprocess or os.system, sent back to the shell that

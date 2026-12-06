@@ -4,12 +4,24 @@
  *
  * @module
  */
-import type * as Antigravity from '../Antigravity.ts'
+import * as Antigravity from '../Antigravity.ts'
+import * as ChatGpt from '../ChatGpt.ts'
+import * as Claude from '../Claude.ts'
 import * as Core from '../Egress.ts'
 import * as Plans from '../Plans.ts'
 import * as Routes from '../Routes.ts'
 import type * as Store from '../Store.ts'
 import * as Vault from '../Vault.ts'
+
+const authErrorNames = new Set([
+  'Antigravity.LoginRequiredError',
+  'ChatGpt.LoginRequiredError',
+  'ChatGpt.NotAuthenticatedError',
+  'Claude.AccountOnHoldError',
+  'Claude.LoginRequiredError',
+  'NotSignedInError',
+  'RefreshError',
+])
 
 /** WebSocket of a plan's Codex session, in the shape nanocode-ts sockets take. */
 export type MessageSocket = {
@@ -85,20 +97,36 @@ export function subscription(
       dispatch: (request, signal) =>
         Core.send(
           account,
-          { ...request, provider: ((request as { provider?: Plans.Provider | null }).provider ?? session.provider) },
+          {
+            ...request,
+            provider:
+              (request as { provider?: Plans.Provider | null }).provider ?? session.provider,
+          },
           { signal },
         ).catch((error: unknown) => {
           const name = error instanceof Error ? error.name : ''
-          const status =
-            error instanceof Core.DestinationError || name === 'DestinationError'
-              ? 403
-              : name === 'NotSignedInError' || name === 'RefreshError'
-                ? 401
-                : 502
+          const forbidden =
+            error instanceof Core.DestinationError ||
+            name === 'Egress.DestinationError' ||
+            name === 'DestinationError'
+          const unauthorized =
+            error instanceof Antigravity.LoginRequiredError ||
+            error instanceof ChatGpt.LoginRequiredError ||
+            error instanceof ChatGpt.NotAuthenticatedError ||
+            error instanceof Claude.AccountOnHoldError ||
+            error instanceof Claude.LoginRequiredError ||
+            authErrorNames.has(name)
+          const status = forbidden ? 403 : unauthorized ? 401 : 502
+          const type =
+            status === 401
+              ? 'authentication_error'
+              : status === 403
+                ? 'permission_error'
+                : 'api_error'
           return Response.json(
             {
               error: {
-                type: 'api_error',
+                type,
                 message: error instanceof Error ? error.message : String(error),
               },
             },

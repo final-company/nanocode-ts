@@ -177,6 +177,13 @@ async function model(
   const allowed = requestHeaders[provider]
   if (!allowed)
     return modelError('claude', 400, 'invalid_request_error', 'unsupported model provider')
+  if (provider === 'antigravity')
+    return modelError(
+      provider,
+      400,
+      'invalid_request_error',
+      'AI Gateway does not support the antigravity provider',
+    )
   if (dispatch.subscription)
     return modelError(
       provider,
@@ -216,8 +223,21 @@ async function model(
     return modelError(provider, 400, 'invalid_request_error', 'model request names no model')
   if (provider === 'codex' && /\/images\/(?:generations|edits)$/.test(dispatch.endpoint))
     return image(ai, gateway, query, request.signal)
+  const countTokens =
+    provider === 'claude' && new URL(dispatch.endpoint).pathname.endsWith('/count_tokens')
   const start = async (signal: AbortSignal): Promise<Response> => {
     if (provider === 'claude') {
+      if (countTokens) {
+        const gatewayRun = ai.gateway(gateway)
+        try {
+          return await gatewayRun.run(
+            { provider: 'anthropic', endpoint: 'v1/messages/count_tokens', headers, query },
+            { signal },
+          )
+        } finally {
+          ;(gatewayRun as Partial<Disposable>)[Symbol.dispose]?.()
+        }
+      }
       const catalog = catalogModel(String(query.model))
       return (await ai.run(
         catalog,
@@ -262,7 +282,7 @@ async function model(
       'x-nanocode-model-diagnostic',
       JSON.stringify({
         provider,
-        transport: provider === 'claude' ? 'unified' : 'gateway',
+        transport: provider === 'claude' && !countTokens ? 'unified' : 'gateway',
         status: 504,
         first_byte_timeout_ms: firstByteMs,
         waited_ms: Date.now() - started,
@@ -280,7 +300,7 @@ async function model(
     'x-nanocode-model-diagnostic',
     JSON.stringify({
       provider,
-      transport: provider === 'claude' ? 'unified' : 'gateway',
+      transport: provider === 'claude' && !countTokens ? 'unified' : 'gateway',
       status: upstream.status,
       body_bytes: body.byteLength,
       ...shape(query),
@@ -366,6 +386,8 @@ async function warm(
     return json({ error: 'invalid model dispatch' }, 400)
   }
   if (typeof dispatch.model !== 'string') return json({ error: 'warm-up names no model' }, 400)
+  if (dispatch.provider === 'antigravity')
+    return json({ error: 'AI Gateway does not support the antigravity provider' }, 400)
   let upstream: Response
   if (dispatch.provider === 'codex') {
     const opened = ai.gateway(gateway)
@@ -413,6 +435,8 @@ async function prime(ai: Ai, gateway: string, request: Request): Promise<Respons
     return json({ error: 'invalid model dispatch' }, 400)
   }
   if (typeof dispatch.model !== 'string') return json({ error: 'prime names no model' }, 400)
+  if (dispatch.provider === 'antigravity')
+    return json({ error: 'AI Gateway does not support the antigravity provider' }, 400)
   let upstream: Response
   if (dispatch.provider === 'codex') {
     const opened = ai.gateway(gateway)

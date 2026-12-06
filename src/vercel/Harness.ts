@@ -1721,15 +1721,11 @@ async function steer(
         await control(ctx, journal, runtime, submission, command)
         continue
       }
-      if (
-        submission.kind !== 'steer' ||
-        exceeds(ctx.state(), { id: submission.id, limit }) ||
-        !(await runtime.steer(
-          requestOf(ctx, submission.id),
-          Attachments.parse(submission.text ?? '').text,
-        ))
-      )
+      if (submission.kind !== 'steer' || exceeds(ctx.state(), { id: submission.id, limit }))
         continue
+      const attached = Attachments.parse(submission.text ?? '')
+      if (attached.files.length > 0) continue
+      if (!(await runtime.steer(requestOf(ctx, submission.id), attached.text))) continue
       journal.place([submission.id])
       placed.add(submission.id)
       ctx.live({ type: 'steered', request_id: submission.id })

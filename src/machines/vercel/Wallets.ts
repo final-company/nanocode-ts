@@ -15,7 +15,8 @@ import {
 
 const proxies = new Set([Tempo.gateway])
 
-const forwardedHeaders = /^(accept|content-type|anthropic-version|anthropic-beta|x-nanocode-hedge)$/
+const forwardedHeaders =
+  /^(accept|content-type|anthropic-version|anthropic-beta|openai-beta|session-id|thread-id|x-client-request-id|x-codex-beta-features|x-codex-exclude|x-codex-exclude-stream-fields|x-codex-turn-metadata|x-codex-turn-state|x-codex-window-id|x-nanocode-hedge|x-openai-internal-codex-responses-lite|x-session-affinity)$/
 
 const walletDoc = defineDoc<{ entries: Record<string, string | number> }>({
   kind: 'nanocode.wallet',
