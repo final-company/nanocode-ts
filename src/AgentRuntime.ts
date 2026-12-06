@@ -93,10 +93,6 @@ export type Metrics = {
   host_calls: number
   store_calls: number
   log_calls: number
-  root_regions_adopted: number
-  root_regions_dropped: number
-  root_regions_invalid: number
-  root_regions_stale: number
   resumes_adopted: number
   resumes_declined: number
   resumes_missed: number
@@ -646,10 +642,6 @@ async function create(
       host_calls: 0,
       store_calls: 0,
       log_calls: 0,
-      root_regions_adopted: 0,
-      root_regions_dropped: 0,
-      root_regions_invalid: 0,
-      root_regions_stale: 0,
       resumes_adopted: 0,
       resumes_declined: 0,
       resumes_missed: 0,
@@ -1510,7 +1502,7 @@ async function create(
               await state.sql.transaction(
                 'store',
                 request.operation,
-                internal.regionStatements(request),
+                internal.statements(request.statements, request.body),
                 request.access,
               ),
             )
@@ -1719,31 +1711,10 @@ async function create(
             await state.sql.transaction(
               'log',
               request.operation,
-              internal.regionStatements(request),
+              internal.statements(request.statements, request.body),
               request.access,
             ),
           )
-        }
-        case 'root_region': {
-          const started = performance.now()
-          const rows = await state.sql.transaction(
-            'store',
-            'root_region',
-            [
-              [rootRegionSchema],
-              ['SELECT region FROM nanocode_root_region WHERE session_id = ?', request.session_id],
-            ],
-            'schema',
-          )
-          state.timings.record('root_region.read', performance.now() - started)
-          const region = rows[1]?.[0]?.[0]
-          return region instanceof ArrayBuffer ? new Uint8Array(region) : null
-        }
-        case 'root_region_event': {
-          if (request.event === 'adopted') state.counters.root_regions_adopted++
-          else if (request.event === 'stale') state.counters.root_regions_stale++
-          else state.counters.root_regions_invalid++
-          return null
         }
         default:
           throw new Error('unsupported host operation')
@@ -1772,31 +1743,6 @@ async function create(
 
     notify() {
       for (const watcher of [...state.watchers]) watcher()
-    },
-
-    regionStatements(request: any): Contracts.Statement[] {
-      const region = request.root_region
-      const statements = internal.statements(request.statements, region ? undefined : request.body)
-      if (!region) return statements
-
-      const body: Uint8Array | undefined = request.body
-      const fits =
-        region.put &&
-        body !== undefined &&
-        (state.sql.value_limit === undefined ||
-          state.encoder.encode(region.session_id).length + body.byteLength <= state.sql.value_limit)
-      if (region.put && !fits) state.counters.root_regions_dropped++
-      return [
-        ...statements,
-        [rootRegionSchema],
-        fits
-          ? [
-              'INSERT OR REPLACE INTO nanocode_root_region (session_id, region) VALUES (?, ?)',
-              region.session_id,
-              body.slice().buffer,
-            ]
-          : ['DELETE FROM nanocode_root_region WHERE session_id = ?', region.session_id],
-      ]
     },
 
     statements(statements: any[], body?: Uint8Array): Contracts.Statement[] {
@@ -2776,7 +2722,6 @@ async function create(
         !init.hands &&
         !init.remote &&
         (init.gateway === undefined || init.gateway === 'vercel') &&
-        !init.root_region &&
         !init.mcp_servers?.length
       if (resumable && state.warming === undefined) {
         state.cold = {
@@ -3290,7 +3235,6 @@ async function configure(
     row_reads: soleWriter(sql) && sql.sync_reads === true && options.engine === undefined,
     sole_writer: soleWriter(sql),
     value_limit: sql.value_limit,
-    websocket_message_bytes_max: options.websocket_message_bytes_max,
   })
 }
 
@@ -3325,9 +3269,6 @@ const remergeRestore: Contracts.Statement[] = [
   ['DELETE FROM mws_spill'],
   ['INSERT INTO mws_spill (gate, piece, body) SELECT gate, piece, body FROM mws_spill_remerge'],
 ]
-
-const rootRegionSchema =
-  'CREATE TABLE IF NOT EXISTS nanocode_root_region (session_id TEXT PRIMARY KEY, region BLOB NOT NULL)'
 
 type Encoded = { [ENCODED]: true; fill(target: Uint8Array): void; length: number }
 

@@ -124,7 +124,6 @@ export type SessionDescriptor = SessionAuthority & {
   omit_media_on_empty_cut?: boolean
   payer?: Contracts.Payer
   persist_finish?: boolean
-  persistence_nudge?: boolean
   project_instructions?: string
   provider?: Contracts.ModelProvider
   read_only?: boolean
@@ -139,7 +138,6 @@ export type SessionDescriptor = SessionAuthority & {
   subagents?: boolean
   subscription: boolean
   thinking?: Contracts.Thinking
-  tool_repair?: boolean
   tool_result_clearing?: Contracts.ToolResultClearing
   tool_result_tokens?: number
   verification_requested?: boolean

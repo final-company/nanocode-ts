@@ -83,25 +83,12 @@ pub struct ToolSelection {
 
 pub struct ToolSelections(HashMap<String, ToolSelection>);
 
-const CODEX_HAND_TOOLS: [&str; 4] = ["apply_patch", "exec_command", "view_image", "write_stdin"];
 
 impl ToolSelections {
     pub fn new(
         mut selections: HashMap<String, ToolSelection>,
         claude_direct: bool,
-        headless: bool,
     ) -> Self {
-        if headless && !claude_direct {
-            selections
-                .entry("claude".to_owned())
-                .or_insert_with(|| ToolSelection {
-                    include: None,
-                    exclude: CODEX_HAND_TOOLS
-                        .iter()
-                        .map(|name| (*name).to_owned())
-                        .collect(),
-                });
-        }
         if claude_direct {
             selections
                 .entry("claude".to_owned())

@@ -151,12 +151,10 @@ struct FinishLevers {
     finish_check_min_requests: Option<std::num::NonZeroU32>,
     finish_retries: Option<std::num::NonZeroU32>,
     fold_finish: bool,
-    tool_repair: bool,
     lean_cells: bool,
     late_finish_check: Option<Duration>,
     low_effort_rounds: bool,
     persist_finish: bool,
-    persistence_nudge: bool,
     omit_media_on_empty_cut: bool,
     result_effort: Option<nanocode::claude::Effort>,
     skip_finish_check: bool,
@@ -284,8 +282,6 @@ struct Configuration {
     runtime_id: String,
     started_ms: f64,
     #[serde(default)]
-    root_region: bool,
-    #[serde(default)]
     provider: Provider,
     #[serde(default)]
     google: Option<Google>,
@@ -338,13 +334,9 @@ struct Configuration {
     #[serde(default)]
     lean_cells: bool,
     #[serde(default)]
-    tool_repair: bool,
-    #[serde(default)]
     low_effort_rounds: bool,
     #[serde(default)]
     persist_finish: bool,
-    #[serde(default)]
-    persistence_nudge: bool,
     #[serde(default)]
     omit_media_on_empty_cut: bool,
     #[serde(default)]
@@ -407,8 +399,6 @@ struct Configuration {
     live_deltas: bool,
     #[serde(default)]
     stream_tool_input: bool,
-    #[serde(default)]
-    headless: bool,
     #[serde(default)]
     log_query: bool,
     #[serde(default)]
@@ -727,8 +717,6 @@ enum Command {
         sole_writer: bool,
         #[serde(default)]
         value_limit: Option<usize>,
-        #[serde(default)]
-        websocket_message_bytes_max: Option<u64>,
     },
     Init {
         config: Value,
@@ -985,7 +973,6 @@ thread_local! {
     static MEMORY_BUDGET: RefCell<Option<nanocode_sync::Budget>> = const { RefCell::new(None) };
     static CHILD: Cell<bool> = const { Cell::new(false) };
     static HEDGING: RefCell<Option<(HedgePolicy, Arc<Hedging>)>> = const { RefCell::new(None) };
-    static WEBSOCKET_MESSAGE_BYTES_MAX: Cell<Option<u64>> = const { Cell::new(None) };
     static OBJECTS: RefCell<HashMap<String, ObjectContext>> = RefCell::new(HashMap::new());
     static ACTIVE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -999,7 +986,6 @@ struct ObjectContext {
     memory_budget: Option<nanocode_sync::Budget>,
     child: bool,
     hedging: Option<(HedgePolicy, Arc<Hedging>)>,
-    websocket_message_bytes_max: Option<u64>,
     pool: bridge::SavedPool,
     modules: Modules,
 }
@@ -1045,7 +1031,6 @@ fn save_context() -> ObjectContext {
         memory_budget: MEMORY_BUDGET.with(|v| v.borrow_mut().take()),
         child: CHILD.get(),
         hedging: HEDGING.with(|v| v.borrow_mut().take()),
-        websocket_message_bytes_max: WEBSOCKET_MESSAGE_BYTES_MAX.get(),
         pool: bridge::save_pool(),
         modules: save_modules(),
     }
@@ -1060,7 +1045,6 @@ fn restore_context(ctx: ObjectContext) {
     MEMORY_BUDGET.with(|v| *v.borrow_mut() = ctx.memory_budget);
     CHILD.set(ctx.child);
     HEDGING.with(|v| *v.borrow_mut() = ctx.hedging);
-    WEBSOCKET_MESSAGE_BYTES_MAX.set(ctx.websocket_message_bytes_max);
     bridge::restore_pool(ctx.pool);
     restore_modules(ctx.modules);
 }
@@ -1223,34 +1207,6 @@ fn hedging(hedge: &Hedge) -> Result<Arc<Hedging>, Opening> {
     }))
 }
 
-async fn fire_root_region(client: &ClaudeClient, session: &str) {
-    let region = match bridge::call_optional_bytes(
-        json!({"op": "root_region", "session_id": session}),
-    )
-    .await
-    {
-        Ok(Some(region)) => region,
-        Ok(None) => return,
-        Err(error) => {
-            drop(
-                bridge::call(
-                    json!({"op": "root_region_event", "event": "invalid", "error": error}),
-                )
-                .await,
-            );
-            return;
-        }
-    };
-    match client.arm_root_region(&region).await {
-        Ok(Some(armed)) => armed.fire(),
-        Ok(None) => {}
-        Err(error) => {
-            client.clear_root_region();
-            drop(bridge::call(json!({"op": "root_region_event", "event": "invalid", "error": error.to_string()})).await);
-        }
-    }
-}
-
 async fn log(scope: &str) -> Result<Arc<Log>, String> {
     LOGS.with_borrow(|logs| logs.get(scope).cloned())
         .ok_or_else(|| format!("thread {scope} has no gate log open"))
@@ -1334,7 +1290,6 @@ fn claude_harness(
     tool_result_clearing: Option<ToolResultClearing>,
     tool_result_tokens: Option<std::num::NonZeroU64>,
     instructions: &dyn Fn(Option<&str>) -> String,
-    root: Option<&str>,
 ) -> (ClaudeHarness, ClaudeClient) {
     let http = nanocode::claude::transport::HttpClient::new(
         nanocode::claude::transport::SenderTransport(transport::WorkerTransport::CLAUDE),
@@ -1346,14 +1301,6 @@ fn claude_harness(
     );
     if endpoint.subscription {
         client = client.subscription_compatibility();
-    }
-    if let Some(session) = root {
-        client = client.with_root_region(
-            session,
-            store::WorkerRegion {
-                session: session.to_owned(),
-            },
-        );
     }
     let max_tokens = endpoint.max_tokens;
     let harness = match orchestration {
@@ -1382,10 +1329,8 @@ fn claude_harness(
         .finish_check(levers.finish_check)
         .fold_finish(levers.fold_finish)
         .lean_cells(levers.lean_cells)
-        .tool_repair(levers.tool_repair)
         .low_effort_rounds(levers.low_effort_rounds)
         .persist_finish(levers.persist_finish)
-        .persistence_nudge(levers.persistence_nudge)
         .omit_media_on_empty_cut(levers.omit_media_on_empty_cut)
         .skip_finish_check(levers.skip_finish_check)
         .stop_at_target(levers.stop_at_target);
@@ -1540,7 +1485,6 @@ fn codex_harness(
     hedging: Arc<Hedging>,
     model: Model,
     stream_tool_input: bool,
-    headless: bool,
     codesign: bool,
     auto_compact_window_tokens: Option<u64>,
     environment: Option<ExecutionEnvironment>,
@@ -1595,10 +1539,6 @@ fn codex_harness(
         Some(budget) => openai.memory_budget(budget),
         None => openai,
     };
-    let openai = match WEBSOCKET_MESSAGE_BYTES_MAX.get() {
-        Some(bytes) => openai.websocket_message_bytes_max(bytes),
-        None => openai,
-    };
     let openai = match auto_compact_window_tokens {
         Some(window) => openai
             .context_window_tokens(window)
@@ -1606,9 +1546,7 @@ fn codex_harness(
         None => openai,
     };
     let client = openai.build().map_err(configuration)?;
-    let harness = CodexHarness::new(client)
-        .headless(headless)
-        .codesign(codesign);
+    let harness = CodexHarness::new(client).codesign(codesign);
     let harness = match orchestration {
         CodexOrchestration::CodeMode | CodexOrchestration::Jobs => harness,
         CodexOrchestration::Direct => harness.direct_tools_for(|_| true).direct_subagents(true),
@@ -1683,8 +1621,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     })?;
     let mut environment = config.environment.take();
     let claude_direct = matches!(config.claude_orchestration, ClaudeOrchestration::Direct);
-    let single_hand = config.headless && config.attached_hands.len() <= 1;
-    if placement && !single_hand {
+    if placement {
         let environment = environment.get_or_insert_with(Environment::default);
         if !claude_direct {
             environment.project_instructions =
@@ -1739,13 +1676,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 finish_retries: config.finish_retries,
                 fold_finish: config.fold_finish,
                 lean_cells: config.lean_cells,
-                tool_repair: config.tool_repair,
                 late_finish_check: config
                     .late_finish_check_ms
                     .map(|ms| Duration::from_millis(ms.get())),
                 low_effort_rounds: config.low_effort_rounds,
                 persist_finish: config.persist_finish,
-                persistence_nudge: config.persistence_nudge,
                 omit_media_on_empty_cut: config.omit_media_on_empty_cut,
                 result_effort: config.result_effort,
                 skip_finish_check: config.skip_finish_check,
@@ -1762,9 +1697,8 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             config.tool_result_clearing,
             config.tool_result_tokens,
             &instructions,
-            config.root_region.then_some(config.session_id.as_str()),
         );
-        let harness = harness.headless(config.headless).codesign(config.codesign);
+        let harness = harness.codesign(config.codesign);
         match config.deadline {
             Some(deadline) => (
                 harness.deadline(nanocode::claude::Deadline::new(
@@ -1776,11 +1710,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             None => (harness, client),
         }
     });
-    if let Some((_, client)) = &claude
-        && config.root_region
-    {
-        fire_root_region(client, &config.session_id).await;
-    }
     let log = gate_log(&config.scope, &config.session_id).await?;
     if placement || code_mode {
         for name in gates::CODE_MODE_TOOLS {
@@ -1819,7 +1748,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 hedging,
                 default,
                 config.stream_tool_input,
-                config.headless,
                 config.codesign,
                 config.auto_compact_window_tokens,
                 codex_environment.as_ref().map(Environment::codex),
@@ -1842,9 +1770,8 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let hand_tools = Arc::new(remote::ToolSelections::new(
         config.hand_tools.unwrap_or_default(),
         claude_direct,
-        config.headless,
     ));
-    let hands = (placement && !single_hand).then(|| Arc::new(executors.tool()) as Arc<dyn Tool>);
+    let hands = placement.then(|| Arc::new(executors.tool()) as Arc<dyn Tool>);
     let mut shared: Vec<Arc<dyn Tool>> = Vec::new();
     let mcp = mcp::tools(config.mcp_servers)
         .await
@@ -4562,7 +4489,6 @@ fn execute(command: Command) -> Executed {
             row_reads,
             sole_writer,
             value_limit,
-            websocket_message_bytes_max,
         } => executed(async move {
             #[cfg(feature = "agents")]
             if row_reads {
@@ -4583,7 +4509,6 @@ fn execute(command: Command) -> Executed {
             RESTARTS.set(restarts);
             RETAIN_FINISHED.set(retain_finished);
             store::configure_value_limit(value_limit);
-            WEBSOCKET_MESSAGE_BYTES_MAX.set(websocket_message_bytes_max);
             Ok(Value::Null)
         }),
         Command::Init { config } => executed(init(config)),

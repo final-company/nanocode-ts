@@ -3,8 +3,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "agents")]
-use nanocode::claude::RootRegion;
 use nanocode_durability_core::{
     BlobKey, BlobStore, Migrated, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlRow,
     SqlSink, SqlStatement, StoreError, StoreFuture,
@@ -13,8 +11,6 @@ use nanocode_turnlog::SqlLog;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-#[cfg(feature = "agents")]
-use super::bridge::{call, spawn};
 use super::bridge::{call_bytes_with, call_optional_bytes, call_with_body};
 
 const NULL_CELL: u32 = u32::MAX;
@@ -33,14 +29,13 @@ thread_local! {
     static VALUE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-pub(crate) type Saved = (Option<Migrated>, bool, Option<usize>, Option<RegionWrite>, std::collections::HashMap<usize, u32>);
+pub(crate) type Saved = (Option<Migrated>, bool, Option<usize>, std::collections::HashMap<usize, u32>);
 
 pub(crate) fn save() -> Saved {
     let saved = (
         MIGRATED.with(|v| v.borrow_mut().take()),
         PG.get(),
         VALUE_LIMIT.get(),
-        REGION.with(|v| v.borrow_mut().take()),
         SENT.with(|v| std::mem::take(&mut *v.borrow_mut())),
     );
     PG.set(false);
@@ -52,8 +47,7 @@ pub(crate) fn restore(saved: Saved) {
     MIGRATED.with(|v| *v.borrow_mut() = saved.0);
     PG.set(saved.1);
     VALUE_LIMIT.set(saved.2);
-    REGION.with(|v| *v.borrow_mut() = saved.3);
-    SENT.with(|v| *v.borrow_mut() = saved.4);
+    SENT.with(|v| *v.borrow_mut() = saved.3);
 }
 
 pub fn configure_pg(pg: bool) {
@@ -82,56 +76,11 @@ struct Transaction<'a> {
     op: &'static str,
     access: &'static str,
     operation: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    root_region: Option<RegionHead<'a>>,
     statements: Interned<'a>,
 }
 
-#[derive(Serialize)]
-struct RegionHead<'a> {
-    put: bool,
-    session_id: &'a str,
-}
-
-pub(crate) struct RegionWrite {
-    bytes: Option<Vec<u8>>,
-    session: String,
-}
-
 thread_local! {
-    static REGION: RefCell<Option<RegionWrite>> = const { RefCell::new(None) };
     static SENT: std::cell::RefCell<std::collections::HashMap<usize, u32>> = std::cell::RefCell::default();
-}
-
-#[cfg(feature = "agents")]
-pub struct WorkerRegion {
-    pub session: String,
-}
-
-#[cfg(feature = "agents")]
-impl RootRegion for WorkerRegion {
-    fn adopted(&self, fresh: bool) {
-        spawn(async move {
-            drop(call(json!({"op": "root_region_event", "event": if fresh { "adopted" } else { "stale" }})).await);
-        });
-    }
-
-    fn store(&self, region: Option<Vec<u8>>) {
-        let put = region.is_some();
-        REGION.set(Some(RegionWrite {
-            bytes: region,
-            session: self.session.clone(),
-        }));
-        if !put {
-            return;
-        }
-
-        spawn(async {
-            if REGION.with_borrow(Option::is_some) {
-                drop(WorkerStore::log().transaction("root_region", &[]).await);
-            }
-        });
-    }
 }
 
 struct Interned<'a> {
@@ -272,10 +221,6 @@ impl Sql for WorkerStore {
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
         Box::pin(async move {
-            let region = match access {
-                SqlAccess::Write => REGION.take(),
-                SqlAccess::Read | SqlAccess::Schema | SqlAccess::Autocommit => None,
-            };
             let reply = call_bytes_with(
                 &Transaction {
                     op: self.0,
@@ -285,24 +230,11 @@ impl Sql for WorkerStore {
                         SqlAccess::Schema | SqlAccess::Autocommit => "schema",
                     },
                     operation,
-                    root_region: region.as_ref().map(|region| RegionHead {
-                        put: region.bytes.is_some(),
-                        session_id: &region.session,
-                    }),
                     statements: Interned::new(statements),
                 },
-                region.as_ref().and_then(|region| region.bytes.as_deref()),
+                None,
             )
             .await;
-            if reply.is_err()
-                && let Some(region) = region
-            {
-                REGION.with_borrow_mut(|pending| {
-                    if pending.is_none() {
-                        *pending = Some(region);
-                    }
-                });
-            }
             let bytes = reply.map_err(|error| StoreError::Backend(error.to_string()))?;
             Rows {
                 bytes: &bytes,

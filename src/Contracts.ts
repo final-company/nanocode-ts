@@ -141,11 +141,9 @@ export type AgentConfiguration = {
   finish_retries?: number
   late_finish_check_ms?: number
   lean_cells?: boolean
-  tool_repair?: boolean
   low_effort_rounds?: boolean
   persist_finish?: boolean
   omit_media_on_empty_cut?: boolean
-  persistence_nudge?: boolean
   result_effort?: Effort
   service_tier?: ServiceTier
   skip_finish_check?: boolean
@@ -162,7 +160,6 @@ export type AgentConfiguration = {
   hedge?: { cap_percent?: number; floor_ms?: number; window?: number }
   providers?: Partial<Record<ToolProvider, ProviderEndpoint>>
   remote?: boolean
-  root_region?: boolean
   code_mode?: boolean
   executor?: string
   hands?: boolean
@@ -171,7 +168,6 @@ export type AgentConfiguration = {
   event_coalesce_ms?: number
   live_deltas?: boolean
   stream_tool_input?: boolean
-  headless?: boolean
   log_query?: boolean
   auto_compact_window_tokens?: number
   codex_options?: CodexOptions
@@ -626,7 +622,6 @@ export type HostOptions = {
   published?(events: LoggedEvent[], bytes: number[]): void
   resume?: boolean
   wake?(): void
-  websocket_message_bytes_max?: number
 }
 
 export type ChildOpen = {

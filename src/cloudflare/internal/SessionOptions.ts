@@ -81,10 +81,8 @@ export const finishLevers = [
   'low_effort_rounds',
   'omit_media_on_empty_cut',
   'persist_finish',
-  'persistence_nudge',
   'skip_finish_check',
   'stop_at_target',
-  'tool_repair',
 ] as const
 
 const cellInterruptChecks = 500
