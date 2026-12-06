@@ -260,9 +260,11 @@ function session() {
   let pending = null
   let step = 0
   let turn = 0
+  let requests = 0
 
   const options = {
     dispatch: async (request) => {
+      requests++
       if (!(request.body instanceof Uint8Array)) await new Response(request.body).arrayBuffer()
       const code = pending
       pending = null
@@ -272,6 +274,7 @@ function session() {
   }
 
   return {
+    requests: () => requests,
     async open(store) {
       const runtime = await AgentRuntime.instantiate(
         compiled,
@@ -329,6 +332,23 @@ function session() {
       if (report?.status !== 'completed')
         throw new Error('turn ' + index + ' ended ' + JSON.stringify(report))
     },
+    async readback(runtime, turns) {
+      const lost = []
+      for (let index = 0; index <= turns; index++) {
+        const status = (await runtime.turn(workload.scope, 't' + index))?.report?.status
+        if (status !== 'completed') lost.push('t' + index + ' ' + status)
+      }
+      const before = requests
+      for (const id of ['t0', 't' + Math.floor(turns / 2)]) {
+        await runtime.submit(workload.scope, { metadata: {}, prompt: 'go', request_id: id })
+        for (;;) {
+          const next = (await runtime.pending(workload.scope))[0]
+          if (!next) break
+          await runtime.drive(next.report.request_id)
+        }
+      }
+      return { lost, reran: requests - before }
+    },
   }
 }
 
@@ -361,6 +381,7 @@ await run(
 )
 
 const measured = []
+const readbacks = []
 for (const turns of workload.turns) {
   const file = join(output, turns + '-reopened.sqlite')
   copyFileSync(snapshot(turns), file)
@@ -374,6 +395,7 @@ for (const turns of workload.turns) {
       await agent.turn(runtime, turns)
       const turned = { ...store.io }
       measured.push({ after: runtime.memoryBytes, bytes, opened, turned, turns })
+      readbacks.push({ turns, ...(await agent.readback(runtime, turns)) })
       await runtime.dispose()
     })(),
   )
@@ -509,6 +531,26 @@ for (const [name, field, what] of [
         budget.growth +
         'x',
     )
+}
+
+for (const entry of readbacks) {
+  console.log(
+    'readback after ' +
+      entry.turns +
+      ' turns: ' +
+      (entry.turns + 1 - entry.lost.length) +
+      ' of ' +
+      (entry.turns + 1) +
+      ' turns completed, old request ID reposts sent ' +
+      entry.reran +
+      ' model requests',
+  )
+  if (entry.lost.length > 0)
+    failures.push(
+      'after a reopen at ' + entry.turns + ' turns these turns do not read back completed: ' + entry.lost.slice(0, 10).join(', '),
+    )
+  if (entry.reran > 0)
+    failures.push('reposting an old request ID after a reopen at ' + entry.turns + ' turns sent ' + entry.reran + ' model requests')
 }
 
 writeFileSync(
