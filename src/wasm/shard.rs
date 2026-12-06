@@ -444,7 +444,9 @@ impl GateStore for HostShards {
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
-            let chunks = pack_chunks(&gate.chunks);
+            // A host shard answers each chunk by its gate and ordinal, so it keeps a framed gate's
+            // chunks as the plain rows they were framed from, which readers take as they come.
+            let chunks = pack_chunks(gate.plain_chunks());
             let mut body = Vec::with_capacity(gate.bytes.len() + chunks.len());
             body.extend_from_slice(&gate.bytes);
             body.extend_from_slice(&chunks);
