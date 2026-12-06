@@ -130,7 +130,9 @@ async function fakeModel(request: Request): Promise<Response> {
       'submit_result'
     return respond(model, [use(tools, name, { output: child[1] }, 'toolu_s' + calls)], 'tool_use')
   }
-  const swarm = /SWARM (\d+)/.exec(text(messages[messages.length - 1]?.content))
+  const swarm = /SWARM (\d+)/.exec(
+    text(messages.findLast((message) => message.role !== 'system')?.content),
+  )
   if (swarm && !answered.length) {
     const spawns = Array.from({ length: Number(swarm[1]) }, (_, index) =>
       use(

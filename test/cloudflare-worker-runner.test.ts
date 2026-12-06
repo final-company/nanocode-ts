@@ -1383,7 +1383,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
       ).json()) as { requests: { messages: { content: unknown; role: string }[] }[] }
       const calls = requests.requests.filter((request) => {
-        const last = request.messages.at(-1)
+        const last = request.messages.findLast((message) => message.role !== 'system')
         return last?.role === 'user' && JSON.stringify(last.content).includes('after ' + requestId)
       })
       Assert.equal(calls.length, 1, 'model calls for ' + requestId + ': ' + calls.length)
@@ -1427,7 +1427,9 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
             await fetch(worker.base + '/test/requests?session=' + session, { headers: authHeaders })
           ).json()) as { requests: { messages: { content: unknown; role: string }[] }[] }
         ).requests.filter((request) =>
-          JSON.stringify(request.messages.at(-1)?.content).includes('moved mid turn'),
+          JSON.stringify(
+            request.messages.findLast((message) => message.role !== 'system')?.content,
+          ).includes('moved mid turn'),
         ).length
       Assert.equal(await calls(), 1)
 

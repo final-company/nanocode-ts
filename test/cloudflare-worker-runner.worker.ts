@@ -45,7 +45,9 @@ function textOf(content: unknown): string {
     .map((part) => {
       const record = part as { content?: unknown; text?: unknown } | null
       return typeof record?.text === 'string'
-        ? record.text
+        ? record.text.startsWith('<system-reminder>')
+          ? ''
+          : record.text
         : typeof record?.content === 'string'
           ? record.content
           : ''
