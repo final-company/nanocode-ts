@@ -144,11 +144,11 @@ async function open(sql: Contracts.SqlHost, scope: string, turns = 0): Promise<S
   return { runtime, scope, turns }
 }
 
-async function turn(session: Session): Promise<void> {
+async function turn(session: Session, promptBytes = 1024): Promise<void> {
   const id = 't' + session.turns
   await session.runtime.submit(session.scope, {
     request_id: id,
-    prompt: words(-session.turns - 1, 1024),
+    prompt: words(-session.turns - 1, promptBytes),
     metadata: {},
   })
   session.turns++
@@ -206,6 +206,7 @@ async function limited(options: { reported: boolean; valueLimit: number }) {
   const host = Sql.create(storage(path, written), { valueLimit: options.valueLimit })
   const refused: Sql.TooLargeError[] = []
   const sql: Contracts.SqlHost = {
+    sole_writer: host.sole_writer,
     ...(options.reported ? { value_limit: host.value_limit } : {}),
     transaction(kind, operation, statements, access) {
       try {
@@ -219,27 +220,27 @@ async function limited(options: { reported: boolean; valueLimit: number }) {
   return { path, refused, sql, written }
 }
 
-test('no statement binds more than the host row limit while the head outgrows it, across a reopen', async () => {
+test('no statement binds more than the host row limit while a gate outgrows it, across a reopen', async () => {
   const valueLimit = 1 << 15
   const scope = 'session-' + 'x'.repeat(56)
   const host = await limited({ reported: true, valueLimit })
   let session = await open(host.sql, scope)
   try {
-    for (let index = 0; index < 80; index++) await turn(session)
+    for (let index = 0; index < 4; index++) await turn(session, 1 << 16)
     await session.runtime.dispose()
     session = await open(host.sql, scope, session.turns)
-    for (let index = 0; index < 2; index++) await turn(session)
+    for (let index = 0; index < 2; index++) await turn(session, 1 << 16)
   } finally {
     await session.runtime.dispose()
   }
 
   const db = new DatabaseSync(host.path)
   const parts = db
-    .prepare("SELECT count(*) AS n FROM nanocode_log WHERE substr(body, 1, 1) = '+'")
+    .prepare('SELECT count(*) AS n FROM mws_spill')
     .get()
   db.close()
   assert.deepEqual(host.refused, [])
-  assert.ok(Number(parts?.n) > 0, 'the head never outgrew the ' + valueLimit + '-byte limit')
+  assert.ok(Number(parts?.n) > 0, 'no gate spilled past the ' + valueLimit + '-byte limit')
   assert.ok(host.written.most <= valueLimit, 'a statement bound ' + host.written.most + ' bytes')
 })
 
@@ -250,7 +251,7 @@ test('canary: a runtime not told the row limit is refused with Sql.TooLargeError
   const session = await open(host.sql, scope)
   try {
     await assert.rejects(async () => {
-      for (let index = 0; index < 80; index++) await turn(session)
+      for (let index = 0; index < 4; index++) await turn(session, 1 << 16)
     })
   } finally {
     await session.runtime.dispose().catch(() => {})

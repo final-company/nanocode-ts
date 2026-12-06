@@ -86,6 +86,26 @@ const twins: ReadonlyMap<string, string> = new Map([
     'DELETE FROM nanocode_checkpoint WHERE scope = ?1 AND (seq < (SELECT max(seq) FROM nanocode_checkpoint WHERE scope = ?1) OR (seq = CAST(?2 AS INTEGER) AND part >= CAST(?3 AS INTEGER)))',
     'DELETE FROM nanocode_checkpoint WHERE scope = $1::text AND (seq < (SELECT max(seq) FROM nanocode_checkpoint WHERE scope = $1::text) OR (seq = CAST($2::text AS BIGINT) AND part >= CAST($3::text AS INTEGER)))',
   ],
+  [
+    'CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID',
+    'CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)',
+  ],
+  [
+    "SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = ?1) THEN 'the component has a format' ELSE 'null' END)",
+    "SELECT (CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = $1::text) THEN 'the component has a format' ELSE 'null' END)::json::text",
+  ],
+  [
+    'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
+    'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = $1::text',
+  ],
+  [
+    "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_formats'",
+    "SELECT CAST(CASE WHEN to_regclass('nanocode_formats') IS NULL THEN 0 ELSE 1 END AS TEXT)",
+  ],
+  [
+    'INSERT INTO nanocode_formats (component, version) VALUES (?1, CAST(?2 AS INTEGER)) ON CONFLICT (component) DO UPDATE SET version = excluded.version',
+    'INSERT INTO nanocode_formats (component, version) VALUES ($1::text, CAST($2::text AS BIGINT)) ON CONFLICT (component) DO UPDATE SET version = excluded.version',
+  ],
 ])
 
 const sqliteOnly = /\bWITHOUT\s+ROWID\b|\bINDEXED\s+BY\b|\bAS\s+BLOB\b|\bPRAGMA\b|\bINSERT\s+OR\b/i
