@@ -378,7 +378,7 @@ function createLocalWorld(): void {
   const db = new sqlite.DatabaseSync(file)
   try {
     db.exec(
-      `PRAGMA page_size = ${worldPageSize}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL`,
+      `PRAGMA page_size = ${worldPageSize}; PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL`,
     )
   } finally {
     db.close()
