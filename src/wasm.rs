@@ -1,5 +1,6 @@
 #[cfg(feature = "full")]
 mod board;
+#[cfg(not(nanocode_gates_only))]
 mod branch;
 mod bridge;
 #[cfg(feature = "full")]
@@ -13,12 +14,15 @@ mod hand;
 #[cfg(feature = "heap-count")]
 mod heap;
 mod logs;
+#[cfg(not(nanocode_gates_only))]
 mod mcp;
+#[cfg(not(nanocode_gates_only))]
 mod remote;
 mod shard;
 mod store;
 mod tools;
 mod transport;
+#[cfg(not(nanocode_gates_only))]
 mod workspace;
 
 use std::{
@@ -34,10 +38,15 @@ use std::{
 
 #[cfg(feature = "full")]
 use nanocode::antigravity::GoogleBuilder;
-use nanocode_code_mode::embedded::CodeModeHost;
-use nanocode_code_mode::remote::CodeModeExecutors;
 #[cfg(not(nanocode_gates_only))]
-use nanocode::{AgentId, SubagentControl};
+use nanocode_code_mode::embedded::CodeModeHost;
+#[cfg(not(nanocode_gates_only))]
+use nanocode_code_mode::remote::{CodeModeExecutors, PLACEMENT_INSTRUCTIONS};
+#[cfg(not(nanocode_gates_only))]
+use nanocode::{
+    AgentId, SubagentControl,
+    durability::{BranchCursor, BranchExport, BranchPage},
+};
 use nanocode::{
     ClaudeClient, ClaudeHarness, ClaudeModel,
     HarnessFamily, ModelInfo, ModelSelection, ModelTransport, Nanocode, NanocodeError,
@@ -45,9 +54,7 @@ use nanocode::{
     agent::input::UserInput,
     backend::Prompt,
     claude::ClaudeEnvironment,
-    durability::{
-        BranchCursor, BranchExport, BranchPage, InitialSettings, SessionRecord, SessionStore,
-    },
+    durability::{InitialSettings, SessionRecord, SessionStore},
     hedge::{HedgePolicy, Hedging},
     session_host::{
         Driven, ImportedTurn, InboxError, LogEntry, LoggedEvent, MovedQueued, Replaced, Submission,
@@ -64,7 +71,6 @@ use nanocode::{
         transport::{ChatGateway, ResponsesGateway, ResponsesTransport},
     },
 };
-use nanocode_code_mode::remote::PLACEMENT_INSTRUCTIONS;
 use serde::{Deserialize, Serialize};
 
 use serde_json::{Map, Value, json, value::RawValue};
@@ -283,7 +289,7 @@ struct Configuration {
     #[serde(default)]
     provider: Provider,
     #[serde(default)]
-    google: Option<Google>,
+    google: Option<Box<RawValue>>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -305,7 +311,7 @@ struct Configuration {
     #[serde(default)]
     subagent_budgets: bool,
     #[serde(default)]
-    subagent_models: Option<Vec<SubagentModel>>,
+    subagent_models: Option<Box<RawValue>>,
     #[serde(default)]
     cell_interrupt_checks: Option<u64>,
     #[serde(default)]
@@ -315,9 +321,9 @@ struct Configuration {
     #[serde(default)]
     claude_orchestration: ClaudeOrchestration,
     #[serde(default)]
-    deadline: Option<Deadline>,
+    deadline: Option<Box<RawValue>>,
     #[serde(default)]
-    escalate: Option<Escalate>,
+    escalate: Option<Box<RawValue>>,
     #[serde(default)]
     tool_result_tokens: Option<std::num::NonZeroU64>,
     #[serde(default)]
@@ -369,13 +375,13 @@ struct Configuration {
     #[serde(default)]
     remote_children: bool,
     #[serde(default)]
-    subagent_facts: Option<SubagentFacts>,
+    subagent_facts: Option<Box<RawValue>>,
     #[serde(default)]
-    child_lineage: Option<nanocode::Lineage>,
+    child_lineage: Option<Box<RawValue>>,
     #[serde(default)]
-    hedge: Hedge,
+    hedge: Option<Box<RawValue>>,
     #[serde(default)]
-    providers: Providers,
+    providers: Option<Box<RawValue>>,
     #[serde(default)]
     remote: bool,
     #[serde(default)]
@@ -383,7 +389,7 @@ struct Configuration {
     #[serde(default)]
     hands: bool,
     #[serde(default)]
-    attached_hands: Vec<AttachedHand>,
+    attached_hands: Option<Box<RawValue>>,
     #[serde(default)]
     prompt_hand: Option<String>,
     #[serde(default)]
@@ -399,21 +405,45 @@ struct Configuration {
     #[serde(default)]
     auto_compact_window_tokens: Option<u64>,
     #[serde(default)]
-    codex_options: CodexOptions,
+    codex_options: Option<Box<RawValue>>,
     #[serde(default)]
-    environment: Option<Environment>,
+    environment: Option<Box<RawValue>>,
     #[serde(default)]
     tools: Vec<tools::HostTool>,
     #[serde(default)]
-    web_search: WebSearch,
+    web_search: Option<Box<RawValue>>,
     #[serde(default)]
     workspace: Option<String>,
     #[serde(default)]
-    workspace_tools: Option<WorkspaceToolSelection>,
+    workspace_tools: Option<Box<RawValue>>,
     #[serde(default)]
-    mcp_servers: Vec<mcp::Server>,
+    mcp_servers: Option<Box<RawValue>>,
     #[serde(default)]
-    hand_tools: Option<HashMap<String, remote::ToolSelection>>,
+    hand_tools: Option<Box<RawValue>>,
+}
+
+#[cold]
+#[inline(never)]
+fn parse_raw_opt<T: serde::de::DeserializeOwned>(
+    raw: Option<Box<RawValue>>,
+) -> Result<Option<T>, String> {
+    match raw {
+        Some(raw) => serde_json::from_str::<Option<T>>(raw.get()).map_err(|error| error.to_string()),
+        None => Ok(None),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_raw_or_default<T: serde::de::DeserializeOwned + Default>(
+    raw: Option<Box<RawValue>>,
+) -> Result<T, String> {
+    match raw {
+        Some(raw) => Ok(serde_json::from_str::<Option<T>>(raw.get())
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default()),
+        None => Ok(T::default()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -552,9 +582,9 @@ impl Configuration {
         self.provider.select(model)
     }
 
-    fn subagent_models(&self) -> Result<Option<Vec<ModelSelection>>, String> {
-        self.subagent_models
-            .as_ref()
+    fn subagent_models(&mut self) -> Result<Option<Vec<ModelSelection>>, String> {
+        let models: Option<Vec<SubagentModel>> = parse_raw_opt(self.subagent_models.take())?;
+        models
             .map(|models| {
                 models
                     .iter()
@@ -577,7 +607,7 @@ impl Configuration {
             max_tokens: self.max_tokens,
             instructions: None,
         };
-        let Providers { claude, codex } = std::mem::take(&mut self.providers);
+        let Providers { claude, codex } = parse_raw_or_default(self.providers.take())?;
         match self.provider {
             Provider::Claude if claude.is_some() => {
                 Err("providers.claude names the session's own provider, which the top-level fields configure".into())
@@ -622,301 +652,9 @@ struct Annotation {
     event: Box<RawValue>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Command {
-    #[cfg(feature = "full")]
-    Board(board::Request),
-    #[cfg(feature = "full")]
-    HandOpen {
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        workspace: Option<String>,
-        #[serde(default)]
-        max_frame_bytes: Option<usize>,
-        #[serde(default)]
-        runtime_id: Option<String>,
-        #[serde(default)]
-        tools: Vec<tools::HostTool>,
-        #[serde(default)]
-        mcp_servers: Vec<mcp::Server>,
-        #[serde(default)]
-        environment: Option<nanocode_code_mode::remote::HandEnvironment>,
-        #[serde(default)]
-        capabilities: Vec<hand::CapabilitySpec>,
-        #[serde(default)]
-        tools_only: bool,
-    },
-    #[cfg(feature = "full")]
-    HandConnect {},
-    #[cfg(feature = "full")]
-    HandFrame {
-        text: String,
-    },
-    #[cfg(feature = "full")]
-    HandClosed {},
-    #[cfg(not(nanocode_gates_only))]
-    MigrateOneLog {
-        #[serde(default)]
-        code_mode: bool,
-        #[serde(default)]
-        merge: bool,
-        #[serde(default)]
-        scope: Option<String>,
-        session_id: String,
-        #[serde(default)]
-        provider: Option<Provider>,
-        #[serde(default)]
-        placement: bool,
-        #[serde(default)]
-        remerge: bool,
-        #[serde(default)]
-        unfinished: bool,
-        #[serde(default)]
-        workspace: Option<String>,
-    },
-    Configure {
-        #[serde(default)]
-        acknowledges: bool,
-        #[serde(default)]
-        at_risk: Option<u64>,
-        #[serde(default)]
-        blob_threshold: Option<usize>,
-        #[serde(default)]
-        gate_shard: bool,
-        #[serde(default)]
-        live: Option<bool>,
-        #[serde(default)]
-        memory_budget: Option<u64>,
-        #[serde(default)]
-        model_boundaries: bool,
-        #[serde(default)]
-        published: Option<bool>,
-        #[serde(default)]
-        restarts: Option<u64>,
-        #[serde(default)]
-        retain_finished: Option<usize>,
-        #[serde(default)]
-        row_reads: bool,
-        #[serde(default)]
-        sole_writer: bool,
-        #[serde(default)]
-        value_limit: Option<usize>,
-    },
-    Init {
-        config: Value,
-    },
-    Submit {
-        #[serde(default)]
-        buffered: bool,
-        scope: String,
-        request_id: String,
-        prompt: String,
-        #[serde(default)]
-        images: Vec<String>,
-        #[serde(default)]
-        hand: Option<String>,
-        #[serde(default)]
-        instruction_revision: Option<u64>,
-        metadata: Value,
-    },
-    Append {
-        scope: String,
-        events: Vec<Annotation>,
-    },
-    Turn {
-        scope: String,
-        request_id: String,
-    },
-    Pending {
-        scope: String,
-    },
-    Cancel {
-        scope: String,
-        request_id: String,
-        #[serde(default)]
-        fields: Map<String, Value>,
-    },
-    Interrupted {
-        scope: String,
-        request_id: String,
-        note: String,
-    },
-    Retry {
-        scope: String,
-        request_id: String,
-        error: String,
-        kind: String,
-        retry_at: u64,
-    },
-    Finish {
-        scope: String,
-        request_id: String,
-        status: String,
-        #[serde(default)]
-        fields: Map<String, Value>,
-    },
-    Page {
-        scope: String,
-        after: u64,
-        limit: usize,
-        #[serde(default)]
-        request_id: Option<String>,
-        #[serde(default)]
-        max_bytes: Option<usize>,
-    },
-    Import {
-        scope: String,
-        turns: Vec<Legacy>,
-    },
-    Drive {
-        #[serde(default)]
-        next: Option<String>,
-    },
-    Attach {
-        hand: String,
-        connection: String,
-    },
-    Detach {
-        connection: String,
-    },
-    Settle {},
-    Compact {},
-    Snapshot {
-        #[serde(default)]
-        gates: u64,
-        #[serde(default)]
-        bytes: u64,
-    },
-    Flush {},
-    Preconnect {},
-    Settings {
-        #[serde(default)]
-        thinking: Option<String>,
-        #[serde(default)]
-        service_tier: Option<ServiceTier>,
-        apply: bool,
-    },
-    Steer {
-        request_id: String,
-        prompt: String,
-        #[serde(default)]
-        into: Option<String>,
-        #[serde(default)]
-        instruction_revision: Option<u64>,
-    },
-    Replace {
-        scope: String,
-        request_id: String,
-        edit_id: String,
-        text: String,
-    },
-    MoveQueued {
-        request_id: String,
-        #[serde(default)]
-        into: Option<String>,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    Agents {},
-    #[cfg(not(nanocode_gates_only))]
-    AgentsPage {
-        #[serde(default)]
-        after_agent_id: Option<u64>,
-        limit: std::num::NonZeroUsize,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    SendUserMessage {
-        agent_id: u64,
-        message: String,
-        #[serde(default)]
-        priority: nanocode::subagents::MessagePriority,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    Interrupt {
-        agent_id: u64,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    Close {
-        agent_id: u64,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    SideQuestion {
-        #[serde(default)]
-        agent_id: Option<u64>,
-        question: String,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    SetBudget {
-        agent_id: u64,
-        #[serde(default)]
-        budget_usd: Option<f64>,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    ChildEvents {
-        session_id: String,
-        events: Vec<ChildEvent>,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    ChildSubagent {
-        session_id: String,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    ChildTool {
-        session_id: String,
-        name: String,
-        input: Box<RawValue>,
-        context: ChildToolContext,
-    },
-    #[cfg(not(nanocode_gates_only))]
-    CompletionOrigin {
-        request_id: String,
-    },
-    Dispose {},
-    Catalog {
-        frame: String,
-        max_frame_bytes: usize,
-        #[serde(default)]
-        definitions: bool,
-    },
-    Admit {
-        request_id: String,
-        recorded: Option<Provider>,
-        requested: Provider,
-    },
-    Models {},
-    ExportBranch {
-        session_id: String,
-        at: branch::At,
-    },
-    ExportPage {
-        session_id: String,
-        export: BranchExport,
-        cursor: BranchCursor,
-        max_bytes: usize,
-    },
-    ImportBranch {
-        session_id: String,
-        export: BranchExport,
-    },
-    ImportPage {
-        session_id: String,
-        export: BranchExport,
-        page: BranchPage,
-    },
-    PublishBranch {
-        session_id: String,
-        export: BranchExport,
-    },
-    ImportEvents {
-        scope: String,
-        after: u64,
-        events: Vec<LoggedEvent>,
-    },
-}
-
 use logs::Log;
 
+#[cfg(not(nanocode_gates_only))]
 type Hand = (String, Arc<dyn CodeModeHost>);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -928,10 +666,14 @@ enum Activity {
 
 struct Session {
     activity: Cell<Activity>,
+    #[cfg(not(nanocode_gates_only))]
     executors: CodeModeExecutors,
+    #[cfg(not(nanocode_gates_only))]
     hand_tools: Arc<remote::ToolSelections>,
+    #[cfg(not(nanocode_gates_only))]
     hands: RefCell<HashMap<String, Hand>>,
     inbox: TurnInbox<Log>,
+    #[cfg(not(nanocode_gates_only))]
     mcp_unavailable: Vec<String>,
     model: ModelSelection,
     #[cfg(not(nanocode_gates_only))]
@@ -977,21 +719,23 @@ struct ObjectContext {
 }
 
 struct Modules {
+    #[cfg(not(nanocode_gates_only))]
     branch: branch::Saved,
     events: (bool, bool),
     gates: gates::Saved,
+    #[cfg(not(nanocode_gates_only))]
     remote: remote::Saved,
     resume: crate::resume::Saved,
     store: store::Saved,
 }
 
-
-
 fn save_modules() -> Modules {
     Modules {
+        #[cfg(not(nanocode_gates_only))]
         branch: branch::save(),
         events: events::save(),
         gates: gates::save(),
+        #[cfg(not(nanocode_gates_only))]
         remote: remote::save(),
         resume: crate::resume::save(),
         store: store::save(),
@@ -999,9 +743,11 @@ fn save_modules() -> Modules {
 }
 
 fn restore_modules(m: Modules) {
+    #[cfg(not(nanocode_gates_only))]
     branch::restore(m.branch);
     events::restore(m.events);
     gates::restore(m.gates);
+    #[cfg(not(nanocode_gates_only))]
     remote::restore(m.remote);
     crate::resume::restore(m.resume);
     store::restore(m.store);
@@ -1263,6 +1009,7 @@ fn described(record: &TurnRecord) -> Result<Value, String> {
     clippy::too_many_arguments,
     reason = "each argument is one session setting of the Claude harness"
 )]
+#[inline(never)]
 fn claude_harness(
     endpoint: Endpoint,
     hedging: Arc<Hedging>,
@@ -1559,6 +1306,165 @@ fn codex_harness(
     })
 }
 
+#[cfg(not(nanocode_gates_only))]
+#[cold]
+#[inline(never)]
+async fn load_mcp(
+    servers: Vec<mcp::Server>,
+    log: &Arc<Log>,
+    shared: &mut Vec<Arc<dyn Tool>>,
+) -> Result<Vec<String>, Opening> {
+    let mcp = mcp::tools(servers).await.map_err(configuration)?;
+    for tool in &mcp.tools {
+        log.declare(tool.definition().name(), tool.effect());
+    }
+    shared.extend(
+        mcp.tools
+            .into_iter()
+            .map(|tool| Arc::new(tool) as Arc<dyn Tool>),
+    );
+    Ok(mcp.unavailable)
+}
+
+#[cfg(not(nanocode_gates_only))]
+#[cold]
+#[inline(never)]
+fn build_workspace_tools(
+    root: &str,
+    selection: WorkspaceTools,
+    family: Provider,
+) -> Result<Tools, Opening> {
+    match (selection, family) {
+        (WorkspaceTools::All, Provider::Claude) => nanocode::claude::host_tools(
+            root.into(),
+            Arc::new(workspace::HostFiles),
+            Arc::new(workspace::HostShell),
+        ),
+        #[cfg(feature = "full")]
+        (WorkspaceTools::All, Provider::Codex) => nanocode::codex_tools::host_tools(
+            root.into(),
+            Arc::new(workspace::HostFiles),
+            Arc::new(workspace::HostShell),
+        ),
+        #[cfg(feature = "full")]
+        (WorkspaceTools::All, Provider::Antigravity) => nanocode::antigravity::host_tools(
+            root.into(),
+            std::path::Path::new(root)
+                .join(".nanocode")
+                .join("antigravity"),
+            Arc::new(workspace::HostFiles),
+            Arc::new(workspace::HostShell),
+        ),
+        (WorkspaceTools::Files, Provider::Claude) => {
+            nanocode::claude::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
+        }
+        #[cfg(feature = "full")]
+        (WorkspaceTools::Files, Provider::Codex) => {
+            nanocode::codex_tools::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
+        }
+        _ => Tools::builder().without_defaults().build(),
+    }
+    .map_err(configuration)
+}
+
+#[cfg(not(nanocode_gates_only))]
+#[cold]
+#[inline(never)]
+fn attach_code_mode_tools(
+    tools: Tools,
+    executors: &CodeModeExecutors,
+    local: bool,
+    has_hands: bool,
+    has_workspace: bool,
+) -> Result<Tools, Opening> {
+    #[cfg(not(feature = "full"))]
+    let _ = (local, has_hands, has_workspace);
+    #[cfg(feature = "full")]
+    let aliases = ["exec_command", "write_stdin", "apply_patch"]
+        .into_iter()
+        .filter(|name| {
+            tools
+                .registered_tools()
+                .any(|tool| tool.definition().name() == *name)
+        })
+        .collect::<Vec<_>>();
+    let builder = tools
+        .into_builder()
+        .without_defaults()
+        .code_mode_host(executors.clone());
+    #[cfg(feature = "full")]
+    let builder = match local && !has_hands {
+        true => builder.code_tools_heading(cells::globals(has_workspace, &aliases)),
+        false => builder,
+    };
+    builder.build().map_err(configuration)
+}
+
+#[cfg(not(nanocode_gates_only))]
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "outlined executor and remote hand wiring for session open"
+)]
+async fn setup_executors(
+    executors: &CodeModeExecutors,
+    hand_tools: &Arc<remote::ToolSelections>,
+    scope: &str,
+    session_id: &str,
+    executor_name: Option<&str>,
+    workspace: Option<&str>,
+    prompt_hand: Option<&str>,
+    is_remote: bool,
+    local: bool,
+    has_hands: bool,
+    attached_hands: Vec<AttachedHand>,
+    log: &Arc<Log>,
+) -> Result<HashMap<String, Hand>, Opening> {
+    #[cfg(not(feature = "full"))]
+    let _ = (workspace, log);
+    if is_remote || local {
+        let name: Arc<str> = executor_name
+            .unwrap_or(if local { "local" } else { "default" })
+            .into();
+        #[cfg(feature = "full")]
+        let host: Arc<dyn CodeModeHost> = if local {
+            Arc::new(cells::host(workspace).journals(log.journals()))
+        } else {
+            let host = remote::host(None, scope).await?;
+            Arc::new(host.with_tool_selection(hand_tools.clone()))
+        };
+        #[cfg(not(feature = "full"))]
+        let host: Arc<dyn CodeModeHost> = Arc::new(
+            remote::host(None, scope)
+                .await?
+                .with_tool_selection(hand_tools.clone()),
+        );
+        executors.insert(Arc::clone(&name), host);
+        if local && has_hands {
+            executors.set_fallback(Some(name));
+        } else {
+            executors.set_default(Some(name));
+        }
+    }
+    if has_hands {
+        executors.await_replacement(true);
+    }
+    let mut hands = HashMap::new();
+    for attached in attached_hands {
+        let Ok(host) = remote::host(Some(attached.connection.clone()), scope).await else {
+            continue;
+        };
+        let host: Arc<dyn CodeModeHost> = Arc::new(host.with_tool_selection(hand_tools.clone()));
+        executors.insert(attached.hand.as_str(), Arc::clone(&host));
+        hands.insert(attached.connection, (attached.hand, host));
+    }
+    if !hands.is_empty() {
+        executors.select_prompt_hand(session_id, prompt_hand);
+    }
+    Ok(hands)
+}
+
 async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let coalesce = Duration::from_millis(config.event_coalesce_ms);
     let model = config.model().map_err(configuration)?;
@@ -1575,7 +1481,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             "code_mode runs cells in this host; leave remote unset",
         ));
     }
-    if let Some(policy) = &config.hand_tools
+    let attached_hands: Vec<AttachedHand> =
+        parse_raw_or_default(config.attached_hands.take()).map_err(configuration)?;
+    #[cfg(not(nanocode_gates_only))]
+    let hand_tools_policy: Option<HashMap<String, remote::ToolSelection>> =
+        parse_raw_opt(config.hand_tools.take()).map_err(configuration)?;
+    #[cfg(not(nanocode_gates_only))]
+    if let Some(policy) = &hand_tools_policy
         && let Some(backend) = policy
             .keys()
             .find(|backend| !matches!(backend.as_str(), "codex" | "claude"))
@@ -1584,8 +1496,16 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             "unsupported hand_tools backend: {backend}"
         )));
     }
+    #[cfg(nanocode_gates_only)]
+    let _ = config.hand_tools.take();
     let placement = config.remote || config.hands;
     let local = code_mode;
+    #[cfg(nanocode_gates_only)]
+    if placement || !attached_hands.is_empty() {
+        return Err(configuration(
+            "this module runs Claude gate-log sessions without remote hands",
+        ));
+    }
     let instructions = |application: Option<&str>| application.unwrap_or_default().to_owned();
     let resolve = |environment: Option<Environment>| {
         environment
@@ -1593,13 +1513,20 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .transpose()
             .map_err(configuration)
     };
+    let parsed_environment: Option<Environment> =
+        parse_raw_opt(config.environment.take()).map_err(configuration)?;
     #[cfg(feature = "full")]
-    let codex_environment = resolve(match &config.environment {
+    let codex_environment = resolve(match &parsed_environment {
         Some(environment) => Some(environment.clone()),
         None => placement.then(Environment::default),
     })?;
-    let mut environment = config.environment.take();
+    #[cfg(not(nanocode_gates_only))]
+    let mut environment = parsed_environment;
+    #[cfg(nanocode_gates_only)]
+    let environment = parsed_environment;
+    #[cfg(not(nanocode_gates_only))]
     let claude_direct = matches!(config.claude_orchestration, ClaudeOrchestration::Direct);
+    #[cfg(not(nanocode_gates_only))]
     if placement {
         let environment = environment.get_or_insert_with(Environment::default);
         if !claude_direct {
@@ -1621,21 +1548,20 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     #[cfg(feature = "full")]
     let antigravity = antigravity
         .map(|endpoint| {
-            antigravity_harness(
-                endpoint,
-                config.google.take().unwrap_or_default(),
-                &model,
-                config.workspace.as_deref(),
-            )
+            let google: Google =
+                parse_raw_or_default(config.google.take()).map_err(configuration)?;
+            antigravity_harness(endpoint, google, &model, config.workspace.as_deref())
         })
         .transpose()?;
-    let hedging = hedging(&config.hedge)?;
+    let hedge: Hedge = parse_raw_or_default(config.hedge.take()).map_err(configuration)?;
+    let hedging = hedging(&hedge)?;
     let claude_search_tokens = claude.as_ref().map(|endpoint| endpoint.max_tokens);
-    let escalation = config
-        .escalate
-        .take()
+    let escalation = parse_raw_opt::<Escalate>(config.escalate.take())
+        .map_err(configuration)?
         .map(Escalate::escalation)
         .transpose()?;
+    let deadline: Option<Deadline> =
+        parse_raw_opt(config.deadline.take()).map_err(configuration)?;
     let claude = claude.map(|endpoint| {
         let (harness, client) = claude_harness(
             endpoint,
@@ -1676,7 +1602,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             &instructions,
         );
         let harness = harness.codesign(config.codesign);
-        match config.deadline {
+        match deadline {
             Some(deadline) => (
                 harness.deadline(nanocode::claude::Deadline::new(
                     deadline.at_ms,
@@ -1688,6 +1614,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
     });
     let log = gate_log(&config.scope, &config.session_id).await?;
+    #[cfg(not(nanocode_gates_only))]
     if placement || code_mode {
         for name in gates::CODE_MODE_TOOLS {
             log.declare(name, nanocode_turnlog::EffectClass::External);
@@ -1711,6 +1638,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             )
         });
     #[cfg(feature = "full")]
+    let codex_options: CodexOptions =
+        parse_raw_or_default(config.codex_options.take()).map_err(configuration)?;
+    #[cfg(feature = "full")]
     let codex = match codex {
         Some(endpoint) => {
             let default = match config.provider {
@@ -1730,10 +1660,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 codex_environment.as_ref().map(Environment::codex),
                 config.codex_orchestration,
                 config.persist_finish,
-                config.codex_options,
+                codex_options,
                 &instructions,
             )?;
-            Some(match config.deadline {
+            Some(match deadline {
                 Some(deadline) => harness.deadline(nanocode::claude::Deadline::new(
                     deadline.at_ms,
                     Duration::from_millis(deadline.limit_ms),
@@ -1743,24 +1673,31 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
         None => None,
     };
+    #[cfg(not(nanocode_gates_only))]
     let executors = CodeModeExecutors::new();
+    #[cfg(not(nanocode_gates_only))]
     let hand_tools = Arc::new(remote::ToolSelections::new(
-        config.hand_tools.unwrap_or_default(),
+        hand_tools_policy.unwrap_or_default(),
         claude_direct,
     ));
+    #[cfg(not(nanocode_gates_only))]
     let hands = placement.then(|| Arc::new(executors.tool()) as Arc<dyn Tool>);
     let mut shared: Vec<Arc<dyn Tool>> = Vec::new();
-    let mcp = mcp::tools(config.mcp_servers)
-        .await
-        .map_err(configuration)?;
-    for tool in &mcp.tools {
-        log.declare(tool.definition().name(), tool.effect());
+    #[cfg(not(nanocode_gates_only))]
+    let mcp_servers: Vec<mcp::Server> =
+        parse_raw_or_default(config.mcp_servers.take()).map_err(configuration)?;
+    #[cfg(not(nanocode_gates_only))]
+    let mcp_unavailable = if mcp_servers.is_empty() {
+        Vec::new()
+    } else {
+        load_mcp(mcp_servers, &log, &mut shared).await?
+    };
+    #[cfg(nanocode_gates_only)]
+    if config.mcp_servers.as_deref().is_some_and(|raw| raw.get() != "[]" && raw.get() != "null") {
+        return Err(configuration(
+            "this module runs Claude gate-log sessions without MCP servers",
+        ));
     }
-    shared.extend(
-        mcp.tools
-            .into_iter()
-            .map(|tool| Arc::new(tool) as Arc<dyn Tool>),
-    );
     let claude_client = claude.as_ref().map(|(_, client)| client.clone());
     let host_tool = |name: &str| {
         config
@@ -1794,6 +1731,8 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let codex_hosted_search = model
         .as_codex()
         .is_some_and(|model| !model.uses_responses_lite());
+    let web_search: WebSearch =
+        parse_raw_or_default(config.web_search.take()).map_err(configuration)?;
     let search = |family: Provider| -> Option<Arc<dyn Tool>> {
         let replaced = match family {
             Provider::Claude => host_search[0],
@@ -1802,7 +1741,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             #[cfg(feature = "full")]
             Provider::Antigravity => true,
         };
-        if !config.web_search.enabled(family) || replaced {
+        if !web_search.enabled(family) || replaced {
             return None;
         }
         match family {
@@ -1852,49 +1791,37 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             )) as Arc<dyn Tool>
         })
     };
+    #[cfg(not(nanocode_gates_only))]
+    let workspace_tools_selection: Option<WorkspaceToolSelection> =
+        parse_raw_opt(config.workspace_tools.take()).map_err(configuration)?;
+    #[cfg(nanocode_gates_only)]
+    if config.workspace.is_some() {
+        return Err(configuration(
+            "this module runs Claude gate-log sessions without workspace tools",
+        ));
+    }
+    #[cfg(not(nanocode_gates_only))]
     let workspace_tools = |family: Provider| {
-        config
-            .workspace_tools
+        workspace_tools_selection
             .as_ref()
             .and_then(|selection| selection.get(family))
             .unwrap_or(WorkspaceTools::All)
     };
     let selected = |family: Provider| -> Result<Tools, Opening> {
-        let base = match (config.workspace.as_deref(), workspace_tools(family), family) {
-            (Some(root), WorkspaceTools::All, Provider::Claude) => nanocode::claude::host_tools(
-                root.into(),
-                Arc::new(workspace::HostFiles),
-                Arc::new(workspace::HostShell),
-            ),
-            #[cfg(feature = "full")]
-            (Some(root), WorkspaceTools::All, Provider::Codex) => {
-                nanocode::codex_tools::host_tools(
-                    root.into(),
-                    Arc::new(workspace::HostFiles),
-                    Arc::new(workspace::HostShell),
-                )
-            }
-            #[cfg(feature = "full")]
-            (Some(root), WorkspaceTools::All, Provider::Antigravity) => {
-                nanocode::antigravity::host_tools(
-                    root.into(),
-                    std::path::Path::new(root)
-                        .join(".nanocode")
-                        .join("antigravity"),
-                    Arc::new(workspace::HostFiles),
-                    Arc::new(workspace::HostShell),
-                )
-            }
-            (Some(root), WorkspaceTools::Files, Provider::Claude) => {
-                nanocode::claude::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
-            }
-            #[cfg(feature = "full")]
-            (Some(root), WorkspaceTools::Files, Provider::Codex) => {
-                nanocode::codex_tools::host_file_tools(root.into(), Arc::new(workspace::HostFiles))
-            }
-            _ => Tools::builder().without_defaults().build(),
-        }
-        .map_err(configuration)?;
+        #[cfg(not(nanocode_gates_only))]
+        let base = match config.workspace.as_deref() {
+            Some(root) => build_workspace_tools(root, workspace_tools(family), family)?,
+            None => Tools::builder()
+                .without_defaults()
+                .build()
+                .map_err(configuration)?,
+        };
+        #[cfg(nanocode_gates_only)]
+        let base = Tools::builder()
+            .without_defaults()
+            .build()
+            .map_err(configuration)?;
+        #[cfg(not(nanocode_gates_only))]
         let tools = base
             .add_shared_tools(
                 hands
@@ -1906,30 +1833,21 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     .chain(image(family)),
             )
             .map_err(configuration)?;
-        if !(placement || local) {
-            return Ok(tools);
+        #[cfg(nanocode_gates_only)]
+        let tools = base
+            .add_shared_tools(shared.iter().cloned().chain(search(family)).chain(image(family)))
+            .map_err(configuration)?;
+        #[cfg(not(nanocode_gates_only))]
+        if placement || local {
+            return attach_code_mode_tools(
+                tools,
+                &executors,
+                local,
+                config.hands,
+                config.workspace.is_some(),
+            );
         }
-        #[cfg(feature = "full")]
-        let aliases = ["exec_command", "write_stdin", "apply_patch"]
-            .into_iter()
-            .filter(|name| {
-                tools
-                    .registered_tools()
-                    .any(|tool| tool.definition().name() == *name)
-            })
-            .collect::<Vec<_>>();
-        let builder = tools
-            .into_builder()
-            .without_defaults()
-            .code_mode_host(executors.clone());
-        #[cfg(feature = "full")]
-        let builder = match local && !config.hands {
-            true => {
-                builder.code_tools_heading(cells::globals(config.workspace.is_some(), &aliases))
-            }
-            false => builder,
-        };
-        builder.build().map_err(configuration)
+        Ok(tools)
     };
     let gated = |tools: Tools,
                  settings: nanocode::tool_contract::ToolSettings,
@@ -1998,10 +1916,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     #[cfg(feature = "full")]
     if let Some(harness) = codex {
         let hosted_search =
-            codex_hosted_search && config.web_search.enabled(Provider::Codex) && !host_search[1];
+            codex_hosted_search && web_search.enabled(Provider::Codex) && !host_search[1];
         let tools = gated(
             selected(Provider::Codex)?,
-            config.codex_options.tool_settings(),
+            codex_options.tool_settings(),
             Provider::Codex,
             &|names| nanocode::RuntimeBackend::gate_extract(&harness, names),
         )?
@@ -2025,49 +1943,26 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     if let Some(budget) = MEMORY_BUDGET.with_borrow(Clone::clone) {
         builder = builder.memory_budget(budget);
     }
-    if config.remote || local {
-        let name: Arc<str> = config
-            .executor
-            .as_deref()
-            .unwrap_or(if local { "local" } else { "default" })
-            .into();
-        #[cfg(feature = "full")]
-        let host: Arc<dyn CodeModeHost> = if local {
-            Arc::new(
-                cells::host(config.workspace.as_deref()).journals(log.journals()),
-            )
-        } else {
-            let host = remote::host(None, &config.scope).await?;
-            Arc::new(host.with_tool_selection(hand_tools.clone()))
-        };
-        #[cfg(not(feature = "full"))]
-        let host: Arc<dyn CodeModeHost> = Arc::new(
-            remote::host(None, &config.scope)
-                .await?
-                .with_tool_selection(hand_tools.clone()),
-        );
-        executors.insert(Arc::clone(&name), host);
-        if local && config.hands {
-            executors.set_fallback(Some(name));
-        } else {
-            executors.set_default(Some(name));
-        }
-    }
-    if config.hands {
-        executors.await_replacement(true);
-    }
-    let mut hands = HashMap::new();
-    for attached in config.attached_hands {
-        let Ok(host) = remote::host(Some(attached.connection.clone()), &config.scope).await else {
-            continue;
-        };
-        let host: Arc<dyn CodeModeHost> = Arc::new(host.with_tool_selection(hand_tools.clone()));
-        executors.insert(attached.hand.as_str(), Arc::clone(&host));
-        hands.insert(attached.connection, (attached.hand, host));
-    }
-    if !hands.is_empty() {
-        executors.select_prompt_hand(&config.session_id, config.prompt_hand.as_deref());
-    }
+    #[cfg(not(nanocode_gates_only))]
+    let hands = if config.remote || local || config.hands || !attached_hands.is_empty() {
+        setup_executors(
+            &executors,
+            &hand_tools,
+            &config.scope,
+            &config.session_id,
+            config.executor.as_deref(),
+            config.workspace.as_deref(),
+            config.prompt_hand.as_deref(),
+            config.remote,
+            local,
+            config.hands,
+            attached_hands,
+            &log,
+        )
+        .await?
+    } else {
+        HashMap::new()
+    };
     let session_instructions = instructions(config.instructions.as_deref());
     if !session_instructions.is_empty() {
         builder = builder.instructions(session_instructions);
@@ -2110,15 +2005,24 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             subagents.update_spawn_policy(|policy| policy.models = Some(models.clone()));
         }
     }
+    #[cfg(not(nanocode_gates_only))]
     let host = Arc::new(events::WorkerInbox::new(
         config.runtime_id,
         config.started_ms,
         executors.clone(),
         config.live_deltas,
     ));
+    #[cfg(nanocode_gates_only)]
+    let host = Arc::new(events::WorkerInbox::new(
+        config.runtime_id,
+        config.started_ms,
+        config.live_deltas,
+    ));
+    let child_lineage: Option<nanocode::Lineage> =
+        parse_raw_opt(config.child_lineage.take()).map_err(configuration)?;
     let mut record = SessionRecord::root(&config.session_id, model.clone(), None);
-    CHILD.set(config.child_lineage.is_some());
-    if let Some(lineage) = config.child_lineage {
+    CHILD.set(child_lineage.is_some());
+    if let Some(lineage) = child_lineage {
         record.lineage = lineage;
     }
     record.initial =
@@ -2142,7 +2046,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             Provider::Antigravity => false,
         };
     #[cfg(not(nanocode_gates_only))]
-    let reopen = match (config.subagent_facts, &subagents) {
+    let subagent_facts: Option<SubagentFacts> =
+        parse_raw_opt(config.subagent_facts.take()).map_err(configuration)?;
+    #[cfg(not(nanocode_gates_only))]
+    let reopen = match (subagent_facts, &subagents) {
         (Some(mode), Some(subagents)) if !direct_without_subagents => {
             subagents.keep_facts(
                 &config.session_id,
@@ -2173,11 +2080,15 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             }
             Ok(Session {
                 activity: Cell::new(Activity::Idle),
+                #[cfg(not(nanocode_gates_only))]
                 executors,
+                #[cfg(not(nanocode_gates_only))]
                 hand_tools,
+                #[cfg(not(nanocode_gates_only))]
                 hands: RefCell::new(hands),
                 inbox,
-                mcp_unavailable: mcp.unavailable,
+                #[cfg(not(nanocode_gates_only))]
+                mcp_unavailable,
                 model,
                 scope: config.scope,
                 #[cfg(not(nanocode_gates_only))]
@@ -3951,8 +3862,8 @@ async fn migrate_onelog(
     ))
 }
 
-async fn init(config: Value) -> Result<Value, String> {
-    let config = match serde_json::from_value::<Configuration>(config) {
+async fn init(config: Box<RawValue>) -> Result<Value, String> {
+    let config = match serde_json::from_str::<Configuration>(config.get()) {
         Ok(config) => config,
         Err(error) => {
             return Ok(
@@ -3971,11 +3882,19 @@ async fn init(config: Value) -> Result<Value, String> {
     }
     match open(config).await {
         Ok(session) => {
+            #[cfg(not(nanocode_gates_only))]
             let summary = json!({
                 "session_id": session.inbox.session_id(),
                 "model": session.inbox.model(),
                 "mcp_unavailable": session.mcp_unavailable,
                 "attached_hands": session.hands.borrow().keys().collect::<Vec<_>>(),
+            });
+            #[cfg(nanocode_gates_only)]
+            let summary = json!({
+                "session_id": session.inbox.session_id(),
+                "model": session.inbox.model(),
+                "mcp_unavailable": [],
+                "attached_hands": [],
             });
             let session = Rc::new(session);
             PHASE.set(Phase::Ready(Rc::clone(&session)));
@@ -3994,6 +3913,7 @@ async fn init(config: Value) -> Result<Value, String> {
 }
 
 impl Session {
+    #[cfg(not(nanocode_gates_only))]
     async fn attach(&self, hand: String, connection: String) -> Result<Value, String> {
         let host = remote::host(Some(connection.clone()), &self.scope).await?;
         let host: Arc<dyn CodeModeHost> =
@@ -4003,6 +3923,7 @@ impl Session {
         Ok(Value::Null)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn detach(&self, connection: &str) -> Value {
         if let Some((hand, host)) = self.hands.borrow_mut().remove(connection) {
             self.executors.remove_host(&hand, &host);
@@ -4029,6 +3950,7 @@ impl Session {
             return Ok(json!({"waiting": true, "busy": true}));
         }
         self.activity.set(Activity::Driving);
+        #[cfg(not(nanocode_gates_only))]
         if next.is_none() {
             self.executors.await_replacement(false);
         }
@@ -4389,16 +4311,511 @@ fn models() -> Value {
     harnesses
 }
 
-fn executed<T: Serialize>(future: impl Future<Output = Result<T, String>> + 'static) -> Executed {
-    Box::pin(async move { raw(&future.await?) })
+#[derive(Deserialize)]
+struct ConfigureArgs {
+    #[serde(default)]
+    acknowledges: bool,
+    #[serde(default)]
+    at_risk: Option<u64>,
+    #[serde(default)]
+    blob_threshold: Option<usize>,
+    #[serde(default)]
+    gate_shard: bool,
+    #[serde(default)]
+    live: Option<bool>,
+    #[serde(default)]
+    memory_budget: Option<u64>,
+    #[serde(default)]
+    model_boundaries: bool,
+    #[serde(default)]
+    published: Option<bool>,
+    #[serde(default)]
+    restarts: Option<u64>,
+    #[serde(default)]
+    retain_finished: Option<usize>,
+    #[serde(default)]
+    row_reads: bool,
+    #[serde(default)]
+    sole_writer: bool,
+    #[serde(default)]
+    value_limit: Option<usize>,
 }
 
-fn execute(command: Command) -> Executed {
+fn apply_configure(args: ConfigureArgs) {
+    #[cfg(feature = "agents")]
+    if args.row_reads {
+        nanocode_sync::install_row_source(Arc::new(bridge::HostRowSource));
+    }
+    #[cfg(not(feature = "agents"))]
+    let _ = args.row_reads;
+    BLOB_THRESHOLD.set(args.blob_threshold);
+    gates::configure_acknowledges(args.acknowledges);
+    gates::configure_at_risk(args.at_risk);
+    gates::configure_pins(args.model_boundaries);
+    gates::configure_shard(args.gate_shard);
+    gates::configure_sole_writer(args.sole_writer);
+    store::configure_pg(!args.gate_shard && !args.sole_writer);
+    events::configure(args.live.unwrap_or(true), args.published.unwrap_or(true));
+    MEMORY_BUDGET.set(args.memory_budget.map(nanocode_sync::Budget::bounded));
+    RESTARTS.set(args.restarts);
+    RETAIN_FINISHED.set(args.retain_finished);
+    store::configure_value_limit(args.value_limit);
+}
+
+#[derive(Deserialize)]
+struct InitArgs {
+    config: Box<RawValue>,
+    #[serde(default)]
+    host: Option<ConfigureArgs>,
+}
+
+#[derive(Deserialize)]
+struct SubmitArgs {
+    #[serde(default)]
+    buffered: bool,
+    scope: String,
+    request_id: String,
+    prompt: String,
+    #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
+    hand: Option<String>,
+    #[serde(default)]
+    instruction_revision: Option<u64>,
+    metadata: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct DriveArgs {
+    #[serde(default)]
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotArgs {
+    #[serde(default)]
+    gates: u64,
+    #[serde(default)]
+    bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct ScopeArgs {
+    scope: String,
+}
+
+#[derive(Deserialize)]
+struct TurnArgs {
+    scope: String,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+struct PageArgs {
+    scope: String,
+    after: u64,
+    limit: usize,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct EmptyArgs {}
+
+struct Envelope<'a> {
+    op: std::borrow::Cow<'a, str>,
+    payload: &'a RawValue,
+}
+
+impl<'de> serde::Deserialize<'de> for Envelope<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Envelope<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a single-entry command object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (op, payload) = map
+                    .next_entry::<std::borrow::Cow<'de, str>, &'de RawValue>()?
+                    .ok_or_else(|| serde::de::Error::custom("empty command"))?;
+                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("command has multiple entries"));
+                }
+                Ok(Envelope { op, payload })
+            }
+        }
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+fn parse_payload<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, String> {
+    serde_json::from_str(payload).map_err(|error| error.to_string())
+}
+
+enum Dispatch {
+    Ready(Result<Box<RawValue>, String>),
+    Pending(Executed),
+}
+
+fn ready_null() -> Dispatch {
+    Dispatch::Ready(RawValue::from_string("null".into()).map_err(text))
+}
+
+fn ready_value(value: Result<Value, String>) -> Dispatch {
+    Dispatch::Ready(value.and_then(|value| raw(&value)))
+}
+
+async fn wrap_value(
+    future: Pin<Box<dyn Future<Output = Result<Value, String>>>>,
+) -> Result<Box<RawValue>, String> {
+    raw(&future.await?)
+}
+
+fn pending_value(future: impl Future<Output = Result<Value, String>> + 'static) -> Dispatch {
+    Dispatch::Pending(Box::pin(wrap_value(Box::pin(future))))
+}
+
+fn pending_raw(future: impl Future<Output = Result<Box<RawValue>, String>> + 'static) -> Dispatch {
+    Dispatch::Pending(Box::pin(future))
+}
+
+fn dispatch_bytes(bytes: &[u8]) -> Dispatch {
+    let envelope = match serde_json::from_slice::<Envelope<'_>>(bytes) {
+        Ok(envelope) => envelope,
+        Err(error) => return Dispatch::Ready(Err(error.to_string())),
+    };
+    let payload = envelope.payload.get();
+    match envelope.op.as_ref() {
+        "configure" => match parse_payload::<ConfigureArgs>(payload) {
+            Ok(args) => {
+                apply_configure(args);
+                ready_null()
+            }
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "init" => match parse_payload::<InitArgs>(payload) {
+            Ok(args) => {
+                if let Some(host) = args.host {
+                    apply_configure(host);
+                }
+                pending_value(init(args.config))
+            }
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "submit" => match parse_payload::<SubmitArgs>(payload) {
+            Ok(args) => pending_raw(async move {
+                let submission = Submission {
+                    request_id: args.request_id,
+                    prompt: submitted_prompt(args.prompt, args.images, args.instruction_revision),
+                    hand: args.hand,
+                    metadata: args.metadata,
+                };
+                let submitted = submit(&args.scope, submission, args.buffered).await?;
+                raw(&submitted)
+            }),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "drive" => match parse_payload::<DriveArgs>(payload) {
+            Ok(args) => pending_value(async move { ready()?.drive(args.next.as_deref()).await }),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "dispose" => match parse_payload::<EmptyArgs>(payload) {
+            Ok(_) => pending_value(dispose()),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "snapshot" => match parse_payload::<SnapshotArgs>(payload) {
+            Ok(args) => pending_value(async move { ready()?.snapshot(args.gates, args.bytes).await }),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "turn" => match parse_payload::<TurnArgs>(payload) {
+            Ok(args) => pending_value(async move {
+                let record = log(&args.scope)
+                    .await?
+                    .turn(&args.request_id)
+                    .await
+                    .map_err(text)?;
+                Ok(json!({"turn": record.as_ref().map(described).transpose()?}))
+            }),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "pending" => match parse_payload::<ScopeArgs>(payload) {
+            Ok(args) => pending_value(async move {
+                let records = log(&args.scope).await?.pending().await.map_err(text)?;
+                Ok(json!({"turns": records.iter().map(described).collect::<Result<Vec<_>, _>>()?}))
+            }),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "page" => match parse_payload::<PageArgs>(payload) {
+            Ok(args) => pending_raw(async move {
+                let log = log(&args.scope).await?;
+                let page = match (args.request_id, args.max_bytes) {
+                    (Some(request_id), Some(bytes)) => {
+                        log.turn_page_bounded(&request_id, args.after, args.limit, bytes)
+                            .await
+                    }
+                    (Some(request_id), None) => {
+                        log.turn_page(&request_id, args.after, args.limit).await
+                    }
+                    (None, Some(bytes)) => log.page_bounded(args.after, args.limit, bytes).await,
+                    (None, None) => log.page(args.after, args.limit).await,
+                }
+                .map_err(text)?;
+                raw(&page)
+            }),
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        op => dispatch_cold(op, payload),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Cold {
+        #[cfg(feature = "full")]
+        Board(board::Request),
+        #[cfg(feature = "full")]
+        HandOpen {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            workspace: Option<String>,
+            #[serde(default)]
+            max_frame_bytes: Option<usize>,
+            #[serde(default)]
+            runtime_id: Option<String>,
+            #[serde(default)]
+            tools: Vec<tools::HostTool>,
+            #[serde(default)]
+            mcp_servers: Vec<mcp::Server>,
+            #[serde(default)]
+            environment: Option<nanocode_code_mode::remote::HandEnvironment>,
+            #[serde(default)]
+            capabilities: Vec<hand::CapabilitySpec>,
+            #[serde(default)]
+            tools_only: bool,
+        },
+        #[cfg(feature = "full")]
+        HandConnect {},
+        #[cfg(feature = "full")]
+        HandFrame {
+            text: String,
+        },
+        #[cfg(feature = "full")]
+        HandClosed {},
+        #[cfg(not(nanocode_gates_only))]
+        MigrateOneLog {
+            #[serde(default)]
+            code_mode: bool,
+            #[serde(default)]
+            merge: bool,
+            #[serde(default)]
+            scope: Option<String>,
+            session_id: String,
+            #[serde(default)]
+            provider: Option<Provider>,
+            #[serde(default)]
+            placement: bool,
+            #[serde(default)]
+            remerge: bool,
+            #[serde(default)]
+            unfinished: bool,
+            #[serde(default)]
+            workspace: Option<String>,
+        },
+        Append {
+            scope: String,
+            events: Vec<Annotation>,
+        },
+        Cancel {
+            scope: String,
+            request_id: String,
+            #[serde(default)]
+            fields: Map<String, Value>,
+        },
+        Interrupted {
+            scope: String,
+            request_id: String,
+            note: String,
+        },
+        Retry {
+            scope: String,
+            request_id: String,
+            error: String,
+            kind: String,
+            retry_at: u64,
+        },
+        Finish {
+            scope: String,
+            request_id: String,
+            status: String,
+            #[serde(default)]
+            fields: Map<String, Value>,
+        },
+        Import {
+            scope: String,
+            turns: Vec<Legacy>,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        Attach {
+            hand: String,
+            connection: String,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        Detach {
+            connection: String,
+        },
+        Settle {},
+        Compact {},
+        Flush {},
+        Preconnect {},
+        Settings {
+            #[serde(default)]
+            thinking: Option<String>,
+            #[serde(default)]
+            service_tier: Option<ServiceTier>,
+            apply: bool,
+        },
+        Steer {
+            request_id: String,
+            prompt: String,
+            #[serde(default)]
+            into: Option<String>,
+            #[serde(default)]
+            instruction_revision: Option<u64>,
+        },
+        Replace {
+            scope: String,
+            request_id: String,
+            edit_id: String,
+            text: String,
+        },
+        MoveQueued {
+            request_id: String,
+            #[serde(default)]
+            into: Option<String>,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        Agents {},
+        #[cfg(not(nanocode_gates_only))]
+        AgentsPage {
+            #[serde(default)]
+            after_agent_id: Option<u64>,
+            limit: std::num::NonZeroUsize,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        SendUserMessage {
+            agent_id: u64,
+            message: String,
+            #[serde(default)]
+            priority: nanocode::subagents::MessagePriority,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        Interrupt {
+            agent_id: u64,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        Close {
+            agent_id: u64,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        SideQuestion {
+            #[serde(default)]
+            agent_id: Option<u64>,
+            question: String,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        SetBudget {
+            agent_id: u64,
+            #[serde(default)]
+            budget_usd: Option<f64>,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        ChildEvents {
+            session_id: String,
+            events: Vec<ChildEvent>,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        ChildSubagent {
+            session_id: String,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        ChildTool {
+            session_id: String,
+            name: String,
+            input: Box<RawValue>,
+            context: ChildToolContext,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        CompletionOrigin {
+            request_id: String,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        Catalog {
+            frame: String,
+            max_frame_bytes: usize,
+            #[serde(default)]
+            definitions: bool,
+        },
+        Admit {
+            request_id: String,
+            recorded: Option<Provider>,
+            requested: Provider,
+        },
+        Models {},
+        #[cfg(not(nanocode_gates_only))]
+        ExportBranch {
+            session_id: String,
+            at: branch::At,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        ExportPage {
+            session_id: String,
+            export: BranchExport,
+            cursor: BranchCursor,
+            max_bytes: usize,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        ImportBranch {
+            session_id: String,
+            export: BranchExport,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        ImportPage {
+            session_id: String,
+            export: BranchExport,
+            page: BranchPage,
+        },
+        #[cfg(not(nanocode_gates_only))]
+        PublishBranch {
+            session_id: String,
+            export: BranchExport,
+        },
+        ImportEvents {
+            scope: String,
+            after: u64,
+            events: Vec<LoggedEvent>,
+        },
+    }
+
+    let wrapped = format!(r#"{{"{op}":{payload}}}"#);
+    let command = match serde_json::from_str::<Cold>(&wrapped) {
+        Ok(command) => command,
+        Err(error) => return Dispatch::Ready(Err(error.to_string())),
+    };
     match command {
         #[cfg(feature = "full")]
-        Command::Board(request) => executed(board::execute(request)),
+        Cold::Board(request) => pending_value(board::execute(request)),
         #[cfg(feature = "full")]
-        Command::HandOpen {
+        Cold::HandOpen {
             name,
             workspace,
             max_frame_bytes,
@@ -4408,7 +4825,7 @@ fn execute(command: Command) -> Executed {
             environment,
             capabilities,
             tools_only,
-        } => executed(async move {
+        } => pending_value(async move {
             hand::open_hand(hand::Opening {
                 tools_only,
                 name,
@@ -4423,13 +4840,13 @@ fn execute(command: Command) -> Executed {
             .await
         }),
         #[cfg(feature = "full")]
-        Command::HandConnect {} => executed(hand::connect()),
+        Cold::HandConnect {} => pending_value(hand::connect()),
         #[cfg(feature = "full")]
-        Command::HandFrame { text } => executed(async move { hand::receive(&text) }),
+        Cold::HandFrame { text } => ready_value(hand::receive(&text)),
         #[cfg(feature = "full")]
-        Command::HandClosed {} => executed(hand::closed()),
+        Cold::HandClosed {} => pending_value(hand::closed()),
         #[cfg(not(nanocode_gates_only))]
-        Command::MigrateOneLog {
+        Cold::MigrateOneLog {
             code_mode,
             merge,
             scope,
@@ -4439,7 +4856,7 @@ fn execute(command: Command) -> Executed {
             remerge,
             unfinished,
             workspace,
-        } => executed(migrate_onelog(
+        } => pending_value(migrate_onelog(
             scope,
             session_id,
             Migrating {
@@ -4452,79 +4869,17 @@ fn execute(command: Command) -> Executed {
                 workspace,
             },
         )),
-        Command::Configure {
-            acknowledges,
-            at_risk,
-            blob_threshold,
-            gate_shard,
-            live,
-            memory_budget,
-            model_boundaries,
-            published,
-            restarts,
-            retain_finished,
-            row_reads,
-            sole_writer,
-            value_limit,
-        } => executed(async move {
-            #[cfg(feature = "agents")]
-            if row_reads {
-                nanocode_sync::install_row_source(Arc::new(bridge::HostRowSource));
-            }
-            #[cfg(not(feature = "agents"))]
-            let _ = row_reads;
-            BLOB_THRESHOLD.set(blob_threshold);
-            gates::configure_acknowledges(acknowledges);
-            gates::configure_at_risk(at_risk);
-            gates::configure_pins(model_boundaries);
-            gates::configure_shard(gate_shard);
-            gates::configure_sole_writer(sole_writer);
-            store::configure_pg(!gate_shard && !sole_writer);
-            events::configure(live.unwrap_or(true), published.unwrap_or(true));
-            MEMORY_BUDGET.set(memory_budget.map(nanocode_sync::Budget::bounded));
-            RESTARTS.set(restarts);
-            RETAIN_FINISHED.set(retain_finished);
-            store::configure_value_limit(value_limit);
-            Ok(Value::Null)
-        }),
-        Command::Init { config } => executed(init(config)),
-        Command::Submit {
-            buffered,
-            scope,
-            request_id,
-            prompt,
-            images,
-            hand,
-            instruction_revision,
-            metadata,
-        } => executed(async move {
-            let submission = Submission {
-                request_id,
-                prompt: submitted_prompt(prompt, images, instruction_revision),
-                hand,
-                metadata: serde_json::value::to_raw_value(&metadata).map_err(text)?,
-            };
-            submit(&scope, submission, buffered).await
-        }),
-        Command::Append { scope, events } => executed(async move { append(&scope, events).await }),
-        Command::Turn { scope, request_id } => executed(async move {
-            let record = log(&scope).await?.turn(&request_id).await.map_err(text)?;
-            Ok(json!({"turn": record.as_ref().map(described).transpose()?}))
-        }),
-        Command::Pending { scope } => executed(async move {
-            let records = log(&scope).await?.pending().await.map_err(text)?;
-            Ok(json!({"turns": records.iter().map(described).collect::<Result<Vec<_>, _>>()?}))
-        }),
-        Command::Cancel {
+        Cold::Append { scope, events } => pending_value(async move { append(&scope, events).await }),
+        Cold::Cancel {
             scope,
             request_id,
             fields,
-        } => executed(async move { cancel(&scope, &request_id, &fields).await }),
-        Command::Interrupted {
+        } => pending_value(async move { cancel(&scope, &request_id, &fields).await }),
+        Cold::Interrupted {
             scope,
             request_id,
             note,
-        } => executed(async move {
+        } => pending_value(async move {
             log(&scope)
                 .await?
                 .interrupted(&request_id, &note)
@@ -4532,65 +4887,45 @@ fn execute(command: Command) -> Executed {
                 .map_err(text)?;
             Ok(Value::Null)
         }),
-        Command::Retry {
+        Cold::Retry {
             scope,
             request_id,
             error,
             kind,
             retry_at,
-        } => executed(async move { retry(&scope, &request_id, &error, &kind, retry_at).await }),
-        Command::Finish {
+        } => pending_value(async move { retry(&scope, &request_id, &error, &kind, retry_at).await }),
+        Cold::Finish {
             scope,
             request_id,
             status,
             fields,
-        } => executed(async move { finish(&scope, &request_id, &status, &fields).await }),
-        Command::Page {
-            scope,
-            after,
-            limit,
-            request_id,
-            max_bytes,
-        } => executed(async move {
-            let log = log(&scope).await?;
-            match (request_id, max_bytes) {
-                (Some(request_id), Some(bytes)) => {
-                    log.turn_page_bounded(&request_id, after, limit, bytes)
-                        .await
-                }
-                (Some(request_id), None) => log.turn_page(&request_id, after, limit).await,
-                (None, Some(bytes)) => log.page_bounded(after, limit, bytes).await,
-                (None, None) => log.page(after, limit).await,
-            }
-            .map_err(text)
-        }),
-        Command::Import { scope, turns } => executed(async move { import(&scope, turns).await }),
-        Command::Drive { next } => executed(async move { ready()?.drive(next.as_deref()).await }),
-        Command::Attach { hand, connection } => {
-            executed(async move { ready()?.attach(hand, connection).await })
+        } => pending_value(async move { finish(&scope, &request_id, &status, &fields).await }),
+        Cold::Import { scope, turns } => pending_value(async move { import(&scope, turns).await }),
+        #[cfg(not(nanocode_gates_only))]
+        Cold::Attach { hand, connection } => {
+            pending_value(async move { ready()?.attach(hand, connection).await })
         }
-        Command::Detach { connection } => executed(async move {
-            Ok(match current() {
-                Some(session) => session.detach(&connection),
-                None => Value::Null,
-            })
+        #[cfg(not(nanocode_gates_only))]
+        Cold::Detach { connection } => ready_value(Ok(match current() {
+            Some(session) => session.detach(&connection),
+            None => Value::Null,
+        })),
+        Cold::Settle {} => pending_raw(async move {
+            let settled = ready()?.inbox.settle().await.map_err(text)?;
+            raw(&settled)
         }),
-        Command::Settle {} => executed(async move { ready()?.inbox.settle().await.map_err(text) }),
-        Command::Compact {} => executed(async move { ready()?.compact().await }),
-        Command::Snapshot { gates, bytes } => {
-            executed(async move { ready()?.snapshot(gates, bytes).await })
-        }
-        Command::Flush {} => executed(async move { Ok(Value::Null) }),
-        Command::Models {} => executed(async move { Ok(models()) }),
-        Command::Preconnect {} => executed(async move {
+        Cold::Compact {} => pending_value(async move { ready()?.compact().await }),
+        Cold::Flush {} => ready_null(),
+        Cold::Models {} => ready_value(Ok(models())),
+        Cold::Preconnect {} => pending_value(async move {
             ready()?.inbox.agent().preconnect().await.map_err(text)?;
             Ok(Value::Null)
         }),
-        Command::Settings {
+        Cold::Settings {
             thinking,
             service_tier,
             apply,
-        } => executed(async move {
+        } => pending_value(async move {
             let thinking = thinking
                 .map(|thinking| thinking.parse::<Thinking>())
                 .transpose()
@@ -4616,12 +4951,12 @@ fn execute(command: Command) -> Executed {
             }
             Ok(Value::Null)
         }),
-        Command::Steer {
+        Cold::Steer {
             request_id,
             prompt,
             into,
             instruction_revision,
-        } => executed(async move {
+        } => pending_value(async move {
             let prompt = Prompt::from(prompt);
             let prompt = match instruction_revision {
                 Some(revision) => prompt.with_instruction_revision(revision),
@@ -4635,19 +4970,20 @@ fn execute(command: Command) -> Executed {
             Ok(Value::Bool(steered))
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::Agents {} => executed(async move {
+        Cold::Agents {} => pending_raw(async move {
             let session = ready()?;
-            session
+            let agents = session
                 .subagents()?
                 .agents(session.inbox.session_id())
                 .await
-                .map_err(text)
+                .map_err(text)?;
+            raw(&agents)
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::AgentsPage {
+        Cold::AgentsPage {
             after_agent_id,
             limit,
-        } => executed(async move {
+        } => pending_value(async move {
             let session = ready()?;
             let (agents, next) = session
                 .subagents()?
@@ -4661,13 +4997,13 @@ fn execute(command: Command) -> Executed {
             Ok(json!({"agents": agents, "next_after_agent_id": next}))
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::SendUserMessage {
+        Cold::SendUserMessage {
             agent_id,
             message,
             priority,
-        } => executed(async move {
+        } => pending_raw(async move {
             let session = ready()?;
-            session
+            let sent = session
                 .subagents()?
                 .send_user_message(
                     session.inbox.session_id(),
@@ -4676,28 +5012,31 @@ fn execute(command: Command) -> Executed {
                     message,
                 )
                 .await
-                .map_err(text)
+                .map_err(text)?;
+            raw(&sent)
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::Interrupt { agent_id } => executed(async move {
+        Cold::Interrupt { agent_id } => pending_raw(async move {
             let session = ready()?;
-            session
+            let interrupted = session
                 .subagents()?
                 .interrupt(session.inbox.session_id(), AgentId::new(agent_id))
                 .await
-                .map_err(text)
+                .map_err(text)?;
+            raw(&interrupted)
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::Close { agent_id } => executed(async move {
+        Cold::Close { agent_id } => pending_raw(async move {
             let session = ready()?;
-            session
+            let closed = session
                 .subagents()?
                 .close(session.inbox.session_id(), AgentId::new(agent_id))
                 .await
-                .map_err(text)
+                .map_err(text)?;
+            raw(&closed)
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::SideQuestion { agent_id, question } => executed(async move {
+        Cold::SideQuestion { agent_id, question } => pending_value(async move {
             let session = ready()?;
             let answer = match agent_id {
                 Some(agent_id) => session
@@ -4715,10 +5054,10 @@ fn execute(command: Command) -> Executed {
             Ok(json!({"text": answer.text(), "usage": answer.usage()}))
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::SetBudget {
+        Cold::SetBudget {
             agent_id,
             budget_usd,
-        } => executed(async move {
+        } => pending_value(async move {
             let budget = match budget_usd {
                 Some(usd) if !usd.is_finite() || usd <= 0.0 => {
                     return Err("budget_usd must be a positive number of USD or null".into());
@@ -4739,7 +5078,7 @@ fn execute(command: Command) -> Executed {
             serde_json::to_value(summary).map_err(text)
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::ChildEvents { session_id, events } => executed(async move {
+        Cold::ChildEvents { session_id, events } => pending_value(async move {
             let remote = ready()?.remote_children()?;
             let published = events
                 .into_iter()
@@ -4748,17 +5087,17 @@ fn execute(command: Command) -> Executed {
             Ok(json!(published))
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::ChildSubagent { session_id } => executed(async move {
+        Cold::ChildSubagent { session_id } => pending_value(async move {
             ready()?;
             Ok(subagent(&session_id).await.unwrap_or(Value::Null))
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::ChildTool {
+        Cold::ChildTool {
             session_id,
             name,
             input,
             context,
-        } => executed(async move {
+        } => pending_value(async move {
             let remote = ready()?.remote_children()?;
             let output = remote
                 .call_tool(
@@ -4778,20 +5117,23 @@ fn execute(command: Command) -> Executed {
             serde_json::to_value(output.into_wire().map_err(text)?).map_err(text)
         }),
         #[cfg(not(nanocode_gates_only))]
-        Command::CompletionOrigin { request_id } => executed(async move {
+        Cold::CompletionOrigin { request_id } => pending_value(async move {
             let origin = match &ready()?.subagents {
                 Some(subagents) => subagents.completion_origin(&request_id).await,
                 None => None,
             };
             Ok(json!(origin.as_deref()))
         }),
-        Command::Replace {
+        Cold::Replace {
             scope,
             request_id,
             edit_id,
             text: edited,
-        } => executed(async move { replace(&scope, &request_id, &edit_id, &edited).await }),
-        Command::MoveQueued { request_id, into } => executed(async move {
+        } => pending_raw(async move {
+            let replaced = replace(&scope, &request_id, &edit_id, &edited).await?;
+            raw(&replaced)
+        }),
+        Cold::MoveQueued { request_id, into } => pending_value(async move {
             let moved = ready()?
                 .inbox
                 .move_queued(&request_id, into.as_deref())
@@ -4805,62 +5147,65 @@ fn execute(command: Command) -> Executed {
                 MovedQueued::Unknown => "unknown",
             }}))
         }),
-        Command::Dispose {} => executed(dispose()),
-        Command::Catalog {
+        #[cfg(not(nanocode_gates_only))]
+        Cold::Catalog {
             frame,
             max_frame_bytes,
             definitions,
-        } => executed(async move { remote::catalog(&frame, max_frame_bytes, definitions) }),
-        Command::Admit {
+        } => ready_value(remote::catalog(&frame, max_frame_bytes, definitions)),
+        Cold::Admit {
             request_id,
             recorded,
             requested,
-        } => executed(async move {
-            Ok(
-                match nanocode::admit_prompt(
-                    recorded.map(|provider| provider.model().family()).as_ref(),
-                    &requested.model().family(),
-                    &request_id,
-                ) {
-                    Ok(()) => Value::Null,
-                    Err(PromptRejection::ReservedRequestId(_)) => {
-                        json!({"rejected": "reserved_request_id"})
-                    }
-                    Err(PromptRejection::HarnessChanged { .. }) => {
-                        json!({"rejected": "provider_changed"})
-                    }
-                },
-            )
-        }),
-        Command::ExportBranch { session_id, at } => {
-            executed(async move { branch::export(&session_id, at).await })
+        } => ready_value(Ok(
+            match nanocode::admit_prompt(
+                recorded.map(|provider| provider.model().family()).as_ref(),
+                &requested.model().family(),
+                &request_id,
+            ) {
+                Ok(()) => Value::Null,
+                Err(PromptRejection::ReservedRequestId(_)) => {
+                    json!({"rejected": "reserved_request_id"})
+                }
+                Err(PromptRejection::HarnessChanged { .. }) => {
+                    json!({"rejected": "provider_changed"})
+                }
+            },
+        )),
+        #[cfg(not(nanocode_gates_only))]
+        Cold::ExportBranch { session_id, at } => {
+            pending_raw(async move { raw(&branch::export(&session_id, at).await?) })
         }
-        Command::ExportPage {
+        #[cfg(not(nanocode_gates_only))]
+        Cold::ExportPage {
             session_id,
             export,
             cursor,
             max_bytes,
-        } => executed(async move { branch::page(&session_id, &export, cursor, max_bytes).await }),
-        Command::ImportBranch { session_id, export } => executed(async move {
+        } => pending_raw(async move { raw(&branch::page(&session_id, &export, cursor, max_bytes).await?) }),
+        #[cfg(not(nanocode_gates_only))]
+        Cold::ImportBranch { session_id, export } => pending_value(async move {
             let next = branch::import(&session_id, export, None).await?;
             Ok(json!({"next": next}))
         }),
-        Command::ImportPage {
+        #[cfg(not(nanocode_gates_only))]
+        Cold::ImportPage {
             session_id,
             export,
             page,
-        } => executed(async move {
+        } => pending_value(async move {
             let next = branch::import(&session_id, export, Some(&page)).await?;
             Ok(json!({"next": next}))
         }),
-        Command::PublishBranch { session_id, export } => {
-            executed(async move { branch::publish(&session_id, &export).await })
+        #[cfg(not(nanocode_gates_only))]
+        Cold::PublishBranch { session_id, export } => {
+            pending_raw(async move { raw(&branch::publish(&session_id, &export).await?) })
         }
-        Command::ImportEvents {
+        Cold::ImportEvents {
             scope,
             after,
             events,
-        } => executed(async move {
+        } => pending_value(async move {
             log(&scope)
                 .await?
                 .import_events(after, &events)
@@ -4878,23 +5223,29 @@ enum Reply {
     Error(String),
 }
 
+fn respond_result(id: u32, result: Result<Box<RawValue>, String>) {
+    bridge::respond(
+        id,
+        &match result {
+            Ok(value) => Reply::Ok(value),
+            Err(error) => Reply::Error(error),
+        },
+    );
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn command(id: u32, pointer: *mut u8, length: usize) {
     let bytes = unsafe { bridge::take_bytes(pointer, length) };
     bridge::install();
-    bridge::spawn(async move {
-        let result = match serde_json::from_slice::<Command>(&bytes) {
-            Ok(command) => execute(command).await,
-            Err(error) => Err(error.to_string()),
-        };
-        bridge::respond(
-            id,
-            &match result {
-                Ok(value) => Reply::Ok(value),
-                Err(error) => Reply::Error(error),
-            },
-        );
-    });
+    match dispatch_bytes(&bytes) {
+        Dispatch::Ready(result) => respond_result(id, result),
+        Dispatch::Pending(future) => {
+            bridge::spawn(async move {
+                let result = future.await;
+                respond_result(id, result);
+            });
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

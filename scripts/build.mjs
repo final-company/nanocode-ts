@@ -16,7 +16,7 @@ const sysroot = spawnSync("rustc", ["--print", "sysroot"], { encoding: "utf8" })
 const remap = [[resolve("."), "/nanocode-ts"], [resolve("../nanocodex"), "/nanocodex"], [process.env.CARGO_HOME || join(homedir(), ".cargo"), "/cargo"], [sysroot, "/rust"]]
   .filter(([from]) => from)
   .map(([from, to]) => "--remap-path-prefix=" + from + "=" + to);
-const rustflags = (...flags) => [process.env.RUSTFLAGS, ...remap, ...flags].filter(Boolean).join(" ");
+const rustflags = (...flags) => [process.env.RUSTFLAGS, ...remap, "-C target-feature=+simd128", "-C link-arg=--merge-data-segments", ...flags].filter(Boolean).join(" ");
 const rust = fields("src/wasm.rs", "struct Configuration {", /^\s+(\w+):/gm);
 const typescript = fields("src/Contracts.ts", "export type AgentConfiguration = {", /^\s+(\w+)\??:/gm);
 for (const field of ["runtime_id", "started_ms", "code_mode"]) typescript.add(field);
@@ -88,7 +88,7 @@ if (!binaryen) {
 const wasmFeatures = ["--enable-bulk-memory", "--enable-bulk-memory-opt", "--enable-exception-handling", "--enable-multivalue", "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-reference-types", "--enable-sign-ext", "--enable-simd"];
 const oneCallerInlineMaxSize = 100;
 const gatesStackBytes = 524288;
-function optimize(input, output, flags = ["-O1"]) {
+function optimize(input, output, flags = ["-Oz", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory"]) {
   const result = spawnSync(join(binaryen, "bin", "wasm-opt"), [...flags, ...wasmFeatures, input, "-o", output], { stdio: "inherit" });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
@@ -125,13 +125,13 @@ const fileDigest = (path) => createHash("sha256").update(readFileSync(path)).dig
 let built = false;
 if (previousBuild?.inputs !== fingerprint || !existsSync(artifact) || previousBuild.artifact !== fileDigest(artifact)) {
   fetchCrates(".");
-  const result = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "wasm"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("-C link-arg=-zstack-size=" + gatesStackBytes) } });
+  const result = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "wasm"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("-C link-arg=-zstack-size=" + gatesStackBytes) } });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
   built = true;
 }
 if (built || !existsSync(optimized) || previousBuild?.optimized !== fileDigest(optimized)) {
-  optimize(artifact, optimized, ["-O3", "--one-caller-inline-max-function-size=" + oneCallerInlineMaxSize, "-Oz"]);
+  optimize(artifact, optimized, ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
   mkdirSync("output", { recursive: true });
   writeFileSync("output/wasm-build-fingerprint", JSON.stringify({ inputs: fingerprint, artifact: fileDigest(artifact), optimized: fileDigest(optimized) }));
 }
@@ -144,16 +144,16 @@ if (!previous?.equals(bytes)) writeFileSync("dist/nanocode_wasm.wasm", bytes);
 const gates = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "gates", "--no-default-features", "--features", "agents", "--target-dir", "target/gates"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_only", "--cfg nanocode_gates_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
 if (gates.error) throw gates.error;
 if (gates.status !== 0) process.exit(gates.status ?? 1);
-optimize("target/gates/wasm32-unknown-unknown/gates/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/gates/nanocode_wasm_gates.opt.wasm", ["-Oz"]);
+optimize("target/gates/wasm32-unknown-unknown/gates/nanocode_wasm.wasm", "target/gates/wasm32-unknown-unknown/gates/nanocode_wasm_gates.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
 const gatesBytes = readFileSync("target/gates/wasm32-unknown-unknown/gates/nanocode_wasm_gates.opt.wasm");
 let previousGates;
 try { previousGates = readFileSync("dist/nanocode_wasm_gates.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousGates?.equals(gatesBytes)) writeFileSync("dist/nanocode_wasm_gates.wasm", gatesBytes);
 
-const board = spawnSync("cargo", ["build", "--locked", "--offline", "--lib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
+const board = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
 if (board.error) throw board.error;
 if (board.status !== 0) process.exit(board.status ?? 1);
-optimize("target/board/wasm32-unknown-unknown/board/nanocode_wasm.wasm", "target/board/wasm32-unknown-unknown/board/nanocode_board.opt.wasm", ["-Oz"]);
+optimize("target/board/wasm32-unknown-unknown/board/nanocode_wasm.wasm", "target/board/wasm32-unknown-unknown/board/nanocode_board.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
 const boardBytes = readFileSync("target/board/wasm32-unknown-unknown/board/nanocode_board.opt.wasm");
 let previousBoard;
 try { previousBoard = readFileSync("dist/nanocode_board.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }

@@ -1,15 +1,15 @@
 use std::cell::Cell;
 
-use nanocode_code_mode::remote::CodeModeExecutors;
 use nanocode::session_host::{InboxHost, LoggedEvent};
 use nanocode_code_mode::embedded::HostFuture;
+#[cfg(not(nanocode_gates_only))]
+use nanocode_code_mode::remote::CodeModeExecutors;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::{
-    bridge::{call_with, monotonic_ms, notify_with},
-    remote,
-};
+use super::bridge::{call_with, monotonic_ms, notify_with};
+#[cfg(not(nanocode_gates_only))]
+use super::remote;
 
 thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(true) };
@@ -36,11 +36,13 @@ pub fn configure(live: bool, published: bool) {
 pub struct WorkerInbox {
     runtime_id: String,
     started_ms: f64,
+    #[cfg(not(nanocode_gates_only))]
     executors: CodeModeExecutors,
     live_deltas: bool,
 }
 
 impl WorkerInbox {
+    #[cfg(not(nanocode_gates_only))]
     pub const fn new(
         runtime_id: String,
         started_ms: f64,
@@ -51,6 +53,15 @@ impl WorkerInbox {
             runtime_id,
             started_ms,
             executors,
+            live_deltas,
+        }
+    }
+
+    #[cfg(nanocode_gates_only)]
+    pub const fn new(runtime_id: String, started_ms: f64, live_deltas: bool) -> Self {
+        Self {
+            runtime_id,
+            started_ms,
             live_deltas,
         }
     }
@@ -124,12 +135,22 @@ impl InboxHost for WorkerInbox {
         })
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn place(&self, session_id: &str, hand: Option<&str>) {
         self.executors.select_prompt_hand(session_id, hand);
         self.executors.await_replacement(false);
     }
 
+    #[cfg(nanocode_gates_only)]
+    fn place(&self, _session_id: &str, _hand: Option<&str>) {}
+
+    #[cfg(not(nanocode_gates_only))]
     fn idle(&self) -> bool {
         !remote::busy()
+    }
+
+    #[cfg(nanocode_gates_only)]
+    fn idle(&self) -> bool {
+        true
     }
 }

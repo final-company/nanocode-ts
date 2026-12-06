@@ -48,22 +48,22 @@ incremental = true
 
 [profile.wasm]
 inherits = "release"
-opt-level = "s"
-lto = "off"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
 [profile.board]
 inherits = "wasm"
-lto = "fat"
 
 [profile.gates]
 inherits = "wasm"
-opt-level = "z"
-lto = "fat"
 
-[profile.gates.package.nanocode-zstd]
+[profile.gates.package.blake3]
+opt-level = 3
+
+[profile.gates.package.memchr]
 opt-level = 3
 
 [profile.gates.package.nanocode-gatelog]
@@ -72,16 +72,19 @@ opt-level = 3
 [profile.gates.package.nanocode-gates]
 opt-level = "s"
 
+[profile.gates.package.nanocode-zstd]
+opt-level = 3
+
 [profile.gates.package.serde_json]
 opt-level = "s"
 
-[profile.gates.package.memchr]
-opt-level = 3
-
-[profile.wasm.package.nanocode-zstd]
+[profile.wasm.package.blake3]
 opt-level = 3
 
 [profile.wasm.package.djs-core]
+opt-level = 3
+
+[profile.wasm.package.memchr]
 opt-level = 3
 
 [profile.wasm.package.nanocode-compression]
@@ -89,6 +92,18 @@ opt-level = 3
 
 [profile.wasm.package.nanocode-digest]
 opt-level = 3
+
+[profile.wasm.package.nanocode-gatelog]
+opt-level = 3
+
+[profile.wasm.package.nanocode-gates]
+opt-level = "s"
+
+[profile.wasm.package.nanocode-zstd]
+opt-level = 3
+
+[profile.wasm.package.serde_json]
+opt-level = "s"
 
 [patch.crates-io]
 serde = { path = "../nanocodex/crates/patches/serde" }

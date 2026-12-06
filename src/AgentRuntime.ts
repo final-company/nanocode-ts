@@ -396,6 +396,21 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
 
 const snapshots = new WeakMap<WebAssembly.Module, Map<bigint, Uint8Array>>()
 
+const sharedEncoder = new TextEncoder()
+
+const sharedDecoder = new TextDecoder()
+
+function instantiateModule(
+  module: WebAssembly.Module,
+  imports: WebAssembly.Imports,
+): WebAssembly.Instance | Promise<WebAssembly.Instance> {
+  try {
+    return new WebAssembly.Instance(module, imports)
+  } catch {
+    return WebAssembly.instantiate(module, imports)
+  }
+}
+
 export async function localEngine(
   module: WebAssembly.Module,
   host: Contracts.EngineHost,
@@ -459,7 +474,7 @@ export async function localEngine(
     cancel: (id: number) => host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
-      calendarDate(new TextDecoder().decode(bytes(pointer, length))),
+      calendarDate(sharedDecoder.decode(bytes(pointer, length))),
     random: (pointer: number, length: number) => {
       crypto.getRandomValues(bytes(pointer, length))
     },
@@ -483,7 +498,7 @@ export async function localEngine(
       bytes(pointer, reply.byteLength).set(reply)
     },
   }
-  const instance = await WebAssembly.instantiate(module, { host: imports, resume })
+  const instance = await instantiateModule(module, { host: imports, resume })
   const wasm = instance.exports as unknown as Exports
   exports = wasm
   return {
@@ -2120,18 +2135,21 @@ async function create(
         state.speculative = undefined
         state.warming = undefined
         await internal.instantiate()
-        await configure(internal, sql, { ...hostOptions, resume: true })
-        await internal.init(state.lastInit)
+        state.warming = Promise.resolve()
+        await internal.init(state.lastInit, configureFields(sql, { ...hostOptions, resume: true }))
         state.recycleFloor = Math.max(threshold, state.engine.memoryBytes + 4 * 1024 * 1024)
       } finally {
         state.recycling = false
       }
     },
 
-    async init(config: Record<string, unknown>): Promise<void> {
+    async init(config: Record<string, unknown>, host?: object): Promise<void> {
       try {
         const started = performance.now()
-        const opened = (await internal.send('init', { config })) as {
+        const opened = (await internal.send(
+          'init',
+          host ? { config, host } : { config },
+        )) as {
           attached_hands?: string[]
           mcp_unavailable?: string[]
           rejected?: { error: string; kind: string }
@@ -2732,6 +2750,11 @@ async function create(
         }
         return
       }
+      if (state.warming === undefined && (!soleWriter(sql) || hostOptions.log_migrated === true)) {
+        state.warming = Promise.resolve()
+        await internal.init(init, configureFields(sql, hostOptions))
+        return
+      }
       await internal.warm({
         code_mode: init.code_mode ?? !init.remote,
         scope: config.scope,
@@ -3212,12 +3235,8 @@ async function create(
   return self
 }
 
-async function configure(
-  internal: { send(op: string, fields: object): Promise<unknown> },
-  sql: Contracts.SqlHost,
-  options: Contracts.HostOptions,
-) {
-  await internal.send('configure', {
+function configureFields(sql: Contracts.SqlHost, options: Contracts.HostOptions) {
+  return {
     acknowledges: options.log_acknowledge_started === true,
     at_risk: options.log_at_risk,
     blob_threshold: options.blobs
@@ -3233,7 +3252,15 @@ async function configure(
     row_reads: soleWriter(sql) && sql.sync_reads === true && options.engine === undefined,
     sole_writer: soleWriter(sql),
     value_limit: sql.value_limit,
-  })
+  }
+}
+
+async function configure(
+  internal: { send(op: string, fields: object): Promise<unknown> },
+  sql: Contracts.SqlHost,
+  options: Contracts.HostOptions,
+) {
+  await internal.send('configure', configureFields(sql, options))
 }
 
 export async function instantiate(
@@ -3546,7 +3573,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     new Uint8Array(wasm.memory.buffer, pointer, length)
 
   function setObject(id: string) {
-    const encoded = new TextEncoder().encode(id)
+    const encoded = sharedEncoder.encode(id)
     const pointer = wasm.allocate(encoded.byteLength)
     new Uint8Array(wasm.memory.buffer, pointer, encoded.byteLength).set(encoded)
     wasm.activate(pointer, encoded.byteLength)
@@ -3589,7 +3616,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     cancel: (id: number) => active.host.cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
-      calendarDate(new TextDecoder().decode(bytes(pointer, length))),
+      calendarDate(sharedDecoder.decode(bytes(pointer, length))),
     random: (pointer: number, length: number) => {
       crypto.getRandomValues(bytes(pointer, length))
     },
@@ -3615,7 +3642,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     },
   }
 
-  const instance = WebAssembly.instantiate(module, { host: imports, resume: resumeImports })
+  const instance = instantiateModule(module, { host: imports, resume: resumeImports })
   let wasm: Exports
 
   return async (

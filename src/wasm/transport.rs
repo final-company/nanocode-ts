@@ -154,6 +154,7 @@ impl Sender for WorkerTransport {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
         Box::pin(async move {
             if self.0.is_some() {
+                #[cfg(not(nanocode_gates_only))]
                 super::remote::settle().await.map_err(layer_error)?;
             }
             let Request {
@@ -268,6 +269,7 @@ struct Socket {
 impl HostConnection for Socket {
     fn send<'a>(&'a self, message: &'a str) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
+            #[cfg(not(nanocode_gates_only))]
             super::remote::settle().await.map_err(host_error)?;
             let origin = origin::current();
             let subagent = subagent().await;
