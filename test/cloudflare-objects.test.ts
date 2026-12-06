@@ -372,7 +372,13 @@ describe('A Claude session on Durable Object SQLite', () => {
   test('Every one of 1000 turns reads back across compactions and a restart, and a repost does not rerun it', async () => {
     const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-archived-'))
     const file = await configureCompact(dir)
-    type Ran = { bodies: string[][]; compacted: unknown[]; reads: string[][]; reposts: string[] }
+    type Ran = {
+      bodies: string[][]
+      compacted: unknown[]
+      gates: number
+      reads: string[][]
+      reposts: string[]
+    }
     const run = async (worker: Running, steps: unknown[]) => {
       const response = await fetch(worker.base, { body: JSON.stringify(steps), method: 'POST' })
       const text = await response.text()
@@ -398,6 +404,7 @@ describe('A Claude session on Durable Object SQLite', () => {
         { compacted: true },
       ])
       Assert.deepEqual(unread(first.reads[0]!), [], 'every turn reads back before the restart')
+      Assert.equal(first.gates, 251, 'only the last compaction gate and the gates after it stay')
       await stop(worker)
       worker = await launch(dir, file)
       const resumed = await run(worker, [
@@ -414,6 +421,7 @@ describe('A Claude session on Durable Object SQLite', () => {
       Assert.deepEqual(resumed.bodies[1], [], 'a repost of t-1 sends no model request')
       Assert.deepEqual(resumed.bodies[2], [], 'a repost of t-500 sends no model request')
       Assert.deepEqual(resumed.reads[1], ['completed', 'completed'])
+      Assert.equal(resumed.gates, 251, 'a repost writes no gate')
     } finally {
       await stop(worker)
       Fs.rmSync(dir, { force: true, recursive: true })

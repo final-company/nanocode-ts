@@ -90,6 +90,7 @@ export class CompactSession extends DurableObject {
     bodies: string[][]
     reads: string[][]
     reposts: string[]
+    gates: number
   }> {
     const bodies: string[][] = []
     const compacted: unknown[] = []
@@ -186,7 +187,8 @@ export class CompactSession extends DurableObject {
     } finally {
       await runtime.dispose()
     }
-    return { bodies, compacted, reads, reposts }
+    const gates = Number(this.ctx.storage.sql.exec('SELECT count(*) AS n FROM mws_gate').one().n)
+    return { bodies, compacted, gates, reads, reposts }
   }
 }
 
