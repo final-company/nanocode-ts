@@ -143,7 +143,8 @@ export function config<E extends App.Env>(
     model,
     ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
     ...limits,
-    ...(descriptor.provider === 'claude' && descriptor.max_output_tokens !== undefined
+    ...((descriptor.provider === 'claude' || descriptor.provider === 'pi') &&
+    descriptor.max_output_tokens !== undefined
       ? { max_tokens: descriptor.max_output_tokens }
       : {}),
     ...(descriptor.context_window === undefined
@@ -159,7 +160,7 @@ export function config<E extends App.Env>(
             ? 'https://daily-cloudcode-pa.googleapis.com'
             : 'https://generativelanguage.googleapis.com'
           : descriptor.provider === 'pi'
-            ? !model || /^(claude|opus|sonnet|haiku|fable)/i.test(model)
+            ? !model || /^(claude|opus|sonnet|haiku|fable|mythos)/i.test(model)
               ? `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`
               : codexEndpoint
             : `https://api.anthropic.com/v1/messages${descriptor.subscription ? '?beta=true' : ''}`,

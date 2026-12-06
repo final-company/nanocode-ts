@@ -168,7 +168,23 @@ impl ShellExecutor for HostShell {
             match run(&command.script, &cwd, None).await {
                 Ok(ran) => {
                     let mut output = ran.stdout;
-                    output.push_str(&ran.stderr);
+                    if !ran.stderr.is_empty() {
+                        if !output.is_empty() && !output.ends_with('
+') {
+                            output.push('
+');
+                        }
+                        output.push_str(&ran.stderr);
+                    }
+                    if ran.truncated {
+                        if !output.is_empty() && !output.ends_with('
+') {
+                            output.push('
+');
+                        }
+                        output.push_str("[output truncated by workspace shell]
+");
+                    }
                     let original = output.len().saturating_add(3) / 4;
                     let (output, _) = redact_and_limit(
                         output,

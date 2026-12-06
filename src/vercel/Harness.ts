@@ -564,6 +564,9 @@ export function create(options: create.Options = {}): create.ReturnType {
               model: session.model,
               thinking: session.thinking,
               max_tokens: session.max_tokens,
+              ...(session.provider === 'codex' && session.max_tokens !== undefined
+                ? { codex_options: { max_output_tokens: session.max_tokens } }
+                : {}),
               service_tier: session.service_tier,
               subagents: options.subagents,
               ...(session.gates && options.gateLog?.durableSubagents
@@ -588,8 +591,12 @@ export function create(options: create.Options = {}): create.ReturnType {
               stream_tool_input: true,
               ...(executor ? { hands: true } : {}),
               tools: definitions,
+              ...(session.web_search === false ? { web_search: false } : {}),
               ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
               ...(shell ? { workspace: shell.cwd } : {}),
+              ...((session.provider === 'codex' || session.provider === 'claude') && shell
+                ? { environment: { cwd: shell.cwd } }
+                : {}),
             },
             {
               ...(shell ? { workspace: shell.workspace() } : {}),

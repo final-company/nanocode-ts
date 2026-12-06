@@ -890,6 +890,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       thinking: start.spec.thinking,
       ...(root.claude_orchestration ? { claude_orchestration: root.claude_orchestration } : {}),
       ...(root.codex_orchestration ? { codex_orchestration: root.codex_orchestration } : {}),
+      ...(root.max_output_tokens === undefined
+        ? {}
+        : { max_output_tokens: root.max_output_tokens }),
+      ...(root.web_search === false ? { web_search: false } : {}),
       ...(root.payer ? { payer: root.payer } : {}),
     }
     const acquired = await acquireSession({
