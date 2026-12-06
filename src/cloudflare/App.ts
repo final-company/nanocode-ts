@@ -305,7 +305,8 @@ function advertisedNameOf(catalog: string | undefined): string | undefined {
 }
 
 function requestedYield(operation: unknown): number {
-  const value = (operation as { yield_time_ms?: unknown } | null)?.yield_time_ms
+  const op = operation as { timeout_ms?: unknown; yield_time_ms?: unknown } | null
+  const value = op?.yield_time_ms ?? op?.timeout_ms
   return typeof value === 'number' && Number.isFinite(value) && value > 0
     ? Math.min(value, 600_000)
     : 0
@@ -489,6 +490,7 @@ export function compose<E extends Env>(
     private leaseActiveAt: number | null = null
     private leaseEpoch = 0
     private leaseHeartbeatAt: number | null = null
+    private recovering = false
     private readonly observesPublished: boolean
     private readonly selfTickets = new Map<string, SelfTicket>()
     private readonly hands = new Map<
@@ -580,14 +582,22 @@ export function compose<E extends Env>(
           }
         }
       }
+      if (this.recovering && this.metadata.get('child_notices') === undefined) {
+        await this.writeAlarm(Date.now() + recoveryDelayMs)
+        return
+      }
       this.leaseHeartbeatAt = null
       this.leaseActiveAt = null
       await this.recover()
     }
 
-    async armRecoveryAlarm(request: { delay_ms: number }): Promise<void> {
+    async armRecoveryAlarm(request: { delay_ms: number; handoff?: boolean }): Promise<void> {
       if (this.deleted) return
       this.counts.rpcs++
+      if (request.handoff) {
+        this.leaseHeartbeatAt = null
+        this.leaseActiveAt = null
+      }
       await this.writeAlarm(Date.now() + request.delay_ms)
     }
 
@@ -625,6 +635,7 @@ export function compose<E extends Env>(
     private async dispatchSelf(
       route: 'recover' | 'watch-rpc',
       entry: Omit<SelfTicket, 'expires_at'>,
+      signal?: AbortSignal,
     ): Promise<Response> {
       if (!this.env.SELF) {
         throw new Error(
@@ -650,6 +661,7 @@ export function compose<E extends Env>(
               'x-nanocode-self-ticket': ticket,
             },
             method: 'POST',
+            ...(signal ? { signal } : {}),
           }),
         )
         if (!response.ok) this.selfTickets.delete(ticket)
@@ -692,24 +704,62 @@ export function compose<E extends Env>(
         return
       }
       // Arm a safety recovery alarm before dispatching to the stateless Worker so that if the
-      // Worker dies after returning 202 before acquiring a lease, the DO still retries recovery.
+      // Worker isolate dies mid-stream, the DO still retries recovery. Keep the HTTP stream open
+      // for the recovery slice so Cloudflare Workers never enforces the 30s ctx.waitUntil limit.
       const safetyAlarmAt = Date.now() + recoveryDelayMs
       await this.writeAlarm(safetyAlarmAt)
-      const response = await this.dispatchSelf('recover', {
-        action: 'recover',
-        alarm_at: safetyAlarmAt,
-        call: {
-          account: authority.account_id,
-          descriptor,
-          name: authority.session_name,
-          object: this.ctx.id.toString(),
-          scope: ownerScope,
-        },
-      })
-      const status = response.status
-      await response.body?.cancel()
-      if (status < 200 || status >= 300) {
-        throw new Error('SELF recovery dispatch failed with status ' + status)
+      const recoverHardCapMs = 12 * 60_000
+      const controller = new AbortController()
+      const hardCap = setTimeout(() => controller.abort(), recoverHardCapMs)
+      if (typeof (hardCap as unknown as { unref?: () => void }).unref === 'function') {
+        ;(hardCap as unknown as { unref: () => void }).unref()
+      }
+      this.recovering = true
+      try {
+        const response = await this.dispatchSelf(
+          'recover',
+          {
+            action: 'recover',
+            alarm_at: safetyAlarmAt,
+            call: {
+              account: authority.account_id,
+              descriptor,
+              name: authority.session_name,
+              object: this.ctx.id.toString(),
+              scope: ownerScope,
+            },
+          },
+          controller.signal,
+        )
+        const status = response.status
+        if (status < 200 || status >= 300) {
+          await response.body?.cancel().catch(() => undefined)
+          throw new Error('SELF recovery dispatch failed with status ' + status)
+        }
+        let tail = ''
+        if (response.body) {
+          const reader = response.body.getReader()
+          const decoder = new TextDecoder()
+          try {
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              if (value && value.byteLength > 0) {
+                tail = (tail + decoder.decode(value, { stream: true })).slice(-1024)
+              }
+            }
+            tail = (tail + decoder.decode()).slice(-1024)
+          } finally {
+            reader.releaseLock()
+          }
+        }
+        const completed = tail.includes('"dispatched":true')
+        if (!completed && this.alarmAt === null) {
+          await this.writeAlarm(Date.now() + recoveryDelayMs)
+        }
+      } finally {
+        this.recovering = false
+        clearTimeout(hardCap)
       }
     }
 
@@ -1113,7 +1163,7 @@ export function compose<E extends Env>(
       if (connectedNow !== undefined && runtimeOf(connectedNow.executor.catalog) !== row.runtime)
         return { frame: null, kind: 'recovered' }
       const key = handRequestKey(row.hand, row.runtime, row.id)
-      const deadline = Math.max(row.deadline, Date.now() + remoteTimeoutMs)
+      const deadline = Math.max(row.deadline, Date.now() + Math.min(remoteTimeoutMs, 5_000))
       const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryDelayMs / 2)))
       return new Promise((resolve) => {
         const waiters = this.handReplies.get(key) ?? new Set()
@@ -2305,10 +2355,11 @@ export function compose<E extends Env>(
       }
       if (kind === 'recover') {
         if (claimed.action !== 'recover') return json({ error: 'forbidden' }, 403)
+        const recoverSliceMs = 10 * 60_000
         const work = async (): Promise<'busy' | 'done'> => {
           let state: 'busy' | 'done' = 'done'
           try {
-            state = await runner.resumeSession(env, params)
+            state = await runner.resumeSession(env, params, {}, { maxDurationMs: recoverSliceMs })
             if (state === 'busy') {
               await stub.armRecoveryAlarm({ delay_ms: recoveryDelayMs }).catch(() => undefined)
             } else if (typeof claimed.alarm_at === 'number') {
@@ -2321,12 +2372,46 @@ export function compose<E extends Env>(
           }
           return state
         }
-        if (ctx) {
-          ctx.waitUntil(work())
-          return json({ dispatched: true }, 202)
-        }
-        const state = await work()
-        return json({ dispatched: true, state }, 200)
+        // Keep the Worker request open as an SSE stream for the full recovery slice so Cloudflare
+        // Workers never applies the 30-second post-response ctx.waitUntil wall-clock limit.
+        const encoder = new TextEncoder()
+        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+        const writer = writable.getWriter()
+        const keepaliveMs = Math.max(1_000, Math.min(recoveryDelayMs, 5_000))
+        const streamWork = (async () => {
+          const writeChunk = async (chunk: string) => {
+            try {
+              await writer.write(encoder.encode(chunk))
+            } catch {}
+          }
+          await writeChunk(': start\n\n')
+          const keepalive = setInterval(() => {
+            void writeChunk(': keepalive\n\n')
+          }, keepaliveMs)
+          if (typeof (keepalive as unknown as { unref?: () => void }).unref === 'function') {
+            ;(keepalive as unknown as { unref: () => void }).unref()
+          }
+          try {
+            const state = await work()
+            await writeChunk('data: ' + JSON.stringify({ dispatched: true, state }) + '\n\n')
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            await writeChunk(
+              'data: ' + JSON.stringify({ dispatched: false, error: message }) + '\n\n',
+            )
+          } finally {
+            clearInterval(keepalive)
+            await writer.close().catch(() => undefined)
+          }
+        })()
+        ctx?.waitUntil(streamWork)
+        return new Response(readable, {
+          headers: {
+            'cache-control': 'no-cache',
+            'content-type': 'text/event-stream; charset=utf-8',
+          },
+          status: 200,
+        })
       }
       if (claimed.action === 'turn') {
         return runner.handleTurn(

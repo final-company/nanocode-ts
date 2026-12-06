@@ -551,19 +551,29 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
       0,
       'leaked runtimes in seam1: ' + runtimeRegistry.liveCount,
     )
-    // Zero-WASM-in-DO alarm() recovery via SELF with ctx.waitUntil(202), safety re-arm on
-    // cancelled Worker ctx, forged ticket rejection (403), and strict error when env.SELF is absent.
+    // Zero-WASM-in-DO alarm() recovery via streaming SELF /recover (never relying on 30s
+    // post-response ctx.waitUntil), safety re-arm on truncated Worker stream, forged ticket
+    // rejection (403), and strict error when env.SELF is absent.
     if (seed % 20 === 0) {
       const selfName = 'self-alarm-' + seed
       const selfKey = JSON.stringify(['acct-1', selfName])
       const selfDoMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
-      let selfCtx = createExecutionContext(true)
+      const selfCtx = createExecutionContext(true)
       let selfDispatches = 0
       const selfEnv = baseEnv(
         selfDoMap,
         appA.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
         async (request, env) => {
           selfDispatches++
+          // First dispatch simulates a Worker isolate dying mid-stream before finishing.
+          if (selfDispatches === 1) {
+            return new Response(': start\n\n', {
+              headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+              status: 200,
+            })
+          }
+          // Second dispatch runs with waitUntil disabled, proving recovery completes over the
+          // open streaming HTTP response rather than post-response ctx.waitUntil.
           return appA.fetch(request, env, selfCtx as unknown as ExecutionContext)
         },
         {},
@@ -601,20 +611,18 @@ export async function runSeam1(seed: number): Promise<SeamResult> {
           (selfEnv.SESSIONS as unknown as { idFromName(n: string): unknown }).idFromName(selfKey),
         )
 
-        // First alarm dispatches to SELF, whose ctx is cancelled -> safety alarm must remain armed!
+        // First alarm dispatches to SELF, whose stream truncates -> safety alarm must remain armed!
         await selfStub.alarm()
         assert.equal(selfDispatches, 1)
         const selfEntry = selfDoMap.get(selfKey)!
         assert.ok(
           (await selfEntry.state.storage.getAlarm()) !== null,
-          'safety alarm must remain armed when SELF recovery waitUntil is cancelled',
+          'safety alarm must remain armed when SELF recovery stream truncates',
         )
 
-        // Second alarm dispatches to SELF with a healthy ctx -> 202 + waitUntil completes recovery.
-        selfCtx = createExecutionContext(false)
+        // Second alarm dispatches to SELF -> streaming /recover completes even with waitUntil dropped.
         await selfStub.alarm()
         assert.equal(selfDispatches, 2)
-        await selfCtx.flush()
 
         const readRes = await appA.fetch(
           new Request('https://test.local/sessions/' + selfName + '/turns/self-rec-' + seed),

@@ -60,7 +60,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     ids: readonly number[]
   }): Promise<Lease.Stale | { kind: 'acked' }>
-  armRecoveryAlarm(request: { delay_ms: number }): Promise<void>
+  armRecoveryAlarm(request: { delay_ms: number; handoff?: boolean }): Promise<void>
   begin(request: Lease.BeginRequest): Promise<Lease.Begun>
   claimSelfTicket(ticket: string): Promise<App.SelfTicket | null>
   clearRecoveryAlarm(request: { expected_alarm_at: number }): Promise<void>
@@ -1805,8 +1805,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     runtime: AgentRuntime.AgentRuntime
     scope: string
     sessionId: string
+    slice?: { maxDurationMs: number; yielded: boolean } | undefined
   }): Promise<Contracts.TurnReport> {
-    const { activeKey, descriptor, ref, remoteSql, requestId, runtime, scope } = driveOptions
+    const { activeKey, descriptor, ref, remoteSql, requestId, runtime, scope, slice } = driveOptions
     const driveEntry: ActiveDrive = {
       abort: ref.abort,
       cancelApplied: new Set<string>(),
@@ -1889,9 +1890,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     let appliedThinking = descriptor.thinking
+    const sliceStartedAt = Date.now()
+    let sliceSteps = 0
     try {
       for (;;) {
         if (driveEntry.evicting) throw new Error('session evicted')
+        if (slice && sliceSteps > 0 && Date.now() - sliceStartedAt >= slice.maxDurationMs) {
+          slice.yielded = true
+          break
+        }
         const pending = await runtime.pending(scope)
         const next = pending[0]
         if (!next) break
@@ -1921,6 +1928,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           ref.descriptor.thinking = appliedThinking
         }
         const driven = await runtime.drive(activeId)
+        sliceSteps++
         await settleSteering(ref)
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
@@ -1978,6 +1986,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
 
       if (driveEntry.evicting) throw new Error('session evicted')
+      if (slice?.yielded) return undefined as unknown as Contracts.TurnReport
       await runtime.snapshot({ gates: snapshotGates }).catch(() => undefined)
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
@@ -3192,6 +3201,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 return json({ error: 'runner lease moved; retry request' }, 409)
               }
               session.remoteSql.commitNext({ clear_pending_turn: requestId })
+              const slice = { maxDurationMs: 20_000, yielded: false }
               const background = driveToCompletion({
                 activeKey: key,
                 descriptor,
@@ -3201,10 +3211,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 runtime: session.runtime,
                 scope,
                 sessionId: session.sessionId,
+                slice,
               })
                 .then(async () => {
                   await delivery.flush()
                   session.watched = ref.watched
+                  if (slice.yielded) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
+                      .catch(() => undefined)
+                    await evict(key, session)
+                    return
+                  }
                   await stub
                     .setAlarm({ delay_ms: null, epoch: session.epoch })
                     .catch(() => undefined)
@@ -3363,7 +3381,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E,
     params: SessionParams,
     seedInput: Record<string, unknown> = {},
-    resumeOptions: { ifIdle?: boolean | undefined } = {},
+    resumeOptions: { ifIdle?: boolean | undefined; maxDurationMs?: number | undefined } = {},
   ): Promise<'busy' | 'done'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
@@ -3398,6 +3416,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       const requestId =
         pending[0]?.report.request_id ?? session.ref.pendingSteers[0]?.request_id ?? 'resume'
+      const slice =
+        resumeOptions.maxDurationMs !== undefined
+          ? { maxDurationMs: resumeOptions.maxDurationMs, yielded: false }
+          : undefined
+      let failed = false
       await driveToCompletion({
         activeKey: key,
         descriptor: session.ref.descriptor,
@@ -3407,19 +3430,28 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         runtime: session.runtime,
         scope,
         sessionId: session.sessionId,
+        slice,
       })
         .then(async () => {
           await delivery.flush()
           session.watched = session.ref.watched
         })
         .catch(async () => {
+          failed = true
           await evict(key)
         })
-      await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+      if (slice?.yielded) {
+        await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
+        await evict(key, session)
+        return 'done'
+      }
+      if (!failed) {
+        await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+      }
       const retireBytes = runtimeMemoryBudgetBytes
       if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
         await evict(key, session)
-      return 'done'
+      return failed ? 'busy' : 'done'
     } finally {
       resuming.delete(key)
     }
@@ -3543,7 +3575,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         try {
           parsedSeed = JSON.parse(queuedTurn.input) as Record<string, unknown>
         } catch {}
-        if (ctx) ctx.waitUntil(resumeSession(env, params, parsedSeed, { ifIdle: true }))
+        if (ctx)
+          ctx.waitUntil(
+            resumeSession(env, params, parsedSeed, { ifIdle: true, maxDurationMs: 20_000 }),
+          )
         else await resumeSession(env, params, parsedSeed, { ifIdle: true })
       }
       const updated = warm.get(key)
@@ -3576,7 +3611,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     if (!found) return json({ error: 'request not found' }, 404)
     if (unfinishedStatuses.has(found.report.status) && !meta.lease_fresh && !driving.has(key)) {
-      if (ctx) ctx.waitUntil(resumeSession(env, params, {}, { ifIdle: true }))
+      if (ctx)
+        ctx.waitUntil(resumeSession(env, params, {}, { ifIdle: true, maxDurationMs: 20_000 }))
       else await resumeSession(env, params, {}, { ifIdle: true })
       const updated = warm.get(key)
       if (updated?.runtime.reusable) {
@@ -4182,7 +4218,12 @@ export declare namespace create {
     ): Promise<Response>
     handleWarm(request: Request, env: E, params: SessionParams): Promise<Response>
     plans: Plans.create.ReturnType<E & Plans.Env> | undefined
-    resumeSession(env: E, params: SessionParams): Promise<'busy' | 'done'>
+    resumeSession(
+      env: E,
+      params: SessionParams,
+      seedInput?: Record<string, unknown>,
+      resumeOptions?: { ifIdle?: boolean | undefined; maxDurationMs?: number | undefined },
+    ): Promise<'busy' | 'done'>
     warmCount(): number
   }
 }
