@@ -180,6 +180,7 @@ struct FinishLevers {
     finish_check_min_requests: Option<std::num::NonZeroU32>,
     finish_retries: Option<std::num::NonZeroU32>,
     fold_finish: bool,
+    headless: bool,
     lean_cells: bool,
     late_finish_check: Option<Duration>,
     low_effort_rounds: bool,
@@ -362,6 +363,8 @@ struct Configuration {
     brief_finish: bool,
     #[serde(default)]
     fold_finish: bool,
+    #[serde(default)]
+    headless: bool,
     #[serde(default)]
     lean_cells: bool,
     #[serde(default)]
@@ -1092,6 +1095,7 @@ fn claude_harness(
         .finish_ambiguity(levers.finish_ambiguity)
         .finish_check(levers.finish_check)
         .fold_finish(levers.fold_finish)
+        .headless(levers.headless)
         .lean_cells(levers.lean_cells)
         .low_effort_rounds(levers.low_effort_rounds)
         .persist_finish(levers.persist_finish)
@@ -1631,6 +1635,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                 finish_check_min_requests: config.finish_check_min_requests,
                 finish_retries: config.finish_retries,
                 fold_finish: config.fold_finish,
+                headless: config.headless,
                 lean_cells: config.lean_cells,
                 late_finish_check: config
                     .late_finish_check_ms

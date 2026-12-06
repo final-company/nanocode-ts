@@ -76,6 +76,7 @@ export const finishLevers = [
   'finish_ambiguity',
   'finish_check',
   'fold_finish',
+  'headless',
   'lean_cells',
   'low_effort_rounds',
   'omit_media_on_empty_cut',

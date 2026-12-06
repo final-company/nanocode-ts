@@ -139,6 +139,7 @@ export type AgentConfiguration = {
   finish_check?: boolean
   finish_check_min_requests?: number
   finish_retries?: number
+  headless?: boolean
   late_finish_check_ms?: number
   lean_cells?: boolean
   low_effort_rounds?: boolean

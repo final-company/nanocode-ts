@@ -113,6 +113,7 @@ export type SessionDescriptor = SessionAuthority & {
   grant?: unknown
   hand?: string
   hand_token?: string
+  headless?: boolean
   late_finish_check_ms?: number
   lean_cells?: boolean
   lean_tool_arguments?: boolean
