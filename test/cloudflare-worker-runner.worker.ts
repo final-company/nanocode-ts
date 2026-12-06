@@ -187,12 +187,17 @@ async function fakeModel(
     messages
       .map((message) => (message.role === 'user' ? textOf(message.content) : ''))
       .find((value) => value.length > 0) ?? ''
+  if (firstUserText.includes('USE_EXEC_TWICE') && toolResult) await sleep(200)
   const execCode = !toolResult
-    ? /USE_EXEC(?:_AFTER_CRASH)? (.+)$/.exec(promptText)?.[1]
+    ? /USE_EXEC(?:_AFTER_CRASH|_TWICE)? (.+)$/.exec(promptText)?.[1]
     : firstUserText.includes('USE_EXEC_AFTER_CRASH') &&
         textOf(toolResult.content).includes('interrupted by a host crash')
       ? /USE_EXEC_AFTER_CRASH (.+)$/.exec(firstUserText)?.[1]
-      : undefined
+      : firstUserText.includes('USE_EXEC_TWICE') &&
+          textOf(toolResult.content).includes('first-hand-ok') &&
+          !textOf(toolResult.content).includes('second-hand-ok')
+        ? /USE_EXEC_TWICE (.+)$/.exec(firstUserText)?.[1]
+        : undefined
   const block: [unknown, unknown] = execCode
     ? [
         { id: 'toolu_' + modelSeq, input: {}, name: 'exec', type: 'tool_use' },

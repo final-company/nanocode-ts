@@ -486,6 +486,8 @@ export function compose<E extends Env>(
       string,
       { bytes: number; frames: string[]; overflowed: boolean }
     >()
+    private readonly handWaitCancels = new Map<number, () => void>()
+    private readonly handWaiters = new Map<string, Set<() => void>>()
     private handVersion = 0
     private leaseActiveAt: number | null = null
     private leaseEpoch = 0
@@ -545,6 +547,7 @@ export function compose<E extends Env>(
         () => eventPageSize,
         () => eventTailBytes,
       )
+      this.handVersion = Number(this.metadata.get('hand_version') ?? '0')
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
       this.restoreHands()
       this.restoreHandRequests()
@@ -783,6 +786,14 @@ export function compose<E extends Env>(
       return this.leaseActiveAt + recoveryDelayMs > Date.now()
     }
 
+    private isTurnActive(): boolean {
+      return (
+        this.alarmAt !== null ||
+        this.leaseActiveAt !== null ||
+        (this.tables.has('pending_turns') && this.hasRows('pending_turns'))
+      )
+    }
+
     private touchLease(epoch: number): void {
       const now = Date.now()
       this.leaseEpoch = epoch
@@ -998,15 +1009,15 @@ export function compose<E extends Env>(
 
     async heartbeat(request: {
       epoch: number
-    }): Promise<Lease.Stale | { cancelled?: string[]; kind: 'ok' }> {
+    }): Promise<Lease.Stale | { cancelled?: string[]; hand_version: number; kind: 'ok' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       this.touchLease(epoch)
       return this.cancelled.size > 0
-        ? { cancelled: [...this.cancelled], kind: 'ok' }
-        : { kind: 'ok' }
+        ? { cancelled: [...this.cancelled], hand_version: this.handVersion, kind: 'ok' }
+        : { hand_version: this.handVersion, kind: 'ok' }
     }
 
     override async fetch(request: Request): Promise<Response> {
@@ -1027,12 +1038,18 @@ export function compose<E extends Env>(
     async handAllowed(request: {
       connection: string
       epoch: number
+      scope?: string | undefined
     }): Promise<Lease.Stale | { allowed: boolean; kind: 'checked' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      const descriptor = this.handAuthority.get(request.connection)
+      const resolved = request.scope
+        ? this.resolveHand(request.scope, request.connection)
+        : undefined
+      const descriptor =
+        this.handAuthority.get(resolved?.connection ?? request.connection) ??
+        this.handAuthority.get(request.connection)
       if (!descriptor) return { allowed: true, kind: 'checked' }
       return { allowed: await this.allowed(descriptor), kind: 'checked' }
     }
@@ -1045,6 +1062,7 @@ export function compose<E extends Env>(
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+      this.handWaitCancels.get(request.id)?.()
       for (const entry of this.connections.values()) entry.executor.cancel(request.id)
       return { kind: 'cancelled' }
     }
@@ -1054,8 +1072,6 @@ export function compose<E extends Env>(
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      const entry = this.connections.get(request.connection)
-      if (!entry) return { error: 'hand is not connected', kind: 'refused' }
       // An ephemeral Worker runtime detaching locally must not close the DO's
       // persistent hand WebSocket; only protocol/runtime errors tear down the link.
       if (
@@ -1063,13 +1079,60 @@ export function compose<E extends Env>(
         request.request.reason === 'remote connection closed'
       )
         return { kind: 'result', value: null }
-      if (request.request.op === 'remote_catalog') entry.executor.claim({})
-      try {
-        const value = await entry.executor.execute(request.request, request.id)
-        return { kind: 'result', value }
-      } catch (error) {
-        return { error: error instanceof Error ? error.message : String(error), kind: 'refused' }
+      if (request.request.op === 'remote_close') {
+        const existing = this.resolveHand(request.scope, request.connection)
+        if (!existing) return { error: 'hand is not connected', kind: 'refused' }
+        try {
+          const value = await existing.entry.executor.execute(request.request, request.id)
+          return { kind: 'result', value }
+        } catch (error) {
+          return { error: error instanceof Error ? error.message : String(error), kind: 'refused' }
+        }
       }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const resolved =
+          request.request.op === 'remote_poll' && !this.isTurnActive()
+            ? (this.resolveHand(request.scope, request.connection) ?? null)
+            : await this.waitForHand(request.scope, request.connection, request.epoch, request.id)
+        if (resolved && 'kind' in resolved) return resolved
+        if (!resolved) return { error: 'hand is not connected', kind: 'refused' }
+        if (request.request.op === 'remote_catalog') resolved.entry.executor.claim({})
+        try {
+          const value = await resolved.entry.executor.execute(request.request, request.id)
+          if (
+            attempt === 0 &&
+            request.request.op === 'remote_poll' &&
+            value !== null &&
+            typeof value === 'object' &&
+            'closed' in value &&
+            resolved.entry.executor.failure !== undefined &&
+            this.isTurnActive() &&
+            !this.deleted
+          ) {
+            const next = await this.waitForHand(
+              request.scope,
+              request.connection,
+              request.epoch,
+              request.id,
+            )
+            if (next && 'kind' in next) return next
+            if (next) {
+              const bridged = await next.entry.executor.execute(request.request, request.id)
+              return { kind: 'result', value: bridged }
+            }
+          }
+          return { kind: 'result', value }
+        } catch (error) {
+          if (
+            attempt === 0 &&
+            error instanceof Contracts.RemoteRefusalError &&
+            resolved.entry.executor.failure !== undefined
+          )
+            continue
+          return { error: error instanceof Error ? error.message : String(error), kind: 'refused' }
+        }
+      }
+      return { error: 'hand is not connected', kind: 'refused' }
     }
 
     async handList(request: {
@@ -1584,6 +1647,7 @@ export function compose<E extends Env>(
 
     private async destroy(): Promise<Response> {
       this.deleted = true
+      this.notifyAllHandWaiters()
       const sockets = this.ctx.getWebSockets()
       const executors = new Set<HandExecutor>()
       for (const executor of this.handSockets.values()) executors.add(executor)
@@ -1620,13 +1684,128 @@ export function compose<E extends Env>(
       const scoped = this.hands.get(scope)
       if (scoped?.get(hand)?.connection === connection) {
         scoped.delete(hand)
-        this.handVersion++
+        this.bumpHandVersion()
       }
       this.connections.delete(connection)
       this.handAuthority.delete(connection)
       this.handChecks.delete(connection)
       if (this.tables.has('hand_sockets'))
         this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
+    }
+
+    private bumpHandVersion(): void {
+      this.handVersion++
+      this.metadata.set('hand_version', String(this.handVersion))
+    }
+
+    private notifyHandWaiters(scope: string, hand: string): void {
+      const key = `${scope}\0${hand}`
+      const waiters = this.handWaiters.get(key)
+      if (!waiters) return
+      this.handWaiters.delete(key)
+      for (const wake of waiters) wake()
+    }
+
+    private notifyAllHandWaiters(): void {
+      for (const waiters of this.handWaiters.values()) {
+        for (const wake of waiters) wake()
+      }
+      this.handWaiters.clear()
+      for (const cancel of this.handWaitCancels.values()) cancel()
+      this.handWaitCancels.clear()
+    }
+
+    private resolveHand(
+      scope: string,
+      connection: string,
+    ):
+      | {
+          connection: string
+          entry: { executor: HandExecutor; hand: string; runtime?: string | undefined }
+        }
+      | undefined {
+      const exact = this.connections.get(connection)
+      if (exact) {
+        const current = this.hands.get(scope)?.get(exact.hand)
+        if (current && current.connection !== connection) {
+          const replacement = this.connections.get(current.connection)
+          if (replacement && replacement.executor.failure === undefined)
+            return { connection: current.connection, entry: replacement }
+        }
+        if (exact.executor.failure === undefined) return { connection, entry: exact }
+      }
+      const hash = connection.lastIndexOf('#')
+      const hand = hash > 0 ? connection.slice(0, hash) : connection
+      const current = this.hands.get(scope)?.get(hand)
+      if (!current) return undefined
+      const entry = this.connections.get(current.connection)
+      return entry && entry.executor.failure === undefined
+        ? { connection: current.connection, entry }
+        : undefined
+    }
+
+    private async waitForHand(
+      scope: string,
+      connection: string,
+      epoch: number,
+      id: number,
+    ): Promise<
+      | Lease.Stale
+      | {
+          connection: string
+          entry: { executor: HandExecutor; hand: string; runtime?: string | undefined }
+        }
+      | null
+    > {
+      const immediate = this.resolveHand(scope, connection)
+      if (immediate) return immediate
+      const hash = connection.lastIndexOf('#')
+      const hand = hash > 0 ? connection.slice(0, hash) : connection
+      const key = `${scope}\0${hand}`
+      const deadline = Date.now() + remoteTimeoutMs
+      const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryDelayMs / 2)))
+      let cancelled = false
+      let wakeNow: (() => void) | undefined
+      const onCancel = () => {
+        cancelled = true
+        wakeNow?.()
+      }
+      this.handWaitCancels.set(id, onCancel)
+      try {
+        while (!this.deleted && !cancelled) {
+          const currentEpoch = Lease.current(this.metadata)
+          if (currentEpoch !== epoch) return { epoch: currentEpoch, kind: 'stale' }
+          const resolved = this.resolveHand(scope, connection)
+          if (resolved) return resolved
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) return null
+          this.touchLease(epoch)
+          await new Promise<void>((resolve) => {
+            let settled = false
+            const done = () => {
+              if (settled) return
+              settled = true
+              clearTimeout(timer)
+              const set = this.handWaiters.get(key)
+              if (set) {
+                set.delete(done)
+                if (set.size === 0) this.handWaiters.delete(key)
+              }
+              if (wakeNow === done) wakeNow = undefined
+              resolve()
+            }
+            wakeNow = done
+            let set = this.handWaiters.get(key)
+            if (!set) this.handWaiters.set(key, (set = new Set()))
+            set.add(done)
+            const timer = setTimeout(done, Math.min(tickMs, remaining))
+            if (cancelled || this.deleted || this.resolveHand(scope, connection)) done()
+          })
+        }
+        return null
+      } finally {
+        if (this.handWaitCancels.get(id) === onCancel) this.handWaitCancels.delete(id)
+      }
     }
 
     private ensureTable(name: OptionalTable): void {
@@ -1676,7 +1855,8 @@ export function compose<E extends Env>(
       if (!scoped) this.hands.set(scope, (scoped = new Map()))
       scoped.set(hand, { connection, executor, ready })
       this.connections.set(connection, { executor, hand, runtime: runtimeOf(executor.catalog) })
-      this.handVersion++
+      this.bumpHandVersion()
+      this.notifyHandWaiters(scope, hand)
       void executor.closed.then(() => this.detachHand(scope, hand, connection))
     }
 
@@ -1821,7 +2001,8 @@ export function compose<E extends Env>(
       connection: string,
       request: Contracts.RemoteRequest,
     ): void {
-      const identity = this.connections.get(connection)
+      const identity =
+        this.resolveHand(scope, connection)?.entry ?? this.connections.get(connection)
       if (!identity?.runtime) return
       const refused = new Set(request.refused ?? [])
       const now = Date.now()
@@ -2035,10 +2216,14 @@ export function compose<E extends Env>(
         }
         this.indexHand(row.scope, row.hand, row.connection, executor, true)
       }
+      let purged = false
       for (const connection of rows.keys()) {
-        if (!live.has(connection))
+        if (!live.has(connection)) {
           this.ctx.storage.sql.exec('DELETE FROM hand_sockets WHERE connection = ?', connection)
+          purged = true
+        }
       }
+      if (purged) this.bumpHandVersion()
     }
 
     private restoreWatchers(): void {

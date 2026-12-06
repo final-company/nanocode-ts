@@ -1300,6 +1300,107 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('Mid-turn hand disconnect and reconnect with a new connection ID completes without hand-not-connected errors', async () => {
+    const session = 'hand-midturn-reconnect'
+    const mintRes = await fetch(running.base + '/sessions/' + session + '/hands', {
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(mintRes.status, 200)
+    const { token } = (await mintRes.json()) as { token: string }
+    const wsUrl = running.base.replace(/^http:/, 'ws:') + '/sessions/' + session + '/hands/devbox'
+
+    const connectHand = async (replyText: string, runtimeId: string) => {
+      const ws = new WebSocket(wsUrl, ['bearer', token])
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('open', () => resolve(), { once: true })
+        ws.addEventListener('error', (error) => reject(error), { once: true })
+      })
+      let seenRequest!: () => void
+      const gotRequest = new Promise<void>((resolve) => {
+        seenRequest = resolve
+      })
+      ws.addEventListener('message', (event) => {
+        if (typeof event.data !== 'string') return
+        const frame = JSON.parse(event.data) as {
+          id?: number
+          operation?: unknown
+          type?: string
+        }
+        if (frame.type === 'request' && typeof frame.id === 'number') {
+          const isExec =
+            typeof frame.operation === 'object' &&
+            frame.operation !== null &&
+            ('Execute' in frame.operation || 'Wait' in frame.operation)
+          ws.send(
+            JSON.stringify({
+              id: frame.id,
+              result: {
+                Ok: isExec ? { cell: null, output: replyText, success: true } : null,
+              },
+              type: 'reply',
+            }),
+          )
+          if (isExec) seenRequest()
+        }
+      })
+      ws.send(
+        JSON.stringify({
+          capabilities: [],
+          definitions: [],
+          name: 'devbox',
+          runtime_id: runtimeId,
+          tools_only: false,
+          type: 'catalog',
+        }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return { gotRequest, ws }
+    }
+
+    const first = await connectHand('first-hand-ok', 'runtime-before-drop')
+    const queued = await postTurn(
+      running.base,
+      session,
+      {
+        claude_orchestration: 'code_mode',
+        hand: 'devbox',
+        prompt: 'USE_EXEC_TWICE text("step")',
+        request_id: 'hm1',
+      },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    await first.gotRequest
+    // Wait for tool call 1's reply to reach the worker and enter model call 2,
+    // then drop the hand WS cleanly so the DO clears the old connection before tool call 2.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    first.ws.close(4001, 'deploy disconnect')
+    // Wait long enough that tool call 2 enters waitForHand while no hand is attached.
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    // Reconnect with a distinct runtime_id so the DO mints a brand-new connection ID.
+    const second = await connectHand('second-hand-ok', 'runtime-after-drop')
+    try {
+      let report: Record<string, unknown> = {}
+      const deadline = Date.now() + 15_000
+      while (Date.now() < deadline) {
+        const res = await fetch(running.base + '/sessions/' + session + '/turns/hm1', {
+          headers: authHeaders,
+        })
+        Assert.equal(res.status, 200)
+        report = (await res.json()) as Record<string, unknown>
+        if (report.status === 'completed' || report.status === 'failed') break
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      await second.gotRequest
+      Assert.equal(report.status, 'completed', JSON.stringify(report))
+      Assert.ok(JSON.stringify(report).includes('second-hand-ok'), JSON.stringify(report))
+      Assert.ok(!JSON.stringify(report).includes('not connected'), JSON.stringify(report))
+    } finally {
+      second.ws.close(4001)
+    }
+  })
+
   test('GET /events preserves run.started route metadata both warm and after cold workerd restart', async () => {
     const session = 'run-config-cold-events'
     const turn = await postTurn(running.base, session, {

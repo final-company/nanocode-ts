@@ -93,6 +93,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   handAllowed(request: {
     connection: string
     epoch: number
+    scope?: string | undefined
   }): Promise<Lease.Stale | { allowed: boolean; kind: 'checked' }>
   handCancel(request: { epoch: number; id: number }): Promise<Lease.Stale | { kind: 'cancelled' }>
   handExecute(request: Lease.HandExecuteRequest): Promise<Lease.HandExecuteResult>
@@ -112,7 +113,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }>
   heartbeat?(request: {
     epoch: number
-  }): Promise<Lease.Stale | { cancelled?: string[]; kind: 'ok' }>
+  }): Promise<Lease.Stale | { cancelled?: string[]; hand_version?: number; kind: 'ok' }>
   markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta>
   readOpen(request: { request_id?: string | undefined; scope: string }): Promise<ReadMeta>
@@ -263,7 +264,10 @@ type RunnerRef<E extends App.Env> = {
   epoch: number
   handCancels: Set<Promise<unknown>>
   handPending: Set<Promise<unknown>>
+  handSync?: Promise<void> | undefined
   handVersion: number
+  syncedHandVersion: number
+  syncHands?: (() => Promise<void>) | undefined
   hasSubagentEvents?: boolean | undefined
   live: (events: Contracts.LoggedEvent[]) => void
   metadata: Record<string, string>
@@ -1576,7 +1580,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       hand: {
         active() {},
         async allowed(connection: string) {
-          const checked = await ref.stub.handAllowed({ connection, epoch: ref.epoch })
+          const checked = await ref.stub.handAllowed({
+            connection,
+            epoch: ref.epoch,
+            scope: ref.scope,
+          })
           if (checked.kind === 'stale')
             throw new RemoteSql.StaleLeaseError({ current: checked.epoch, epoch: ref.epoch })
           return checked.allowed
@@ -1587,8 +1595,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           void cancelling.finally(() => ref.handCancels.delete(cancelling))
         },
         executor(connection: string) {
-          const attached = ref.attachedHands.some((entry) => entry.connection === connection)
-          return attached ? remoteHandExecutor(connection) : undefined
+          const exact = ref.attachedHands.find((entry) => entry.connection === connection)
+          if (exact) return remoteHandExecutor(exact.connection)
+          const hash = connection.lastIndexOf('#')
+          const hand = hash > 0 ? connection.slice(0, hash) : connection
+          const renamed = ref.attachedHands.find((entry) => entry.hand === hand)
+          return remoteHandExecutor(renamed ? renamed.connection : connection)
         },
         async record(connection: string, request: Contracts.RemoteRequest) {
           const recorded = await ref.stub.handRecord({
@@ -1692,6 +1704,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     try {
       await runtime.open(cfg, rtOptions)
+      if (!openOptions.readOnly) ref.syncHands = () => syncHands(runtime, ref, scope)
       return runtime
     } catch (error) {
       ref.releaseHands()
@@ -1705,9 +1718,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
-  function applySideband(ref: RunnerRef<E>, sideband: Lease.Sideband): void {
+  function applySideband(ref: RunnerRef<E>, sideband: Lease.Sideband): Promise<void> | void {
     ref.watched = sideband.watched
-    ref.handVersion = sideband.hand_version
     for (const id of sideband.cancelled) {
       ref.cancelled.add(id)
       if (ref.current === undefined || ref.current === id)
@@ -1718,6 +1730,55 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       for (const steer of sideband.pending_steers) {
         if (!seen.has(steer.id) && !ref.takenSteers.has(steer.id)) ref.pendingSteers.push(steer)
       }
+    }
+    if (sideband.hand_version > ref.handVersion) {
+      ref.handVersion = sideband.hand_version
+      return ref.syncHands?.()
+    }
+  }
+
+  async function syncHands(
+    runtime: AgentRuntime.AgentRuntime,
+    ref: RunnerRef<E>,
+    scope: string,
+  ): Promise<void> {
+    if (ref.handVersion === ref.syncedHandVersion) return
+    if (ref.handSync) {
+      await ref.handSync
+      if (ref.handVersion === ref.syncedHandVersion) return
+    }
+    const run = (async () => {
+      while (ref.handVersion !== ref.syncedHandVersion) {
+        const targetVersion = ref.handVersion
+        const listed = await ref.stub.handList({ scope })
+        const previous = new Map(ref.attachedHands.map((entry) => [entry.connection, entry]))
+        const currentByHand = new Map(listed.hands.map((entry) => [entry.hand, entry]))
+        ref.attachedHands = listed.hands
+        ref.handVersion = Math.max(ref.handVersion, listed.version)
+        ref.syncedHandVersion = Math.max(targetVersion, listed.version)
+        // Attach replacements before detaching superseded connections so named hands
+        // never disappear from the runtime executor table mid-reconnect. Keep a
+        // disconnected hand's slot registered while no replacement exists yet so
+        // tool calls enter the DO's waitForHand reconnect window instead of failing
+        // immediately in WASM with "hand ... is not connected; nothing was dispatched".
+        for (const entry of listed.hands) {
+          if (!previous.has(entry.connection)) {
+            await runtime.attach(entry.hand, entry.connection).catch(() => undefined)
+          }
+        }
+        for (const [connection, old] of previous) {
+          const replacement = currentByHand.get(old.hand)
+          if (replacement && replacement.connection !== connection) {
+            await runtime.detach(connection).catch(() => undefined)
+          }
+        }
+      }
+    })()
+    ref.handSync = run
+    try {
+      await run
+    } finally {
+      if (ref.handSync === run) ref.handSync = undefined
     }
   }
 
@@ -1873,6 +1934,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 ref.abort.abort(new Error('runner lease moved'))
                 return
               }
+              if (typeof res.hand_version === 'number' && res.hand_version > ref.handVersion) {
+                ref.handVersion = Math.max(ref.handVersion, res.hand_version)
+                void ref.syncHands?.()
+              }
               const id = driveEntry.requestId
               if (!res.cancelled?.includes(id) || cancelling.has(id)) return
               await cancelNow(id)
@@ -1927,8 +1992,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           appliedThinking = wanted as Contracts.Thinking
           ref.descriptor.thinking = appliedThinking
         }
+        await syncHands(runtime, ref, scope)
         const driven = await runtime.drive(activeId)
         sliceSteps++
+        await syncHands(runtime, ref, scope)
         await settleSteering(ref)
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
@@ -2208,21 +2275,25 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     scope: string,
     hand: string,
     attached: Lease.AttachedHand[],
+    initialVersion: number,
     waitMs: number,
     lease?: { epoch: number; heartbeatMs: number },
-  ): Promise<Lease.AttachedHand[]> {
+  ): Promise<{ hands: Lease.AttachedHand[]; version: number }> {
     const deadline = Date.now() + waitMs
     let lastHeartbeat = Date.now()
     let hands = attached
+    let version = initialVersion
     while (!hands.some((entry) => entry.hand === hand) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50))
       if (lease && Date.now() - lastHeartbeat >= lease.heartbeatMs) {
         lastHeartbeat = Date.now()
         await stub.heartbeat?.({ epoch: lease.epoch }).catch(() => undefined)
       }
-      hands = (await stub.handList({ scope })).hands
+      const listed = await stub.handList({ scope })
+      hands = listed.hands
+      version = Math.max(version, listed.version)
     }
-    return hands
+    return { hands, version }
   }
 
   function attachEventDelivery(
@@ -2543,13 +2614,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
 
     const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
-    const attachedHands =
+    const initialHandVersion = begun.sideband?.hand_version ?? 0
+    const attached =
       selected === undefined
-        ? (begun.attached_hands ?? [])
-        : await attachedWith(stub, scope, selected, begun.attached_hands ?? [], remoteTimeoutMs, {
-            epoch: begun.epoch,
-            heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
-          })
+        ? { hands: begun.attached_hands ?? [], version: initialHandVersion }
+        : await attachedWith(
+            stub,
+            scope,
+            selected,
+            begun.attached_hands ?? [],
+            initialHandVersion,
+            remoteTimeoutMs,
+            {
+              epoch: begun.epoch,
+              heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+            },
+          )
+    const attachedHands = attached.hands
     const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
 
     if (
@@ -2569,6 +2650,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       existing.attachedHands = attachedHands
       existing.ref.abort = new AbortController()
       existing.ref.attachedHands = attachedHands
+      existing.ref.handVersion = Math.max(existing.ref.handVersion, attached.version)
+      existing.ref.syncedHandVersion = attached.version
       existing.ref.env = env
       existing.ref.stub = stub
       if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
@@ -2635,7 +2718,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       epoch: begun.epoch,
       handCancels: new Set(),
       handPending: new Set(),
-      handVersion: begun.sideband?.hand_version ?? 0,
+      handVersion: attached.version,
+      syncedHandVersion: attached.version,
       hasSubagentEvents: begun.has_subagent_events ?? false,
       live: () => {},
       metadata: nextMeta,
@@ -3436,6 +3520,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       handCancels: new Set(),
       handPending: new Set(),
       handVersion: 0,
+      syncedHandVersion: 0,
       live: () => {},
       metadata: { ...meta.metadata },
       pendingSteers: [],

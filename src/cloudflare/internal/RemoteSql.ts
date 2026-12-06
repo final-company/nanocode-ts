@@ -141,7 +141,7 @@ export function create(
           }
         }
       }
-      if (result.sideband !== undefined) options.onSideband?.(result.sideband)
+      if (result.sideband !== undefined) await options.onSideband?.(result.sideband)
       return result.rows
     },
     value_limit: options.valueLimit,
@@ -151,7 +151,7 @@ export function create(
 export declare namespace create {
   type Options = {
     epoch: number
-    onSideband?: ((sideband: Lease.Sideband) => void) | undefined
+    onSideband?: ((sideband: Lease.Sideband) => void | Promise<void>) | undefined
     valueLimit: number
   }
 }
