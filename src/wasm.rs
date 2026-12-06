@@ -2841,7 +2841,8 @@ fn merge_turns(
 }
 
 #[cfg(feature = "full")]
-const REMERGE_BACKUP: [&str; 6] = [
+const REMERGE_BACKUP: [&str; 7] = [
+    "CREATE TABLE IF NOT EXISTS mws_spill (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS mws_gate_remerge (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)",
     "INSERT OR IGNORE INTO mws_gate_remerge (id, body, chunks) SELECT id, body, chunks FROM mws_gate",
     "CREATE TABLE IF NOT EXISTS mws_root_remerge (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
