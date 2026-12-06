@@ -468,6 +468,7 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
+ "nanocode-store-jsonl",
  "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-contracts",
@@ -696,6 +697,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
+ "nanocode-backend-claude-client",
  "nanocode-backend-pi-tools",
  "nanocode-durability",
  "nanocode-gatelog",
@@ -1185,6 +1187,21 @@ dependencies = [
  "psh-engine",
  "psh-syntax",
  "psh-utils",
+]
+
+[[package]]
+name = "nanocode-store-jsonl"
+version = "0.7.0"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+ "nanocode-zstd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
