@@ -6,3 +6,4 @@
 /.env.*
 .wrangler/
 .dev.vars
+.workflow-data/
