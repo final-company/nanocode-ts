@@ -169,18 +169,14 @@ impl ShellExecutor for HostShell {
                 Ok(ran) => {
                     let mut output = ran.stdout;
                     if !ran.stderr.is_empty() {
-                        if !output.is_empty() && !output.ends_with('
-') {
-                            output.push('
-');
+                        if !output.is_empty() && !output.ends_with('\n') {
+                            output.push('\n');
                         }
                         output.push_str(&ran.stderr);
                     }
                     if ran.truncated {
-                        if !output.is_empty() && !output.ends_with('
-') {
-                            output.push('
-');
+                        if !output.is_empty() && !output.ends_with('\n') {
+                            output.push('\n');
                         }
                         output.push_str("[output truncated by workspace shell]
 ");
