@@ -36,6 +36,12 @@ if (sha !== read(['git', 'rev-parse', 'origin/master'])) {
 const short = sha.slice(0, 7)
 const print = fingerprint()
 const sdk = JSON.parse(readFileSync(join(root, 'sdk-revision.json'), 'utf8')).revision
+const nanocode = join(root, '..', 'nanocodex')
+const held = read(['git', '-C', nanocode, 'rev-parse', 'HEAD'])
+if (held !== sdk || spawnSync('git', ['-C', nanocode, 'diff', '--quiet', 'HEAD']).status !== 0) {
+  console.error('../nanocodex must be a clean checkout of the pinned ' + sdk + ', not ' + held)
+  process.exit(1)
+}
 const scratch = mkdtempSync(join(tmpdir(), 'nanocode-ts-'))
 
 try {
