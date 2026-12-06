@@ -1996,6 +1996,7 @@ async function create(
     },
 
     async command(op: string, fields: object): Promise<unknown> {
+      state.fast = undefined
       if (state.cold) await internal.warm()
       return internal.send(op, fields)
     },
