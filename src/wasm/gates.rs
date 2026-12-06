@@ -7,7 +7,7 @@ use nanocode::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
         log::{
-            AtRisk, Block, Codec, Dictionary, Key, LEVEL_MIN, Level, SqlGates, Status,
+            AtRisk, Block, Codec, Dictionary, Key, LEVEL_MAX, Level, SqlGates, Status,
             ThinkingRetention,
         },
     },
@@ -260,8 +260,8 @@ impl Gates {
     }
 
     pub async fn new(session_id: &str, resend_turns: u64) -> Result<Self, StoreError> {
-        let level = Level::new(LEVEL_MIN).ok_or_else(|| {
-            StoreError::Backend("the lowest zstd level is not a level".to_owned())
+        let level = Level::new(LEVEL_MAX).ok_or_else(|| {
+            StoreError::Backend("the highest zstd level is not a level".to_owned())
         })?;
         let extract = Arc::new(HostExtract::default());
         let effects = CODE_MODE_TOOLS

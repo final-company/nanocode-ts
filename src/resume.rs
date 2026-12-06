@@ -11,7 +11,7 @@ use nanocode::{
     gates::{
         GateSession, Policy, Resumable, Tools, Window,
         log::{
-            AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, Session, SqlGates,
+            AtRisk, Codec, Dictionary, GateStore, LEVEL_MAX, Level, Session, SqlGates,
             ThinkingRetention,
         },
         prompt_id,
@@ -281,7 +281,7 @@ fn full(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, S
 }
 
 fn render(request: Request) -> Result<Outcome, String> {
-    let level = Level::new(LEVEL_MIN).ok_or("the lowest zstd level is not a level")?;
+    let level = Level::new(LEVEL_MAX).ok_or("the highest zstd level is not a level")?;
     let policy = Policy {
         codec: Codec::Zstd {
             level,
