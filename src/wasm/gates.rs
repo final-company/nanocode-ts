@@ -223,7 +223,6 @@ pub fn configure_snapshots(snapshots: bool) {
         nanocode::gates::log::sim::write_snapshots_at(
             nanocode::gates::log::formats::CHUNKED_SNAPSHOT,
         );
-        nanocode::gates::log::sim::release_snapshot_turns(true);
     }
 }
 
