@@ -559,6 +559,23 @@ function program(path: string): string {
   return name.includes('/') ? path : name
 }
 
+function fsMaxFileBytes(fs: FileSystem): number | undefined {
+  return 'maxFileBytes' in fs && typeof (fs as { maxFileBytes?: unknown }).maxFileBytes === 'number'
+    ? (fs as { maxFileBytes: number }).maxFileBytes
+    : undefined
+}
+
+const pythonPrograms = new Set(['python', 'python3', 'pytest', 'uv', 'uvx'])
+
+function isPythonInvocation(argv: readonly string[]): boolean {
+  const cmd = program(argv[0] ?? '')
+  if (pythonPrograms.has(cmd) || /^python3?(?:\.\d+)?$/.test(cmd)) return true
+  const script = shellScript(argv)
+  if (script !== undefined)
+    return /(?:^|[;&|(\s])(?:\/[^\s/]+\/)?(?:python3?(?:\.\d+)?|pytest|uvx?)(?:\s|$)/.test(script)
+  return false
+}
+
 async function executeRust(
   ctx: CommandContext,
   module: WebAssembly.Module,
@@ -575,7 +592,9 @@ async function executeRust(
     stepsPerMs: number | undefined
   },
 ): Promise<number | 'sci'> {
-  const limit = Math.min(options.maxBytes, Math.floor(ctx.limits.maxMemoryBytes / 2))
+  const fsFileLimit = fsMaxFileBytes(ctx.fs)
+  const limit =
+    fsFileLimit === undefined ? options.maxBytes : Math.min(options.maxBytes, fsFileLimit)
   const cpuMs = Math.min(ctx.limits.timeoutMs, options.cpuMs ?? ctx.limits.timeoutMs)
   const deadline = Date.now() + ctx.limits.timeoutMs
   const cache = ctx.fs.sync ? undefined : RustPython.layered(ctx.fs, { limits: ctx.limits })
@@ -646,7 +665,7 @@ async function executeRust(
       kept: undefined,
       limits: {
         depth: ctx.limits.maxCallDepth,
-        file: ctx.limits.maxMemoryBytes,
+        file: fsFileLimit ?? Math.max(options.maxBytes, ctx.limits.maxMemoryBytes),
         fuel: ctx.limits.maxCommands,
         memory: ctx.limits.maxMemoryBytes,
         operations: ctx.limits.maxFileOperations,
@@ -817,7 +836,7 @@ async function executeRust(
     return exited
   }
   const nests = (child: RustPython.Child) =>
-    child.argv.some((word) => word.includes('python')) &&
+    isPythonInvocation(child.argv) &&
     !RustPython.fits(module, ctx.limits.maxMemoryBytes, options.maxConcurrency)
   const resumed = async (
     child: RustPython.Child,

@@ -155,6 +155,12 @@ const builtinCommands: Record<string, Command.Handler> = {
 
 export const commandNames = Object.keys(builtinCommands).sort()
 
+function fileLimitOf(fs: FileSystem.FileSystem, fallback: number): number {
+  return 'maxFileBytes' in fs && typeof (fs as { maxFileBytes?: unknown }).maxFileBytes === 'number'
+    ? (fs as { maxFileBytes: number }).maxFileBytes
+    : fallback
+}
+
 export async function create(options: create.Options = {}): Promise<Bash> {
   if (options.codec) useCodec(options.codec)
   const fs = options.fs ?? MemoryFileSystem.create({ files: options.files })
@@ -255,7 +261,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
         kept: undefined,
         limits: {
           depth: limits.maxCallDepth,
-          file: limits.maxMemoryBytes,
+          file: fileLimitOf(request.fs, limits.maxMemoryBytes),
           fuel: limits.maxCommands,
           memory: limits.maxMemoryBytes,
           operations: limits.maxFileOperations,
@@ -466,7 +472,12 @@ export async function create(options: create.Options = {}): Promise<Bash> {
         durationMs: Date.now() - started,
         outputTruncated: truncated,
       })
-      return { stdout: display(stdout.text()), stderr: display(stderr.text()), exitCode, truncated }
+      return {
+        stdout: display(stdout.text()),
+        stderr: display(stderr.text()),
+        exitCode,
+        truncated,
+      }
     },
 
     fs,
@@ -553,7 +564,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
           identity: Psh.identity(env),
           limits: {
             depth: limits.maxCallDepth,
-            file: limits.maxMemoryBytes,
+            file: fileLimitOf(fs, limits.maxMemoryBytes),
             fuel: limits.maxCommands,
             memory: limits.maxMemoryBytes,
             operations: limits.maxFileOperations,

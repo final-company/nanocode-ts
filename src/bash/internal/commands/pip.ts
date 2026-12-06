@@ -1573,7 +1573,7 @@ async function requirementsFile(
 }
 
 const usage =
-  'Usage: pip install [-U] [--no-deps] [--pre] [-q] [-r FILE] [-e DIR] PACKAGE|URL|PATH...\n       pip uninstall [-y] PACKAGE...\n       pip list | pip freeze | pip show PACKAGE... | pip check\n'
+  'Usage: pip install [-U] [--no-deps] [--pre] [-q] [-r FILE] [-e DIR] PACKAGE|URL|PATH...\n       pip download [-d DIR] [--no-deps] [--no-binary SPEC] [--only-binary SPEC] [--pre] [-q] PACKAGE...\n       pip uninstall [-y] PACKAGE...\n       pip list | pip freeze | pip show PACKAGE... | pip check\n'
 
 const valued = new Set([
   '-i',
@@ -1607,6 +1607,118 @@ const valued = new Set([
   '--format',
   '--exclude',
 ])
+
+function matchesBinarySpec(spec: readonly string[], key: string): boolean {
+  return spec.some((item) => item === ':all:' || normalize(item) === key)
+}
+
+async function ensureDownloadDir(fs: FileSystem, dir: string): Promise<void> {
+  const parts = dir.split('/').filter(Boolean)
+  let cur = ''
+  for (const part of parts) {
+    cur += '/' + part
+    await fs.mkdir(cur).catch(() => {})
+  }
+}
+
+async function downloadPackages(
+  ctx: CommandContext,
+  rest: string[],
+  quietGlobal: boolean,
+): Promise<number> {
+  let quiet = quietGlobal
+  let pre = false
+  let dest = ctx.cwd
+  const noBinary: string[] = []
+  const onlyBinary: string[] = []
+  const specs: string[] = []
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!
+    const [flag, inline] =
+      arg.startsWith('--') && arg.includes('=')
+        ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]
+        : [arg, undefined]
+    if (/^-q+$/.test(flag) || flag === '--quiet') quiet = true
+    else if (flag === '--pre') pre = true
+    else if (flag === '-d' || flag === '--dest' || flag === '--destination-directory')
+      dest = ctx.resolve(inline ?? rest[++i] ?? '.')
+    else if (flag === '--no-binary')
+      noBinary.push(
+        ...(inline ?? rest[++i] ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )
+    else if (flag === '--only-binary')
+      onlyBinary.push(
+        ...(inline ?? rest[++i] ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )
+    else if (flag === '-r' || flag === '--requirement')
+      specs.push(...(await requirementsFile(ctx, inline ?? rest[++i])))
+    else if (valued.has(flag)) {
+      if (inline === undefined) i++
+    } else if (flag.startsWith('-')) continue
+    else specs.push(arg)
+  }
+  if (!specs.length)
+    throw new CommandError(
+      'You must give at least one requirement to download (see "pip help download")',
+      1,
+    )
+  if (!ctx.fetch) throw new CommandError('network access is not available in this shell', 1)
+  const say = (line: string) => {
+    if (!quiet) ctx.stdout.write(line + '\n')
+  }
+  await ensureDownloadDir(ctx.fs, dest)
+  for (const spec of specs) {
+    const requirement = parseRequirement(spec)
+    const key = normalize(requirement.name)
+    say('Collecting ' + spelled(requirement))
+    const proj = await project(ctx, key, requirement)
+    const candidates = Object.entries(proj.releases)
+      .map(([text, files]) => ({
+        text,
+        version: parseVersion(text),
+        files: files.filter((file) => !file.yanked),
+      }))
+      .filter(
+        (entry): entry is { text: string; version: Version; files: ReleaseFile[] } =>
+          entry.version !== undefined &&
+          entry.files.length > 0 &&
+          satisfies(entry.text, requirement.specs),
+      )
+      .sort((a, b) => compare(b.version, a.version))
+    const stable = candidates.filter((entry) => !prerelease(entry.version))
+    const pool = pre || !stable.length ? candidates : stable
+    const wantSource = matchesBinarySpec(noBinary, key)
+    const wantBinary = matchesBinarySpec(onlyBinary, key)
+    let chosenFile: ReleaseFile | undefined
+    for (const entry of pool) {
+      const sdist = entry.files.find(
+        (f) => f.packagetype === 'sdist' && /\.(tar\.gz|tgz|zip)$/i.test(f.filename),
+      )
+      const wheel =
+        entry.files.find(
+          (f) => f.packagetype === 'bdist_wheel' && /-none-any\.whl$/i.test(f.filename),
+        ) ?? entry.files.find((f) => f.packagetype === 'bdist_wheel')
+      if (wantSource) chosenFile = sdist
+      else if (wantBinary) chosenFile = wheel
+      else chosenFile = wheel ?? sdist
+      if (chosenFile) break
+    }
+    if (!chosenFile)
+      throw new CommandError('No matching distribution found for ' + spelled(requirement), 1)
+    say('  Downloading ' + chosenFile.filename)
+    const data = await download(ctx, chosenFile.url)
+    const target = dest === '/' ? '/' + chosenFile.filename : dest + '/' + chosenFile.filename
+    await ctx.fs.write(target, data)
+    say('Saved ' + target)
+  }
+  return 0
+}
 
 export async function pip(
   ctx: CommandContext,
@@ -1804,7 +1916,8 @@ export async function pip(
     return 0
   }
   if (command === 'cache' || command === 'config') return 0
-  if (command === 'download' || command === 'wheel')
+  if (command === 'download') return downloadPackages(ctx, rest, quietGlobal)
+  if (command === 'wheel')
     throw new CommandError(
       command + ' is not supported here: pip install puts packages straight into ' + sitePackages,
       1,

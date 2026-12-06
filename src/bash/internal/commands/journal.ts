@@ -29,7 +29,8 @@ export type Mark = { readonly first: number; readonly changes: number }
 
 export function create(base: SyncFileSystem, options: { bytes: number }): Journal {
   let log: (readonly [string, Effects])[] = []
-  let seen = new Set<string>()
+  const seen = new Map<string, number>()
+  let markFloor = 0
   let changed: string[] = []
   let held = 0
   let full = false
@@ -51,14 +52,15 @@ export function create(base: SyncFileSystem, options: { bytes: number }): Journa
   }
   const record = (path: string) => {
     changed.push(path)
-    if (full || seen.has(path)) return
+    if (full || (seen.get(path) ?? -1) >= markFloor) return
     const taken: [string, Entry | null][] = []
     snapshot(path, taken)
     if (held > options.bytes) {
       full = true
       return
     }
-    for (const [at] of taken) seen.add(at)
+    const index = log.length
+    for (const [at] of taken) seen.set(at, index)
     log.push([path, taken])
   }
   const files: SyncFileSystem = {
@@ -115,13 +117,17 @@ export function create(base: SyncFileSystem, options: { bytes: number }): Journa
     },
     clear() {
       log = []
-      seen = new Set()
+      seen.clear()
+      markFloor = 0
       changed = []
       held = 0
       full = false
     },
     files,
-    mark: () => ({ first: log.length, changes: changed.length }),
+    mark: () => {
+      markFloor = log.length
+      return { first: log.length, changes: changed.length }
+    },
     overflowed: () => full,
     replay: (effects) => restore(files, effects),
     rollback(mark) {
@@ -129,8 +135,10 @@ export function create(base: SyncFileSystem, options: { bytes: number }): Journa
       changed.length = Math.min(changed.length, mark.changes)
       for (const [, taken] of log.splice(mark.first).reverse()) {
         restore(base, taken)
-        for (const [at] of taken) seen.delete(at)
       }
+      seen.clear()
+      for (let i = 0; i < log.length; i++) for (const [at] of log[i]![1]) seen.set(at, i)
+      markFloor = Math.min(markFloor, log.length)
     },
     touched: (mark) => [...new Set(changed.slice(mark.changes))],
   }
