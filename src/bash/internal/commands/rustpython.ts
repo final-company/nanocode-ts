@@ -888,6 +888,7 @@ type RunOptions = {
   maxConcurrency?: number | undefined
   maxRetainBytes?: number | undefined
   request: Request
+  signal?: AbortSignal | undefined
   stopped: () => boolean
   tape?: Tape
 }
@@ -902,17 +903,59 @@ const semaphores = new WeakMap<WebAssembly.Module, Semaphore>()
 async function acquire(
   module: WebAssembly.Module,
   maxConcurrency: number | undefined,
-): Promise<(() => void) | undefined> {
+  options: { signal?: AbortSignal | undefined; stopped: () => boolean; timeMs?: number },
+): Promise<(() => void) | 'cancelled' | undefined> {
   if (maxConcurrency === undefined || maxConcurrency <= 0) return undefined
+  const deadline =
+    options.timeMs !== undefined && Number.isFinite(options.timeMs)
+      ? Date.now() + Math.max(0, options.timeMs)
+      : undefined
+  const cancelled = () =>
+    Boolean(options.signal?.aborted) ||
+    options.stopped() ||
+    (deadline !== undefined && Date.now() >= deadline)
+  if (cancelled()) return 'cancelled'
   let state = semaphores.get(module)
   if (!state) {
     state = { active: 0, waiters: [] }
     semaphores.set(module, state)
   }
   while (state.active >= maxConcurrency) {
-    await new Promise<void>((resolve) => {
-      state.waiters.push(resolve)
+    if (cancelled()) return 'cancelled'
+    const remaining = deadline === undefined ? undefined : Math.max(0, deadline - Date.now())
+    const woke = await new Promise<'ready' | 'cancelled'>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        options.signal?.removeEventListener('abort', onCancel)
+        if (timer !== undefined) clearTimeout(timer)
+      }
+      const onReady = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve('ready')
+      }
+      const onCancel = () => {
+        if (settled) return
+        settled = true
+        const idx = state!.waiters.indexOf(onReady)
+        if (idx !== -1) state!.waiters.splice(idx, 1)
+        cleanup()
+        resolve('cancelled')
+      }
+      state!.waiters.push(onReady)
+      options.signal?.addEventListener('abort', onCancel, { once: true })
+      if (remaining !== undefined) timer = setTimeout(onCancel, remaining)
+      if (cancelled()) onCancel()
     })
+    if (woke === 'cancelled' || cancelled()) {
+      if (woke === 'ready' && state.active < maxConcurrency) {
+        const next = state.waiters.shift()
+        if (next) next()
+      }
+      return 'cancelled'
+    }
   }
   state.active++
   let released = false
@@ -1028,7 +1071,13 @@ export async function run(
   module: WebAssembly.Module,
   options: RunOptions & { spawn?: Spawn },
 ): Promise<Ran> {
-  const done = await acquire(module, options.maxConcurrency)
+  const done = await acquire(module, options.maxConcurrency, {
+    signal: options.signal,
+    stopped: options.stopped,
+    timeMs: options.request.timeMs,
+  })
+  if (done === 'cancelled')
+    return { kind: 'cancelled', stderr: new Uint8Array(), stdout: new Uint8Array() }
   let instance: Instance | undefined
   try {
     instance = await take(module, options.fresh)
@@ -1053,7 +1102,13 @@ export async function runAsync(
   module: WebAssembly.Module,
   options: RunOptions & { retry?: () => Promise<boolean>; spawn?: Suspended },
 ): Promise<Ran> {
-  const done = await acquire(module, options.maxConcurrency)
+  const done = await acquire(module, options.maxConcurrency, {
+    signal: options.signal,
+    stopped: options.stopped,
+    timeMs: options.request.timeMs,
+  })
+  if (done === 'cancelled')
+    return { kind: 'cancelled', stderr: new Uint8Array(), stdout: new Uint8Array() }
   let instance: Instance | undefined
   try {
     instance = await take(module, options.fresh)

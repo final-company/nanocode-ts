@@ -1,5 +1,5 @@
 import { CommandError, type CommandContext, type CommandHandler } from '../Shell.ts'
-import { FsError, type FileSystem } from '../../FileSystem.ts'
+import { FsError, type FileSystem, type SyncFileSystem } from '../../FileSystem.ts'
 import { breathe, decode, encode, parentOf } from '../Fs.ts'
 import * as Psh from '../Psh.ts'
 import { mkdirs } from './files.ts'
@@ -551,7 +551,7 @@ function shellScript(argv: readonly string[]): string | undefined {
 
 const refusedStatus = 126
 
-const programs = ['/usr/bin/', '/bin/', '/usr/sbin/', '/sbin/']
+const programs = ['/usr/local/bin/', '/usr/bin/', '/bin/', '/usr/sbin/', '/sbin/']
 
 function program(path: string): string {
   const directory = programs.find((prefix) => path.startsWith(prefix))
@@ -566,13 +566,183 @@ function fsMaxFileBytes(fs: FileSystem): number | undefined {
 }
 
 const pythonPrograms = new Set(['python', 'python3', 'pytest', 'uv', 'uvx'])
+const shellPrograms = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'ksh'])
 
-function isPythonInvocation(argv: readonly string[]): boolean {
-  const cmd = program(argv[0] ?? '')
+function baseName(path: string): string {
+  const slash = path.lastIndexOf('/')
+  return slash === -1 ? path : path.slice(slash + 1)
+}
+
+function skipOptions(argv: readonly string[], valueFlags: ReadonlySet<string>, start = 1): number {
+  let i = start
+  while (i < argv.length) {
+    const arg = argv[i]!
+    if (arg === '--') return i + 1
+    if (!arg.startsWith('-') || arg === '-') return i
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=')
+      const flag = eq === -1 ? arg : arg.slice(0, eq)
+      i += eq === -1 && valueFlags.has(flag) ? 2 : 1
+    } else if (valueFlags.has(arg)) {
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  return i
+}
+
+const timeoutValueFlags = new Set(['-k', '--kill-after', '-s', '--signal'])
+const envValueFlags = new Set([
+  '-u',
+  '--unset',
+  '-C',
+  '--chdir',
+  '-S',
+  '--split-string',
+  '--block-signal',
+  '--default-signal',
+  '--ignore-signal',
+])
+const niceValueFlags = new Set(['-n', '--adjustment'])
+const timeValueFlags = new Set(['-f', '--format', '-o', '--output'])
+const execValueFlags = new Set(['-a'])
+const stdbufValueFlags = new Set(['-i', '-o', '-e', '--input', '--output', '--error'])
+const ioniceValueFlags = new Set(['-c', '-n', '-p', '-P', '-u', '--class', '--classdata'])
+const sudoValueFlags = new Set([
+  '-u',
+  '-g',
+  '-C',
+  '-D',
+  '-h',
+  '-p',
+  '-r',
+  '-t',
+  '-T',
+  '-U',
+  '-c',
+  '--user',
+  '--group',
+  '--chdir',
+])
+
+function unwrapCommand(argv: readonly string[]): readonly string[] {
+  let cur = argv
+  for (let depth = 0; depth < 8 && cur.length > 0; depth++) {
+    const cmd = baseName(cur[0]!)
+    if (cmd === 'timeout') {
+      const i = skipOptions(cur, timeoutValueFlags)
+      // Skip the required duration operand.
+      cur = cur.slice(i + 1)
+      continue
+    }
+    if (cmd === 'env') {
+      let i = skipOptions(cur, envValueFlags)
+      while (i < cur.length && (cur[i] === '-' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(cur[i]!))) i++
+      cur = cur.slice(i)
+      continue
+    }
+    if (cmd === 'nice') {
+      cur = cur.slice(skipOptions(cur, niceValueFlags))
+      continue
+    }
+    if (cmd === 'nohup') {
+      cur = cur[1] === '--' ? cur.slice(2) : cur.slice(1)
+      continue
+    }
+    if (cmd === 'setsid') {
+      cur = cur.slice(skipOptions(cur, new Set()))
+      continue
+    }
+    if (cmd === 'time') {
+      cur = cur.slice(skipOptions(cur, timeValueFlags))
+      continue
+    }
+    if (cmd === 'exec') {
+      cur = cur.slice(skipOptions(cur, execValueFlags))
+      continue
+    }
+    if (cmd === 'command') {
+      let i = 1
+      while (i < cur.length && cur[i]!.startsWith('-') && cur[i] !== '-') {
+        const arg = cur[i]!
+        if (arg === '--') {
+          i++
+          break
+        }
+        if (arg.includes('v') || arg.includes('V')) return []
+        i++
+      }
+      cur = cur.slice(i)
+      continue
+    }
+    if (cmd === 'stdbuf') {
+      cur = cur.slice(skipOptions(cur, stdbufValueFlags))
+      continue
+    }
+    if (cmd === 'ionice') {
+      cur = cur.slice(skipOptions(cur, ioniceValueFlags))
+      continue
+    }
+    if (cmd === 'sudo' || cmd === 'runuser') {
+      let i = skipOptions(cur, sudoValueFlags)
+      while (i < cur.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(cur[i]!)) i++
+      cur = cur.slice(i)
+      continue
+    }
+    break
+  }
+  return cur
+}
+
+function extractShellScript(argv: readonly string[]): string | undefined {
+  const cmd = baseName(argv[0] ?? '')
+  if (!shellPrograms.has(cmd)) return undefined
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === '--') return undefined
+    if (arg === '-o' || arg === '+o') {
+      i++
+      continue
+    }
+    if (arg === '-c') return argv[i + 1]
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      if (arg.includes('c')) return argv[i + 1]
+      continue
+    }
+    if (arg.startsWith('+')) continue
+    return undefined
+  }
+  return undefined
+}
+
+function hasPythonShebang(files: SyncFileSystem, cwd: string, cmd: string): boolean {
+  if (!cmd.includes('/')) return false
+  const path = cmd.startsWith('/') ? cmd : (cwd === '/' ? '' : cwd) + '/' + cmd
+  try {
+    const bytes = files.read(path)
+    const end = Math.min(bytes.length, 128)
+    const line = decode(bytes.subarray(0, end)).split('\n', 1)[0] ?? ''
+    return line.startsWith('#!') && /\bpython3?(?:\.\d+)?\b/.test(line)
+  } catch {
+    return false
+  }
+}
+
+function isPythonInvocation(
+  argv: readonly string[],
+  context?: { cwd: string; files: SyncFileSystem },
+): boolean {
+  const inner = unwrapCommand(argv)
+  const first = inner[0] ?? ''
+  const cmd = baseName(first)
   if (pythonPrograms.has(cmd) || /^python3?(?:\.\d+)?$/.test(cmd)) return true
-  const script = shellScript(argv)
+  const script = extractShellScript(inner)
   if (script !== undefined)
-    return /(?:^|[;&|(\s])(?:\/[^\s/]+\/)?(?:python3?(?:\.\d+)?|pytest|uvx?)(?:\s|$)/.test(script)
+    return /(?:^|[;&|(\s`"'])(?:[^\s;&|(`"']*\/)?(?:python3?(?:\.\d+)?|pytest|uvx?)(?=$|[\s;&|)`"'])/.test(
+      script,
+    )
+  if (context && hasPythonShebang(context.files, context.cwd, first)) return true
   return false
 }
 
@@ -784,6 +954,7 @@ async function executeRust(
             : { maxRetainBytes: options.maxRetainBytes }),
           request: request(),
           retry,
+          signal: ctx.signal,
           spawn: suspended,
           stopped,
           tape,
@@ -799,6 +970,7 @@ async function executeRust(
               ? {}
               : { maxRetainBytes: options.maxRetainBytes }),
             request: request(),
+            signal: ctx.signal,
             spawn,
             stopped,
             tape,
@@ -836,7 +1008,7 @@ async function executeRust(
     return exited
   }
   const nests = (child: RustPython.Child) =>
-    isPythonInvocation(child.argv) &&
+    isPythonInvocation(child.argv, { cwd: child.cwd, files }) &&
     !RustPython.fits(module, ctx.limits.maxMemoryBytes, options.maxConcurrency)
   const resumed = async (
     child: RustPython.Child,
