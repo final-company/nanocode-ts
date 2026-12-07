@@ -441,7 +441,57 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       delayedRecovered.frame && delayedRecovered.frame.includes('recovered-cell-yield'),
       'handRecover did not await and return delayed reply across DO restart',
     )
-    ops += 4
+
+    const longWaitFrame = JSON.stringify({
+      type: 'request',
+      id: 44,
+      operation: {
+        Wait: {
+          context: { call_id: 'call-wait-' + seed, session_id: 's-hand' },
+          input: JSON.stringify({ cell_id: '1', yield_time_ms: 180_000 }),
+        },
+      },
+    })
+    const recordedBefore = Date.now()
+    await session.handRecord({
+      connection: (await session.handList({ scope: 'owner' })).hands[0]!.connection,
+      epoch,
+      request: { frames: [longWaitFrame], op: 'remote_send' },
+      scope: 'owner',
+    })
+    const waitRow = doState.storage.sql
+      .exec<{ deadline: number }>(
+        'SELECT deadline FROM hand_requests WHERE id = ? AND session_id = ?',
+        44,
+        's-hand',
+      )
+      .toArray()[0]
+    assert.ok(
+      waitRow && waitRow.deadline >= recordedBefore + 180_000,
+      'handRecord did not include Wait yield_time_ms in hand_requests.deadline',
+    )
+    const awaitUpdate = JSON.stringify({
+      id: 44,
+      type: 'update',
+      update: { await_ms: 420_000 },
+    })
+    await session.webSocketMessage(s3 as unknown as WebSocket, awaitUpdate)
+    const extendedRow = doState.storage.sql
+      .exec<{ deadline: number }>(
+        'SELECT deadline FROM hand_requests WHERE id = ? AND session_id = ?',
+        44,
+        's-hand',
+      )
+      .toArray()[0]
+    assert.ok(
+      extendedRow && extendedRow.deadline >= recordedBefore + 420_000,
+      'recordHandReply did not extend hand_requests.deadline on await_ms update',
+    )
+    await session.webSocketMessage(
+      s3 as unknown as WebSocket,
+      JSON.stringify({ delivered: true, id: 44, output: 'wait-done', type: 'reply' }),
+    )
+    ops += 7
 
     const liveWs = doState.getWebSockets('hand')[0]!
     await session.webSocketClose(liveWs as unknown as WebSocket, Remote.handLeft, 'shutdown')

@@ -91,6 +91,7 @@ try {
         'test/python-sci-remote.test.ts',
         'test/board*.test.ts',
         'test/cloudflare-bundle.test.ts',
+        'test/cloudflare-hand-deadline.test.ts',
         'test/cloudflare-sql-limit.test.ts',
         'test/cloudflare-transport.test.ts',
         'test/event-hub.test.ts',

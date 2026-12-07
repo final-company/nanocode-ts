@@ -311,12 +311,130 @@ function advertisedNameOf(catalog: string | undefined): string | undefined {
   }
 }
 
-function requestedYield(operation: unknown): number {
-  const op = operation as { timeout_ms?: unknown; yield_time_ms?: unknown } | null
-  const value = op?.yield_time_ms ?? op?.timeout_ms
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
-    ? Math.min(value, 600_000)
-    : 0
+const defaultYieldMs = 10_000
+
+const maxAwaitExtendMs = 600_000
+
+function yieldValueMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : undefined
+}
+
+function parseJsonObject(text: unknown): Record<string, unknown> | undefined {
+  if (typeof text !== 'string') return undefined
+  try {
+    const parsed = JSON.parse(text) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function parseExecPragma(source: unknown): Record<string, unknown> | undefined {
+  if (typeof source !== 'string') return undefined
+  const newline = source.indexOf('\n')
+  const first = (newline === -1 ? source : source.slice(0, newline)).trimStart()
+  if (!first.startsWith('// @exec:')) return undefined
+  return parseJsonObject(first.slice('// @exec:'.length))
+}
+
+function requestedYield(options: { kind: string; operation: unknown }): number {
+  if (typeof options.operation !== 'object' || options.operation === null) return 0
+  const op = options.operation as Record<string, unknown>
+  const variant = options.kind.toLowerCase()
+  if (variant === 'call') {
+    const runTime = yieldValueMs(op.run_time_ms)
+    if (runTime !== undefined) return runTime
+    const input =
+      typeof op.input === 'object' && op.input !== null
+        ? (op.input as Record<string, unknown>)
+        : undefined
+    const explicit = yieldValueMs(input?.yield_time_ms)
+    if (op.name === 'exec_command' || op.name === 'write_stdin') {
+      const context =
+        typeof op.context === 'object' && op.context !== null
+          ? (op.context as Record<string, unknown>)
+          : undefined
+      const settings =
+        typeof context?.tool_settings === 'object' && context.tool_settings !== null
+          ? (context.tool_settings as Record<string, unknown>)
+          : undefined
+      const minWait = yieldValueMs(settings?.min_wait_ms)
+      const ms =
+        explicit !== undefined && minWait !== undefined
+          ? Math.max(explicit, minWait)
+          : (explicit ?? minWait)
+      if (ms !== undefined) return Math.min(ms, maxAwaitExtendMs)
+    } else if (op.name === 'bash') {
+      const secs = yieldValueMs(input?.timeout)
+      return secs !== undefined && secs > 0
+        ? Math.min(secs * 1_000, maxAwaitExtendMs)
+        : maxAwaitExtendMs
+    }
+    return explicit ?? 0
+  }
+  if (variant === 'notices') return yieldValueMs(op.yield_time_ms) ?? 0
+  if (variant === 'wait') {
+    const parsed = parseJsonObject(op.input)
+    if (parsed?.terminate === true) return 0
+    return yieldValueMs(parsed?.yield_time_ms) ?? defaultYieldMs
+  }
+  if (variant === 'execute' || variant === 'exec') {
+    const pragma = parseExecPragma(op.source)
+    const fromPragma = yieldValueMs(pragma?.yield_time_ms)
+    if (fromPragma !== undefined) return fromPragma
+    const direct = yieldValueMs(op.yield_time_ms ?? op.timeout_ms)
+    return direct ?? defaultYieldMs
+  }
+  return yieldValueMs(op.yield_time_ms ?? op.timeout_ms) ?? 0
+}
+
+function updateExtension(update: unknown): {
+  awaitOnly: boolean
+  extendMs: number | undefined
+} {
+  if (typeof update !== 'object' || update === null)
+    return { awaitOnly: false, extendMs: undefined }
+  const record = update as Record<string, unknown>
+  const awaitMs = yieldValueMs(record.await_ms)
+  if (awaitMs !== undefined)
+    return { awaitOnly: true, extendMs: Math.min(awaitMs, maxAwaitExtendMs) }
+  if (record.completed !== undefined || record.notification !== undefined)
+    return { awaitOnly: false, extendMs: undefined }
+  const input =
+    typeof record.input === 'object' && record.input !== null
+      ? (record.input as Record<string, unknown>)
+      : undefined
+  if (!input) return { awaitOnly: false, extendMs: undefined }
+  if (record.name === 'Bash') {
+    if (input.run_in_background === true) return { awaitOnly: false, extendMs: undefined }
+    if (input.timeout === undefined) return { awaitOnly: false, extendMs: maxAwaitExtendMs }
+    const ms = yieldValueMs(input.timeout)
+    return {
+      awaitOnly: false,
+      extendMs: ms !== undefined && ms > 0 ? Math.min(ms, maxAwaitExtendMs) : undefined,
+    }
+  }
+  if (record.name === 'bash') {
+    if (input.timeout === undefined) return { awaitOnly: false, extendMs: maxAwaitExtendMs }
+    const secs = yieldValueMs(input.timeout)
+    return {
+      awaitOnly: false,
+      extendMs:
+        secs !== undefined && secs > 0 ? Math.min(secs * 1_000, maxAwaitExtendMs) : undefined,
+    }
+  }
+  if (record.name === 'exec_command' || record.name === 'write_stdin') {
+    const ms = yieldValueMs(input.yield_time_ms)
+    return {
+      awaitOnly: false,
+      extendMs: ms !== undefined && ms > 0 ? Math.min(ms, maxAwaitExtendMs) : undefined,
+    }
+  }
+  return { awaitOnly: false, extendMs: undefined }
 }
 
 function resetAfterDelete(error: unknown): boolean {
@@ -449,6 +567,7 @@ export function compose<E extends Env>(
   const remoteRunner = composeOptions?.remoteRunner === true
   const selfPrefix = (options.selfPathPrefix ?? '').replace(/\/+$/, '')
   const effectiveRecoveryDelayMs = options.recoveryDelayMs ?? recoveryDelayMs
+  const effectiveRemoteTimeoutMs = options.remoteTimeoutMs ?? remoteTimeoutMs
   const recoverSliceMs = options.recoverSliceMs ?? 25 * 60_000
   const recoverHardCapMs =
     options.recoverHardCapMs ??
@@ -933,7 +1052,10 @@ export function compose<E extends Env>(
       } else if (request.active) {
         this.touchLeaseActive(
           leased.epoch,
-          this.leaseRequestId ?? pendingTurns[0]?.request_id ?? this.lastActiveRequestId ?? undefined,
+          this.leaseRequestId ??
+            pendingTurns[0]?.request_id ??
+            this.lastActiveRequestId ??
+            undefined,
         )
       }
       const child = this.metadata.get('child')
@@ -1341,8 +1463,11 @@ export function compose<E extends Env>(
       if (connectedNow !== undefined && runtimeOf(connectedNow.executor.catalog) !== row.runtime)
         return { frame: null, kind: 'recovered' }
       const key = handRequestKey(row.hand, row.runtime, row.id)
-      const deadline = Math.max(row.deadline, Date.now() + Math.min(remoteTimeoutMs, 5_000))
-      const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryDelayMs / 2)))
+      const minDeadline = Math.max(
+        row.deadline,
+        Date.now() + Math.min(effectiveRemoteTimeoutMs, 5_000),
+      )
+      const tickMs = Math.min(1_000, Math.max(50, Math.floor(effectiveRecoveryDelayMs / 2)))
       return new Promise((resolve) => {
         const waiters = this.handReplies.get(key) ?? new Set()
         this.handReplies.set(key, waiters)
@@ -1379,6 +1504,7 @@ export function compose<E extends Env>(
           const connected = this.hands.get(row.scope)?.get(row.hand)
           const restarted =
             connected !== undefined && runtimeOf(connected.executor.catalog) !== row.runtime
+          const deadline = Math.max(minDeadline, this.handRequested.get(key) ?? 0)
           if (restarted || Date.now() > deadline) finish({ frame: null, kind: 'recovered' })
         }, tickMs)
       })
@@ -1953,8 +2079,8 @@ export function compose<E extends Env>(
       const hash = connection.lastIndexOf('#')
       const hand = hash > 0 ? connection.slice(0, hash) : connection
       const key = `${scope}\0${hand}`
-      const deadline = Date.now() + remoteTimeoutMs
-      const tickMs = Math.min(1_000, Math.max(50, Math.floor(recoveryDelayMs / 2)))
+      const deadline = Date.now() + effectiveRemoteTimeoutMs
+      const tickMs = Math.min(1_000, Math.max(50, Math.floor(effectiveRecoveryDelayMs / 2)))
       let cancelled = false
       let wakeNow: (() => void) | undefined
       const onCancel = () => {
@@ -2025,7 +2151,7 @@ export function compose<E extends Env>(
       return {
         max_frame_bytes: remoteMaxFrameBytes,
         resumes: true,
-        timeout_ms: remoteTimeoutMs,
+        timeout_ms: effectiveRemoteTimeoutMs,
       }
     }
 
@@ -2138,21 +2264,37 @@ export function compose<E extends Env>(
 
     private recordHandReply(socket: WebSocket, text: string): void {
       if (!this.tables.has('hand_requests')) return
-      if (!text.startsWith('{"type":"update"') && !text.includes('"type":"reply"')) return
+      if (!text.includes('"type":"update"') && !text.includes('"type":"reply"')) return
       const attachment = socket.deserializeAttachment() as { connection?: string } | null
       const identity = attachment?.connection
         ? this.connections.get(attachment.connection)
         : undefined
       if (!identity?.runtime) return
-      let parsed: { id?: unknown; type?: unknown }
+      let parsed: { id?: unknown; type?: unknown; update?: unknown }
       try {
-        parsed = JSON.parse(text) as { id?: unknown; type?: unknown }
+        parsed = JSON.parse(text) as { id?: unknown; type?: unknown; update?: unknown }
       } catch {
         return
       }
       if (typeof parsed.id !== 'number') return
       const key = handRequestKey(identity.hand, identity.runtime, parsed.id)
       if (parsed.type === 'update') {
+        const extension = updateExtension(parsed.update)
+        if (extension.extendMs !== undefined && this.handRequested.has(key)) {
+          const candidate = Date.now() + effectiveRemoteTimeoutMs + extension.extendMs
+          const current = this.handRequested.get(key) ?? 0
+          if (candidate > current) {
+            this.handRequested.set(key, candidate)
+            this.ctx.storage.sql.exec(
+              'UPDATE hand_requests SET deadline = MAX(deadline, ?) WHERE hand = ? AND runtime = ? AND id = ?',
+              candidate,
+              identity.hand,
+              identity.runtime,
+              parsed.id,
+            )
+          }
+        }
+        if (extension.awaitOnly) return
         const entry = this.handUpdates.get(key)
         if (!entry || entry.overflowed) return
         const max = 16 * this.handLimits().max_frame_bytes
@@ -2220,7 +2362,7 @@ export function compose<E extends Env>(
       if (!identity?.runtime) return
       const refused = new Set(request.refused ?? [])
       const now = Date.now()
-      const timeout = remoteTimeoutMs
+      const timeout = effectiveRemoteTimeoutMs
       const rows: { call_id: string; deadline: number; id: number; session_id: string }[] = []
       for (const [index, frame] of (request.frames ?? []).entries()) {
         if (refused.has(index) || !frame.includes('"type":"request"')) continue
@@ -2234,7 +2376,9 @@ export function compose<E extends Env>(
         } catch {
           continue
         }
-        const operation = parsed.operation && Object.values(parsed.operation)[0]
+        const entry = parsed.operation ? Object.entries(parsed.operation)[0] : undefined
+        if (!entry) continue
+        const [kind, operation] = entry
         const context = (
           operation as { context?: { call_id?: unknown; session_id?: unknown } } | undefined
         )?.context
@@ -2247,7 +2391,7 @@ export function compose<E extends Env>(
           continue
         rows.push({
           call_id: context.call_id,
-          deadline: now + timeout + requestedYield(operation),
+          deadline: now + timeout + requestedYield({ kind, operation }),
           id: parsed.id,
           session_id: context.session_id,
         })
