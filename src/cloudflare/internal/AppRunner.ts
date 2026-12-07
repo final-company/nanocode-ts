@@ -2187,18 +2187,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
-      if (!unfinishedStatuses.has(found.report.status)) {
-        await persistTurnReport({
-          env: ref.env,
-          epoch: ref.epoch,
-          ref,
-          requestId,
-          runtime,
-          scope,
-          sessionId,
-          turnView: found,
-        })
-      }
       void remoteSql
       return found.report
     } finally {
