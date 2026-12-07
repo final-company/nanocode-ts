@@ -229,8 +229,13 @@ type ActiveDrive = {
   cancelled: Set<string>
   cancelRequested: Set<string>
   done: Promise<void>
+  epoch: number
   evictApplied: boolean
   evicting: boolean
+  hasHeartbeat: boolean
+  lastHeartbeatAt: number
+  lastProgressAt: number
+  release: () => void
   requestId: string
   runtime: AgentRuntime.AgentRuntime
   steer: (steer: Lease.PendingSteer) => Promise<void>
@@ -1132,8 +1137,48 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     IsolateMemory.setActive(entry.isolateId, isKeyActive(key))
   }
 
+  const effectiveRecoveryDelayMs = app.recoveryDelayMs ?? recoveryDelayMs
+  const driveStaleMs = Math.max(effectiveRecoveryDelayMs * 2, 100)
+  const readFreshMs = Math.min(
+    effectiveRecoveryDelayMs,
+    Math.max(Math.floor((effectiveRecoveryDelayMs * 2) / 3), 40),
+  )
+
+  function isDriveStale(active: ActiveDrive, now = Date.now()): boolean {
+    if (active.evicting || active.evictApplied || active.abort.signal.aborted) return true
+    if (!active.hasHeartbeat) return false
+    return now - Math.max(active.lastHeartbeatAt, active.lastProgressAt) >= driveStaleMs
+  }
+
+  function isDriveFreshForRead(active: ActiveDrive, now = Date.now()): boolean {
+    if (isDriveStale(active, now)) return false
+    if (!active.hasHeartbeat) return true
+    return now - Math.max(active.lastHeartbeatAt, active.lastProgressAt) < readFreshMs
+  }
+
+  async function reclaimZombieDrive(key: string, active: ActiveDrive): Promise<void> {
+    active.evicting = true
+    if (!active.abort.signal.aborted) active.abort.abort(new Error('stale drive reclaimed'))
+    active.release()
+    const held = warm.get(key)
+    if (held && held.runtime === active.runtime) {
+      warm.delete(key)
+      inUse.delete(key)
+      syncActive(key)
+      await retireRuntime(held.ref, held.runtime)
+      return
+    }
+    const isolateId = runtimeIsolateIds.get(active.runtime)
+    if (isolateId !== undefined) {
+      runtimeIsolateIds.delete(active.runtime)
+      IsolateMemory.unregister(isolateId)
+    }
+  }
+
   function isKeyActive(key: string): boolean {
-    return driving.has(key) || reading.has(key) || (inUse.get(key) ?? 0) > 0
+    const active = driving.get(key)
+    const liveDrive = active !== undefined && !isDriveStale(active)
+    return liveDrive || reading.has(key) || (inUse.get(key) ?? 0) > 0
   }
 
   function beginUse(key: string, session?: WarmSession<E>): void {
@@ -2014,14 +2059,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }): Promise<Contracts.TurnReport> {
     const { activeKey, descriptor, ref, remoteSql, requestId, runtime, scope, sessionId, slice } =
       driveOptions
+    const startedAt = Date.now()
     const driveEntry: ActiveDrive = {
       abort: ref.abort,
       cancelApplied: new Set<string>(),
       cancelled: ref.cancelled,
       cancelRequested: new Set<string>(),
       done: Promise.resolve(),
+      epoch: ref.epoch,
       evictApplied: false,
       evicting: false,
+      hasHeartbeat: Boolean(ref.stub.heartbeat),
+      lastHeartbeatAt: startedAt,
+      lastProgressAt: startedAt,
+      release: () => {},
       requestId,
       runtime,
       steer: (steer) => steerRunning(runtime, ref, driveEntry, steer),
@@ -2034,7 +2085,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     driving.set(activeKey, driveEntry)
     syncActive(activeKey)
 
-    const heartbeatMs = Math.max(25, Math.floor(recoveryDelayMs / 3))
+    const heartbeatMs = Math.max(25, Math.floor(effectiveRecoveryDelayMs / 3))
     // A cancel for the running turn reaches this drive through the heartbeat, so the runtime's own
     // cancel, which ends a model call still streaming, runs in the request context that drives it.
     const cancelling = new Set<string>()
@@ -2084,6 +2135,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             ref.abort.abort(new Error('runner lease moved'))
             return
           }
+          const now = Date.now()
+          driveEntry.lastHeartbeatAt = now
+          driveEntry.lastProgressAt = now
           if (typeof res.hand_version === 'number' && res.hand_version > ref.handVersion) {
             ref.handVersion = Math.max(ref.handVersion, res.hand_version)
             void ref.syncHands?.()
@@ -2107,12 +2161,25 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (heartbeat && typeof (heartbeat as unknown as { unref?: () => void }).unref === 'function') {
       ;(heartbeat as unknown as { unref: () => void }).unref()
     }
+    let released = false
+    const releaseDrive = () => {
+      if (released) return
+      released = true
+      clearInterval(cancelPoll)
+      if (heartbeat !== undefined) clearInterval(heartbeat)
+      if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
+      syncActive(activeKey)
+      ref.current = undefined
+      resolveDone()
+    }
+    driveEntry.release = releaseDrive
 
     let appliedThinking = descriptor.thinking
     const sliceStartedAt = Date.now()
     let sliceSteps = 0
     try {
       for (;;) {
+        driveEntry.lastProgressAt = Date.now()
         if (driveEntry.evicting || ref.abort.signal.aborted) throw new Error('session evicted')
         if (slice && sliceSteps > 0 && Date.now() - sliceStartedAt >= slice.maxDurationMs) {
           slice.yielded = true
@@ -2254,12 +2321,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void remoteSql
       return found.report
     } finally {
-      clearInterval(cancelPoll)
-      if (heartbeat !== undefined) clearInterval(heartbeat)
-      if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
-      syncActive(activeKey)
-      ref.current = undefined
-      resolveDone()
+      releaseDrive()
       if (driveEntry.evicting) {
         await retireRuntime(ref, runtime)
       }
@@ -2704,7 +2766,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     while (driving.has(key)) {
       const active = driving.get(key)
       if (!active) break
-      await active.done.catch(() => undefined)
+      if (isDriveStale(active)) {
+        await reclaimZombieDrive(key, active)
+        continue
+      }
+      if (active.hasHeartbeat) {
+        const remaining =
+          driveStaleMs - (Date.now() - Math.max(active.lastHeartbeatAt, active.lastProgressAt))
+        await settledWithin(active.done.catch(() => undefined), Math.max(50, remaining))
+      } else {
+        await active.done.catch(() => undefined)
+      }
     }
     const retireBytes = runtimeMemoryBudgetBytes
     const existing = warm.get(key)
@@ -3738,82 +3810,139 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 if (attempt === 0) continue
                 return json({ error: 'runner lease moved; retry request' }, 409)
               }
-              session.remoteSql.commitNext({ clear_pending_turn: requestId })
-              const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
-              const background = (async () => {
-                let ended = false
-                const finishUse = () => {
-                  if (ended) return
-                  ended = true
-                  endUse(key, session)
-                }
-                try {
-                  if (deferredQueued.length > 0) {
-                    await runQueued({
-                      activeKey: key,
-                      queued: deferredQueued,
-                      ref,
-                      remoteSql: session.remoteSql,
-                      runtime: session.runtime,
-                      scope,
-                      sessionId: session.sessionId,
-                      slice,
-                    })
+              const delegateLongTurnToRecover =
+                Boolean(env.SELF) &&
+                app.backgroundSliceMs === undefined &&
+                deferredQueued.length === 0 &&
+                (descriptor.thinking === 'max' || descriptor.thinking === 'xhigh')
+              if (delegateLongTurnToRecover) {
+                // High/max reasoning single-step model calls routinely exceed Cloudflare's 30s
+                // post-response ctx.waitUntil cap. Hand off immediately to DO alarm -> streaming
+                // SELF /recover (25m slice) so waitUntil never kills the drive or drops finally.
+                await stub.armRecoveryAlarm({ delay_ms: 0, handoff: true }).catch(() => undefined)
+                await evict(key, session)
+              } else {
+                session.remoteSql.commitNext({ clear_pending_turn: requestId })
+                const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
+                const hardCapMs =
+                  app.backgroundSliceMs !== undefined
+                    ? Math.max(app.backgroundSliceMs + 50, app.backgroundSliceMs * 4)
+                    : 24_000
+                const background = (async () => {
+                  let ended = false
+                  let hardCapped = false
+                  const finishUse = () => {
+                    if (ended) return
+                    ended = true
+                    endUse(key, session)
                   }
-                  if (!slice.yielded) {
-                    await driveToCompletion({
-                      activeKey: key,
-                      descriptor,
-                      ref,
-                      remoteSql: session.remoteSql,
-                      requestId,
-                      runtime: session.runtime,
-                      scope,
-                      sessionId: session.sessionId,
-                      slice,
+                  let triggerHardCap: (() => void) | undefined
+                  const hardCap = setTimeout(() => {
+                    hardCapped = true
+                    slice.yielded = true
+                    const reason = new Error('background waitUntil slice cap')
+                    if (!ref.abort.signal.aborted) ref.abort.abort(reason)
+                    ref.releaseHands()
+                    triggerHardCap?.()
+                  }, hardCapMs)
+                  try {
+                    const driveWork = (async () => {
+                      if (deferredQueued.length > 0) {
+                        await runQueued({
+                          activeKey: key,
+                          queued: deferredQueued,
+                          ref,
+                          remoteSql: session.remoteSql,
+                          runtime: session.runtime,
+                          scope,
+                          sessionId: session.sessionId,
+                          slice,
+                        })
+                      }
+                      if (!slice.yielded && !hardCapped) {
+                        await driveToCompletion({
+                          activeKey: key,
+                          descriptor,
+                          ref,
+                          remoteSql: session.remoteSql,
+                          requestId,
+                          runtime: session.runtime,
+                          scope,
+                          sessionId: session.sessionId,
+                          slice,
+                        })
+                      }
+                    })()
+                    const capBound = new Promise<void>((resolve) => {
+                      const arm = () => void settledWithin(driveWork, 1_500).then(resolve)
+                      if (hardCapped) arm()
+                      else triggerHardCap = arm
                     })
-                  }
-                  await delivery.flush()
-                  session.watched = ref.watched
-                  if (slice.yielded) {
+                    await Promise.race([driveWork, capBound])
+                    if (!hardCapped) {
+                      await delivery.flush()
+                      session.watched = ref.watched
+                    }
+                    if (slice.yielded || hardCapped) {
+                      await stub
+                        .armRecoveryAlarm({ delay_ms: hardCapped ? 0 : 100, handoff: true })
+                        .catch(() => undefined)
+                      finishUse()
+                      await evict(key, session)
+                      return
+                    }
                     await stub
-                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
+                      .setAlarm({ delay_ms: null, epoch: session.epoch })
                       .catch(() => undefined)
+                    session.lastUsedAt = Date.now()
+                    finishUse()
+                    if (
+                      session.runtime.memoryBytes > retireBytes ||
+                      keepsCrossRequestIo(session) ||
+                      IsolateMemory.totalBytes() > isolateSoftBudget
+                    )
+                      await evict(key, session)
+                  } catch {
+                    if (hardCapped) {
+                      await stub
+                        .armRecoveryAlarm({ delay_ms: 0, handoff: true })
+                        .catch(() => undefined)
+                    }
                     finishUse()
                     await evict(key, session)
-                    return
+                  } finally {
+                    clearTimeout(hardCap)
+                    finishUse()
                   }
-                  await stub
-                    .setAlarm({ delay_ms: null, epoch: session.epoch })
-                    .catch(() => undefined)
-                  session.lastUsedAt = Date.now()
-                  finishUse()
-                  if (
-                    session.runtime.memoryBytes > retireBytes ||
-                    keepsCrossRequestIo(session) ||
-                    IsolateMemory.totalBytes() > isolateSoftBudget
-                  )
-                    await evict(key, session)
-                } catch {
-                  finishUse()
-                  await evict(key, session)
-                } finally {
-                  finishUse()
-                }
-              })()
-              handedToBackground = true
-              ctx.waitUntil(background)
+                })()
+                handedToBackground = true
+                ctx.waitUntil(background)
+              }
             } else if (deferredQueued.length > 0) {
               const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
+              const hardCapMs =
+                app.backgroundSliceMs !== undefined
+                  ? Math.max(app.backgroundSliceMs + 50, app.backgroundSliceMs * 4)
+                  : 24_000
               const background = (async () => {
                 let ended = false
+                let hardCapped = false
                 const finishUse = () => {
                   if (ended) return
                   ended = true
                   endUse(key, session)
                 }
+                let triggerHardCap: (() => void) | undefined
+                const hardCap = setTimeout(() => {
+                  hardCapped = true
+                  slice.yielded = true
+                  const reason = new Error('background waitUntil slice cap')
+                  if (!ref.abort.signal.aborted) ref.abort.abort(reason)
+                  ref.releaseHands()
+                  triggerHardCap?.()
+                }, hardCapMs)
                 try {
-                  await runQueued({
+                  const driveWork = runQueued({
                     activeKey: key,
                     queued: deferredQueued,
                     ref,
@@ -3823,11 +3952,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                     sessionId: session.sessionId,
                     slice,
                   })
-                  await delivery.flush()
-                  session.watched = ref.watched
-                  if (slice.yielded) {
+                  const capBound = new Promise<void>((resolve) => {
+                    const arm = () => void settledWithin(driveWork, 1_500).then(resolve)
+                    if (hardCapped) arm()
+                    else triggerHardCap = arm
+                  })
+                  await Promise.race([driveWork, capBound])
+                  if (!hardCapped) {
+                    await delivery.flush()
+                    session.watched = ref.watched
+                  }
+                  if (slice.yielded || hardCapped) {
                     await stub
-                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
+                      .armRecoveryAlarm({ delay_ms: hardCapped ? 0 : 100, handoff: true })
                       .catch(() => undefined)
                     finishUse()
                     await evict(key, session)
@@ -3845,9 +3982,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   )
                     await evict(key, session)
                 } catch {
+                  if (hardCapped) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: 0, handoff: true })
+                      .catch(() => undefined)
+                  }
                   finishUse()
                   await evict(key, session)
                 } finally {
+                  clearTimeout(hardCap)
                   finishUse()
                 }
               })()
@@ -4054,6 +4197,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
   > {
     const key = warmKey(params.account, params.name, params.scope)
+    const active = driving.get(key)
+    if (active && isDriveStale(active)) {
+      await reclaimZombieDrive(key, active)
+    }
     if (driving.has(key) || resuming.has(key)) return { admitted: true }
     const existing = warm.get(key)
     if (existing && !isKeyActive(key)) {
@@ -4091,8 +4238,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     // A reset or cancelled drive ends once the child turns it waits on settle, which a child
     // notice does right after it arms this alarm.
     const stale = driving.get(key)
-    if (stale?.abort.signal.aborted)
-      await Promise.race([stale.done, new Promise((resolve) => setTimeout(resolve, 1000))])
+    if (stale) {
+      if (isDriveStale(stale)) {
+        await reclaimZombieDrive(key, stale)
+      } else if (stale.abort.signal.aborted) {
+        await Promise.race([stale.done, new Promise((resolve) => setTimeout(resolve, 1000))])
+        if (driving.get(key) === stale) await reclaimZombieDrive(key, stale)
+      }
+    }
     if (driving.has(key) || resuming.has(key)) return 'busy'
     resuming.add(key)
     let acquiredSession: WarmSession<E> | undefined
@@ -4334,13 +4487,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const { account, name, scope, stub } = params
     const key = warmKey(account, name, scope)
     const pageSize = eventPageSize
-    const active = driving.get(key)
+    let active = driving.get(key)
     if (active) {
-      if (active.requestId === requestId)
+      if (active.requestId === requestId && isDriveFreshForRead(active)) {
         return json({
           request_id: requestId,
           status: active.cancelRequested.has(requestId) ? 'cancelled' : 'running',
         })
+      }
+      if (active.requestId !== requestId && isDriveStale(active)) {
+        await reclaimZombieDrive(key, active)
+        active = undefined
+      }
     }
     const held = active ? undefined : warm.get(key)
     if (held && held.runtime.reusable) {
@@ -4365,9 +4523,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     const meta = await stub.readOpen({ request_id: requestId, scope })
     if (meta.turn_report !== undefined) {
+      if (active && driving.get(key) === active && active.requestId === requestId) {
+        await reclaimZombieDrive(key, active)
+      }
       try {
         return json(JSON.parse(meta.turn_report))
       } catch {}
+    }
+    if (active && driving.get(key) === active && !meta.active_running && !meta.lease_fresh) {
+      await reclaimZombieDrive(key, active)
+      active = undefined
     }
     if (meta.active_running) {
       return json({

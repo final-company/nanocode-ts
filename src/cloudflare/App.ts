@@ -448,6 +448,7 @@ export function compose<E extends Env>(
 ): create.ReturnType<E> {
   const remoteRunner = composeOptions?.remoteRunner === true
   const selfPrefix = (options.selfPathPrefix ?? '').replace(/\/+$/, '')
+  const effectiveRecoveryDelayMs = options.recoveryDelayMs ?? recoveryDelayMs
   const recoverSliceMs = options.recoverSliceMs ?? 25 * 60_000
   const recoverHardCapMs =
     options.recoverHardCapMs ??
@@ -851,7 +852,7 @@ export function compose<E extends Env>(
       if (this.leaseActiveAt === null) return false
       const currentEpoch = Lease.current(this.metadata)
       if (currentEpoch <= 0 || currentEpoch !== this.leaseEpoch) return false
-      return this.leaseActiveAt + recoveryDelayMs > Date.now()
+      return this.leaseActiveAt + effectiveRecoveryDelayMs > Date.now()
     }
 
     private isTurnActive(): boolean {
@@ -3202,6 +3203,7 @@ export declare namespace create {
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
     recoverHardCapMs?: number
     recoverSliceMs?: number
+    recoveryDelayMs?: number
     remoteSubagents?: boolean
     remoteTimeoutMs?: number
     retainedTurns?: number

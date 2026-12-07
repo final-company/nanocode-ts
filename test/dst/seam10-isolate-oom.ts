@@ -59,6 +59,12 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
 
   const doMap = new Map<string, { state: SimDurableObjectState; instance: unknown }>()
   let ops = 0
+  const baseDateNow = Date.now
+  let timeOffset = 0
+  const advanceTime = (ms: number) => {
+    timeOffset += ms
+  }
+  Date.now = () => baseDateNow() + timeOffset
 
   const maxActive = 2
   const isolateBudget = 60 * 1024 * 1024
@@ -786,6 +792,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     runtimeRegistry.faults.onDriveStep = async ({ requestId }) => {
       if (requestId === reqYield1) {
         await new Promise((resolve) => setTimeout(resolve, 25))
+        advanceTime(25)
       }
     }
     const ctxYield2 = createExecutionContext(false)
@@ -863,10 +870,233 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     )
     ops++
 
+    const disposedBeforeZombies = runtimeRegistry.disposedWhileInUse
+    assert.equal(disposedBeforeZombies, 0, 'disposed while in use detected before zombie tests')
+
+    // -------------------------------------------------------------------------
+    // INVARIANT H & I: Zombie driving entry (simulated waitUntil abandonment)
+    // must NOT make handleReadTurn lie {"status":"running"} once DO persists
+    // terminal turn_report, AND must NOT wedge resumeSession or acquireSession.
+    // -------------------------------------------------------------------------
+    const appZombie = App.create({
+      authenticate: async () => 'acct-oom',
+      backgroundSliceMs: 1_000,
+      egress: () => ({
+        async fetch() {
+          return Response.json({ ok: true })
+        },
+      }),
+      hands: 'always',
+      isolateMemoryBudgetBytes: isolateBudget,
+      maxConcurrentActiveRuntimes: maxActive,
+      recoveryDelayMs: 60,
+      workspace: false,
+    })
+    const envZombie = createSharedDoEnv(
+      doMap,
+      appZombie.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
+      (req, env) => appZombie.fetch(req, env),
+    )
+
+    // Helper: leave a genuine zombie in appZombie's driving Map (drive hangs without running
+    // finally, and DO heartbeat is muted to mirror Cloudflare abandoning the waitUntil context).
+    let muteZombieHeartbeat = false
+    const makeZombie = async (session: string, reqId: string) => {
+      let entered!: () => void
+      const enteredPromise = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      runtimeRegistry.faults.onDriveStep = async ({ requestId }) => {
+        if (requestId !== reqId) return
+        entered()
+        await new Promise<void>(() => {})
+      }
+      const ctxDrop = createExecutionContext(true)
+      const res = await appZombie.fetch(
+        new Request('https://test.local/sessions/' + session + '/turns', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ prompt: 'zombie ' + reqId, request_id: reqId }),
+        }),
+        envZombie,
+        ctxDrop as unknown as ExecutionContext,
+      )
+      assert.equal(res.status, 202)
+      await enteredPromise
+      const entry = doMap.get(JSON.stringify(['acct-oom', session]))!
+      const inst = entry.instance as { heartbeat?: (...a: unknown[]) => unknown }
+      const origHeartbeat = inst.heartbeat?.bind(inst)
+      if (origHeartbeat) {
+        inst.heartbeat = (...a: unknown[]) =>
+          muteZombieHeartbeat ? new Promise(() => {}) : origHeartbeat(...a)
+      }
+      muteZombieHeartbeat = true
+      return {
+        entry,
+        restoreHeartbeat() {
+          muteZombieHeartbeat = false
+          if (origHeartbeat) inst.heartbeat = origHeartbeat
+        },
+      }
+    }
+
+    // (H) Another isolate finishes reqZ1 and persists terminal turn_report to DO SQLite while
+    // Isolate A (appZombie) still holds a zombie driving entry; GET /turns/reqZ1 on Isolate A
+    // must return terminal turn_report (not running) AND reclaim the zombie driving entry.
+    const sessionZ1 = 'zombie-read-' + seed
+    const reqZ1 = 'zr1-' + seed
+    const z1 = await makeZombie(sessionZ1, reqZ1)
+    runtimeRegistry.faults.onDriveStep = undefined
+    await (
+      z1.entry.instance as {
+        saveTurnReport(r: { report: string; request_id: string; scope: string }): Promise<unknown>
+      }
+    ).saveTurnReport({
+      report: JSON.stringify({
+        ok: { message: 'done on isolate B', model: 'claude-opus-5-5', session_id: sessionZ1 },
+        request_id: reqZ1,
+        status: 'completed',
+      }),
+      request_id: reqZ1,
+      scope: 'owner',
+    })
+    // Advance past readFreshMs (40ms) so handleReadTurn checks DO stub.readOpen()
+    advanceTime(65)
+    const readOnZombie = await appZombie.fetch(
+      new Request('https://test.local/sessions/' + sessionZ1 + '/turns/' + reqZ1),
+      envZombie,
+    )
+    z1.restoreHeartbeat()
+    assert.equal(readOnZombie.status, 200)
+    const readOnZombieBody = (await readOnZombie.json()) as { status: string }
+    assert.equal(
+      readOnZombieBody.status,
+      'completed',
+      'handleReadTurn on isolate with zombie driving entry must return terminal DO turn_report, not running',
+    )
+    assert.equal(
+      IsolateMemory.activeCount(),
+      0,
+      'handleReadTurn must reclaim zombie driving entry and release IsolateMemory slot',
+    )
+    ops += 2
+
+    // (I-1) Stale zombie driving entry must NOT cause resumeSession (/recover) to busy-loop
+    const sessionZ2 = 'zombie-recover-' + seed
+    const reqZ2 = 'zr2-' + seed
+    const z2 = await makeZombie(sessionZ2, reqZ2)
+    runtimeRegistry.faults.onDriveStep = undefined
+    advanceTime(140)
+    // Fire DO alarm directly against appZombie (same isolate holding the zombie!)
+    await (z2.entry.instance as { alarm(): Promise<void> }).alarm()
+    z2.restoreHeartbeat()
+    const z2Done = await appZombie.fetch(
+      new Request('https://test.local/sessions/' + sessionZ2 + '/turns/' + reqZ2),
+      envZombie,
+    )
+    assert.equal(((await z2Done.json()) as { status: string }).status, 'completed')
+    assert.equal(
+      IsolateMemory.activeCount(),
+      0,
+      'resumeSession must reclaim stale zombie driving entry before driving recovery',
+    )
+    ops += 2
+
+    // (I-2) Stale zombie driving entry must NOT hang acquireSession on a new POST /turns
+    const sessionZ3 = 'zombie-acquire-' + seed
+    const reqZ3 = 'zr3-' + seed
+    const reqZ4 = 'zr4-' + seed
+    const z3 = await makeZombie(sessionZ3, reqZ3)
+    runtimeRegistry.faults.onDriveStep = undefined
+    advanceTime(140)
+    const nextRes = await appZombie.fetch(
+      new Request('https://test.local/sessions/' + sessionZ3 + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'fresh turn after zombie', request_id: reqZ4 }),
+      }),
+      envZombie,
+    )
+    z3.restoreHeartbeat()
+    assert.equal(nextRes.status, 200)
+    assert.equal(((await nextRes.json()) as { status: string }).status, 'completed')
+    await appZombie.evictSession({ account: 'acct-oom', name: sessionZ3 })
+    assert.equal(IsolateMemory.activeCount(), 0)
+    ops += 2
+    const disposedAfterZombies = runtimeRegistry.disposedWhileInUse
+
+    // -------------------------------------------------------------------------
+    // INVARIANT J: ctx.waitUntil background hard cap aborts an overlong single
+    // runtime.drive() call BEFORE 30s, runs finally (no zombie driving entry),
+    // arms DO recovery alarm, and completes cleanly on recovery.
+    // -------------------------------------------------------------------------
+    const sessionBgCap = 'bg-hardcap-' + seed
+    const reqBgCap = 'bgc-' + seed
+    let bgCapAttempts = 0
+    let sawBgHardCapAbort = false
+    runtimeRegistry.faults.onDriveStep = async ({ options: rtOpts, requestId }) => {
+      if (requestId !== reqBgCap) return
+      bgCapAttempts++
+      if (bgCapAttempts === 1) {
+        abortStallEgress = true
+        try {
+          await rtOpts.dispatch(
+            {
+              body: new Uint8Array(),
+              endpoint: 'https://api.anthropic.com/v1/messages',
+              headers: [],
+              length: 0,
+              method: 'POST',
+              origin: 'root',
+              provider: 'claude',
+            },
+            new AbortController().signal,
+            { created_at: Date.now() },
+          )
+        } catch (err) {
+          sawBgHardCapAbort = true
+          throw err
+        } finally {
+          abortStallEgress = false
+        }
+      }
+    }
+    const ctxBgCap = createExecutionContext(false)
+    const bgCapRes = await appShortCap.fetch(
+      new Request('https://test.local/sessions/' + sessionBgCap + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'overlong single step', request_id: reqBgCap }),
+      }),
+      envShortCap,
+      ctxBgCap as unknown as ExecutionContext,
+    )
+    assert.equal(bgCapRes.status, 202)
+    await ctxBgCap.flush()
+    assert.ok(sawBgHardCapAbort, 'ctx.waitUntil background hardCap must abort stalled drive')
+    assert.equal(
+      IsolateMemory.activeCount(),
+      0,
+      'hard-capped ctx.waitUntil drive must clean up driving & IsolateMemory cleanly',
+    )
+    const bgCapEntry = doMap.get(JSON.stringify(['acct-oom', sessionBgCap]))!
+    await (bgCapEntry.instance as { alarm(): Promise<void> }).alarm()
+    runtimeRegistry.faults.onDriveStep = undefined
+    const bgCapDone = await appCold.fetch(
+      new Request('https://test.local/sessions/' + sessionBgCap + '/turns/' + reqBgCap),
+      envCold,
+    )
+    assert.equal(((await bgCapDone.json()) as { status: string }).status, 'completed')
+    ops += 2
+
     // Global safety assertions
     assert.equal(runtimeRegistry.doubleDisposes, 0, 'double dispose detected')
     assert.equal(runtimeRegistry.useAfterDisposes, 0, 'use after dispose detected')
-    assert.equal(runtimeRegistry.disposedWhileInUse, 0, 'disposed while in use detected')
+    assert.equal(
+      runtimeRegistry.disposedWhileInUse,
+      disposedAfterZombies,
+      'disposed while in use detected outside abandoned zombie reclamation',
+    )
     assert.equal(runtimeRegistry.doWasmInstantiations, 0, 'WASM instantiated inside DO')
     assert.equal(IsolateMemory.activeCount(), 0, 'active isolate slots leaked')
     assert.equal(IsolateMemory.snapshot().reservationCount, 0, 'isolate reservations leaked')
@@ -891,6 +1121,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       ops,
     }
   } finally {
+    Date.now = baseDateNow
     runtimeRegistry.faults.onDriveStep = undefined
     runtimeRegistry.faults.onDispose = undefined
     for (const s of [
@@ -904,6 +1135,10 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       'hang-x-' + seed,
       'clean-y-' + seed,
       'slice-yield-' + seed,
+      'zombie-read-' + seed,
+      'zombie-recover-' + seed,
+      'zombie-acquire-' + seed,
+      'bg-hardcap-' + seed,
     ]) {
       await appPrimary.deleteSession(envPrimary, { account: 'acct-oom', name: s }).catch(() => undefined)
     }
