@@ -659,6 +659,7 @@ const trackedRpcs = [
   'readSubagentEvents',
   'saveMetadata',
   'saveSubagentDirectory',
+  'saveTurnReport',
   'setAlarm',
   'setMigrating',
   'sqlRead',

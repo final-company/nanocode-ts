@@ -1,4 +1,5 @@
 import * as Module from 'node:module'
+import * as NodeCrypto from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as path from 'node:path'
 import { createSimWebSocketPair } from './sim.ts'
@@ -8,6 +9,13 @@ let installed = false
 export function installDstHooks(): void {
   if (installed) return
   installed = true
+
+  if (typeof (crypto.subtle as { timingSafeEqual?: unknown }).timingSafeEqual !== 'function') {
+    ;(crypto.subtle as { timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean }).timingSafeEqual = (
+      a: ArrayBufferView,
+      b: ArrayBufferView,
+    ) => NodeCrypto.timingSafeEqual(a, b)
+  }
 
   if (
     typeof (globalThis as { WebSocketRequestResponsePair?: unknown })
@@ -142,6 +150,8 @@ export async function instantiate(_wasm, sql, options = {}) {
     readOnly: options.blobs === undefined && options.gate_shard === undefined,
     sessionId: '',
     scope: 'owner',
+    attachedHands: new Map(),
+    configHandsCount: 0,
   }
   runtimeRegistry.instances.set(id, inst)
   runtimeRegistry.totalCreated++
@@ -231,6 +241,19 @@ export async function instantiate(_wasm, sql, options = {}) {
       rtOptions = nextOpts ?? {}
       inst.sessionId = String(cfg.session_id ?? '')
       inst.scope = String(cfg.scope ?? 'owner')
+      inst.attachedHands.clear()
+      inst.configHandsCount = 0
+      const attachedList = cfg.attached_hands ?? cfg.hands
+      if (Array.isArray(attachedList)) {
+        inst.configHandsCount = attachedList.length
+        for (const h of attachedList) {
+          if (h && typeof h.connection === 'string') {
+            inst.attachedHands.set(h.connection, String(h.hand ?? h.name ?? ''))
+          } else if (h && typeof h.name === 'string') {
+            inst.attachedHands.set(h.name, h.name)
+          }
+        }
+      }
       if (runtimeRegistry.faults.failNextOpen) {
         runtimeRegistry.faults.failNextOpen = false
         throw new Error('simulated runtime.open failure')
@@ -468,6 +491,14 @@ export async function instantiate(_wasm, sql, options = {}) {
     },
     async setThinking(_level) {
       checkLive()
+    },
+    async attach(hand, connection) {
+      checkLive()
+      inst.attachedHands.set(String(connection), String(hand))
+    },
+    async detach(connection) {
+      checkLive()
+      inst.attachedHands.delete(String(connection))
     },
     async sideQuestion(_input) {
       checkLive()

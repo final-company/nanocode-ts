@@ -13,6 +13,7 @@ import * as Checkpoints from './internal/Checkpoints.ts'
 import * as Executor from './internal/Executor.ts'
 import * as HandToken from './internal/HandToken.ts'
 import { headerJson, json } from './internal/Http.ts'
+import * as IsolateMemory from './internal/IsolateMemory.ts'
 import * as Lease from './internal/Lease.ts'
 import * as Metadata from './internal/Metadata.ts'
 import * as Replies from './internal/Replies.ts'
@@ -266,6 +267,9 @@ const optionalTables = {
     'CREATE TABLE IF NOT EXISTS subagent_events (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL, event TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS subagent_events_scope ON subagent_events (scope, id)',
   ],
+  turn_reports: [
+    'CREATE TABLE IF NOT EXISTS turn_reports (scope TEXT NOT NULL, request_id TEXT NOT NULL, report TEXT NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID',
+  ],
   watch_sockets: [
     'CREATE TABLE IF NOT EXISTS watch_sockets (id TEXT PRIMARY KEY, scope TEXT NOT NULL, descriptor TEXT NOT NULL) WITHOUT ROWID',
   ],
@@ -493,6 +497,7 @@ export function compose<E extends Env>(
     private leaseEpoch = 0
     private leaseHeartbeatAt: number | null = null
     private leaseRequestId: string | null = null
+    private lastActiveRequestId: string | null = null
     private recovering = false
     private readonly observesPublished: boolean
     private readonly selfTickets = new Map<string, SelfTicket>()
@@ -741,6 +746,7 @@ export function compose<E extends Env>(
       let completed = false
       let aborted = false
       let failed = false
+      let capacity = false
       try {
         const response = await this.dispatchSelf(
           'recover',
@@ -760,6 +766,7 @@ export function compose<E extends Env>(
         const status = response.status
         if (status < 200 || status >= 300) {
           await response.body?.cancel().catch(() => undefined)
+          if (status === 503) capacity = true
           failed = true
         } else if (response.body) {
           let tail = ''
@@ -797,10 +804,15 @@ export function compose<E extends Env>(
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
         this.leaseRequestId = null
-        const delay = aborted ? 250 : recoveryDelayMs
+        const delay = aborted
+          ? 250
+          : capacity
+            ? Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500))
+            : recoveryDelayMs
         const now = Date.now()
         if (
           aborted ||
+          capacity ||
           typeof this.alarmAt !== 'number' ||
           this.alarmAt <= now ||
           this.alarmAt > now + delay
@@ -844,7 +856,19 @@ export function compose<E extends Env>(
       this.leaseEpoch = epoch
       this.leaseHeartbeatAt = now
       this.leaseActiveAt = now
-      if (requestId !== undefined) this.leaseRequestId = requestId
+      if (requestId !== undefined) {
+        this.leaseRequestId = requestId
+        this.lastActiveRequestId = requestId
+      }
+    }
+
+    private touchLeaseActive(epoch: number, requestId?: string | undefined): void {
+      this.leaseEpoch = epoch
+      this.leaseActiveAt = Date.now()
+      if (requestId !== undefined) {
+        this.leaseRequestId = requestId
+        this.lastActiveRequestId = requestId
+      }
     }
 
     async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
@@ -875,11 +899,28 @@ export function compose<E extends Env>(
         return { epoch, notices, reused, session_id: sessionId }
       })
       this.leaseEpoch = leased.epoch
+      const pendingTurns = this.pendingTurns(request.scope)
       if (!leased.reused) {
         this.leaseHeartbeatAt = null
-        this.leaseActiveAt = null
-        this.leaseRequestId = null
+        if (request.request_id !== undefined) {
+          this.touchLeaseActive(leased.epoch, request.request_id)
+        } else if (request.active) {
+          this.touchLeaseActive(
+            leased.epoch,
+            pendingTurns[0]?.request_id ?? this.lastActiveRequestId ?? undefined,
+          )
+        } else {
+          this.leaseActiveAt = null
+          this.leaseRequestId = null
+        }
         for (const entry of this.connections.values()) entry.executor.claim({})
+      } else if (request.request_id !== undefined) {
+        this.touchLeaseActive(leased.epoch, request.request_id)
+      } else if (request.active) {
+        this.touchLeaseActive(
+          leased.epoch,
+          this.leaseRequestId ?? pendingTurns[0]?.request_id ?? this.lastActiveRequestId ?? undefined,
+        )
       }
       const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
@@ -896,7 +937,7 @@ export function compose<E extends Env>(
         metadata: {
           ...Lease.bound(this.metadata, request),
         },
-        pending_turns: this.pendingTurns(request.scope),
+        pending_turns: pendingTurns,
         recorded: this.metadata.get('recorded') === '1',
         session_date: sessionDate,
         session_id: leased.session_id,
@@ -1046,10 +1087,15 @@ export function compose<E extends Env>(
         return { kind: 'queued' as const }
       })
       if (stored.kind === 'queued') {
+        const now = Date.now()
         this.leaseEpoch = request.epoch
         this.leaseHeartbeatAt = null
-        this.leaseActiveAt = Date.now()
-        await this.writeAlarm(Date.now() + request.alarm_ms)
+        this.leaseActiveAt = now
+        if (this.leaseRequestId === null) {
+          this.leaseRequestId = request.request_id
+          this.lastActiveRequestId = request.request_id
+        }
+        await this.writeAlarm(now + request.alarm_ms)
       }
       return stored
     }
@@ -1365,14 +1411,23 @@ export function compose<E extends Env>(
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const meta = this.describeRead({ scope: request.scope })
+      if (request.request_id !== undefined) {
+        const stored = this.readTurnReport(request.scope, request.request_id)
+        if (stored !== undefined) {
+          return {
+            ...meta,
+            turn_report: stored,
+          }
+        }
+      }
       const queued =
         request.request_id !== undefined &&
         meta.pending_turns.some((turn) => turn.request_id === request.request_id)
-      if (!meta.has_gates || meta.session_id === undefined || queued) return meta
+      if (queued) return meta
       if (
         request.request_id !== undefined &&
-        this.isLeaseActive() &&
-        this.leaseRequestId === request.request_id
+        ((this.isLeaseActive() && this.leaseRequestId === request.request_id) ||
+          (this.recovering && this.lastActiveRequestId === request.request_id))
       ) {
         return {
           ...meta,
@@ -1380,6 +1435,7 @@ export function compose<E extends Env>(
           ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
         }
       }
+      if (!meta.has_gates || meta.session_id === undefined) return meta
       return {
         ...meta,
         read_ahead: Lease.readAhead(this.store, {
@@ -1387,6 +1443,58 @@ export function compose<E extends Env>(
           tables: this.tables,
         }),
       }
+    }
+
+    private readTurnReport(scope: string, requestId: string): string | undefined {
+      if (!this.tables.has('turn_reports')) return undefined
+      const rows = this.ctx.storage.sql
+        .exec<{ report: string }>(
+          'SELECT report FROM turn_reports WHERE scope = ? AND request_id = ? LIMIT 1',
+          scope,
+          requestId,
+        )
+        .toArray()
+      return rows[0]?.report
+    }
+
+    async saveTurnReport(request: {
+      epoch?: number | undefined
+      report: string
+      request_id: string
+      scope: string
+    }): Promise<Lease.Stale | { kind: 'saved' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      return this.ctx.storage.transactionSync(() => {
+        if (request.epoch !== undefined) {
+          const epoch = Lease.current(this.metadata)
+          if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+        }
+        this.ensureTable('turn_reports')
+        if (request.epoch !== undefined) {
+          this.ctx.storage.sql.exec(
+            'INSERT INTO turn_reports (scope, request_id, report) VALUES (?, ?, ?) ON CONFLICT(scope, request_id) DO UPDATE SET report = excluded.report',
+            request.scope,
+            request.request_id,
+            request.report,
+          )
+          if (this.leaseRequestId === request.request_id) {
+            this.leaseRequestId = null
+            if (!this.hasRows('pending_turns')) {
+              this.leaseActiveAt = null
+              this.leaseHeartbeatAt = null
+            }
+          }
+        } else {
+          this.ctx.storage.sql.exec(
+            'INSERT OR IGNORE INTO turn_reports (scope, request_id, report) VALUES (?, ?, ?)',
+            request.scope,
+            request.request_id,
+            request.report,
+          )
+        }
+        return { kind: 'saved' }
+      })
     }
 
     private describeRead(request: { scope: string }): AppRunner.ReadMeta {
@@ -1541,13 +1649,15 @@ export function compose<E extends Env>(
               'DELETE FROM pending_turns WHERE request_id = ?',
               request.clear_pending_turn,
             )
-            if (!this.hasRows('pending_turns')) this.leaseActiveAt = null
+            if (request.epoch === this.leaseEpoch) {
+              this.touchLeaseActive(request.epoch, request.clear_pending_turn)
+            }
           } else if (
             request.epoch !== undefined &&
             request.epoch === this.leaseEpoch &&
             this.leaseActiveAt !== null
           ) {
-            this.leaseActiveAt = Date.now()
+            this.touchLeaseActive(request.epoch)
           }
           if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
           else if (request.alarm_ms !== undefined)
@@ -2639,11 +2749,36 @@ export function compose<E extends Env>(
       }
       if (kind === 'recover') {
         if (claimed.action !== 'recover') return json({ error: 'forbidden' }, 403)
+        const admitted = runner.admitRecover
+          ? await runner.admitRecover(params)
+          : { admitted: true as const }
+        if (!admitted.admitted) {
+          return new Response(
+            JSON.stringify({
+              dispatched: false,
+              error: 'worker isolate at memory capacity; retry',
+              retryable: true,
+              state: 'busy',
+            }),
+            {
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'retry-after': '1',
+              },
+              status: 503,
+            },
+          )
+        }
         const recoverSliceMs = 10 * 60_000
         const work = async (): Promise<'busy' | 'done'> => {
           let state: 'busy' | 'done' = 'done'
           try {
-            state = await runner.resumeSession(env, params, {}, { maxDurationMs: recoverSliceMs })
+            state = await runner.resumeSession(
+              env,
+              params,
+              {},
+              { maxDurationMs: recoverSliceMs, reservation: admitted.reservation },
+            )
             if (state === 'busy') {
               await stub.armRecoveryAlarm({ delay_ms: recoveryDelayMs }).catch(() => undefined)
             } else if (typeof claimed.alarm_at === 'number') {
@@ -2652,6 +2787,7 @@ export function compose<E extends Env>(
                 .catch(() => undefined)
             }
           } finally {
+            admitted.reservation?.release()
             if (state !== 'busy') await runner.evict(claimed.call.account, claimed.call.name)
           }
           return state
@@ -2822,31 +2958,51 @@ export function compose<E extends Env>(
         scope: ownerScope,
         stub,
       }
-      if (files) return runner.handleFiles(request, env, params, files[2] ?? '')
-      if (route === 'turns') {
-        if (action === 'cancel' && item !== undefined) return runner.handleCancel(item, env, params)
-        if (item !== undefined && request.method === 'GET')
-          return runner.handleReadTurn(item, env, ctx, params)
-        return runner.handleTurn(request, env, ctx, params)
-      }
-      if (route === 'warm') return runner.handleWarm(request, env, params)
-      if (route === 'events') {
-        if (
-          url.searchParams.get('live') === '1' &&
-          request.headers.get('accept')?.includes('text/event-stream')
-        ) {
-          const headers = new Headers(request.headers)
-          headers.delete('authorization')
-          headers.set('x-nanocode-descriptor', headerJson(descriptor))
-          const target = new URL(request.url)
-          target.pathname = '/internal/events'
-          return stub.fetch(new Request(target, { headers, method: 'GET' }))
+      try {
+        if (files) return await runner.handleFiles(request, env, params, files[2] ?? '')
+        if (route === 'turns') {
+          if (action === 'cancel' && item !== undefined)
+            return await runner.handleCancel(item, env, params)
+          if (item !== undefined && request.method === 'GET')
+            return await runner.handleReadTurn(item, env, ctx, params)
+          return await runner.handleTurn(request, env, ctx, params)
         }
-        return runner.handleEvents(request, env, params)
+        if (route === 'warm') return await runner.handleWarm(request, env, params)
+        if (route === 'events') {
+          if (
+            url.searchParams.get('live') === '1' &&
+            request.headers.get('accept')?.includes('text/event-stream')
+          ) {
+            const headers = new Headers(request.headers)
+            headers.delete('authorization')
+            headers.set('x-nanocode-descriptor', headerJson(descriptor))
+            const target = new URL(request.url)
+            target.pathname = '/internal/events'
+            return await stub.fetch(new Request(target, { headers, method: 'GET' }))
+          }
+          return await runner.handleEvents(request, env, params)
+        }
+        if (route === 'side_question') return await runner.handleSideQuestion(request, env, params)
+        if (route === 'subagents')
+          return await runner.handleSubagents(request, env, ctx, params, item, action)
+      } catch (error) {
+        if (error instanceof IsolateMemory.CapacityError) {
+          return new Response(
+            JSON.stringify({
+              error: error.message,
+              retryable: true,
+            }),
+            {
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'retry-after': '1',
+              },
+              status: 503,
+            },
+          )
+        }
+        throw error
       }
-      if (route === 'side_question') return runner.handleSideQuestion(request, env, params)
-      if (route === 'subagents')
-        return runner.handleSubagents(request, env, ctx, params, item, action)
     }
 
     let path = `/internal/${route ?? 'metrics'}`
@@ -2954,7 +3110,9 @@ export declare namespace create {
     harnesses?: 'both' | 'session'
     hedge?: Contracts.AgentConfiguration['hedge']
     instructions?: string
+    isolateMemoryBudgetBytes?: number
     limits?(session: Session, env: E): Limits | undefined | Promise<Limits | undefined>
+    maxConcurrentActiveRuntimes?: number
     maxConcurrentSubagents?: number
     mcp?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch

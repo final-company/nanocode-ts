@@ -587,6 +587,8 @@ export type SimRuntimeInstance = {
   readOnly: boolean
   sessionId: string
   scope: string
+  attachedHands: Map<string, string>
+  configHandsCount: number
 }
 
 export type SimRuntimeFaults = {

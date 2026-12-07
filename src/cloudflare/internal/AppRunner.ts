@@ -23,6 +23,7 @@ import {
   hasZeroUsageModelCall,
   isReplayedModelCall,
 } from './CodexCalls.ts'
+import * as IsolateMemory from './IsolateMemory.ts'
 import * as Lease from './Lease.ts'
 import * as RemoteSql from './RemoteSql.ts'
 import * as SessionOptions from './SessionOptions.ts'
@@ -31,6 +32,8 @@ import {
   eventPageSize,
   eventStreamKeepaliveMs,
   finishLevers,
+  isolateMemoryBudgetBytes,
+  maxConcurrentActiveRuntimes,
   modelSocketLingerMs,
   recoveryDelayMs,
   remoteMaxFrameBytes,
@@ -38,6 +41,7 @@ import {
   runtimeMemoryBudgetBytes,
   snapshotGates,
   workersAiModel,
+  workspaceShellOverheadBytes,
 } from './SessionOptions.ts'
 
 export type ReadMeta = {
@@ -54,6 +58,8 @@ export type ReadMeta = {
   recorded: boolean
   session_date: string | undefined
   session_id: string | undefined
+  /** Persisted settled TurnReport JSON when the requested turn has already reached a terminal state. */
+  turn_report?: string | undefined
   value_limit: number
   watched: boolean
 }
@@ -140,6 +146,12 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     scope: string
   }): Promise<Lease.Stale | { kind: 'saved' }>
+  saveTurnReport?(request: {
+    epoch?: number | undefined
+    report: string
+    request_id: string
+    scope: string
+  }): Promise<Lease.Stale | { kind: 'saved' }>
   setAlarm(request: {
     delay_ms: number | null
     epoch: number
@@ -210,8 +222,6 @@ const unfinishedStatuses = new Set(['queued', 'running', 'waiting'])
 const workspaceFileBytes = 32 * 1024 * 1024
 
 const workspaceMemoryBytes = 48 * 1024 * 1024
-
-const workspaceShellOverheadBytes = 24 * 1024 * 1024
 
 type ActiveDrive = {
   abort: AbortController
@@ -293,6 +303,7 @@ type WarmSession<E extends App.Env> = {
   configKey: string
   epoch: number
   handVersion: number
+  isolateId: symbol
   lastUsedAt: number
   metadata: Record<string, string>
   recorded: boolean
@@ -780,6 +791,8 @@ export function configDigest(
 export function create<E extends App.Env>(options: create.Options<E>): create.ReturnType<E> {
   const app = options.app
   const valueLimit = options.valueLimit
+  const isolateBudget = app.isolateMemoryBudgetBytes ?? isolateMemoryBudgetBytes
+  const maxConcurrentActive = app.maxConcurrentActiveRuntimes ?? maxConcurrentActiveRuntimes
   const plans = app.plans
     ? Plans.create<E & Plans.Env>({
         ...app.plans,
@@ -1061,6 +1074,30 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   const retiredRuntimes = new WeakMap<AgentRuntime.AgentRuntime, Promise<void>>()
+  const runtimeIsolateIds = new WeakMap<AgentRuntime.AgentRuntime, symbol>()
+  const inUse = new Map<string, number>()
+
+  function syncActive(key: string, session?: WarmSession<E>): void {
+    const entry = session ?? warm.get(key)
+    if (!entry) return
+    IsolateMemory.setActive(entry.isolateId, isKeyActive(key))
+  }
+
+  function isKeyActive(key: string): boolean {
+    return driving.has(key) || reading.has(key) || (inUse.get(key) ?? 0) > 0
+  }
+
+  function beginUse(key: string, session?: WarmSession<E>): void {
+    inUse.set(key, (inUse.get(key) ?? 0) + 1)
+    syncActive(key, session)
+  }
+
+  function endUse(key: string, session?: WarmSession<E>): void {
+    const next = (inUse.get(key) ?? 1) - 1
+    if (next <= 0) inUse.delete(key)
+    else inUse.set(key, next)
+    syncActive(key, session)
+  }
 
   async function retireRuntime(
     ref: RunnerRef<E>,
@@ -1078,8 +1115,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const next = previous
         .catch(() => undefined)
         .then(async () => {
-          ref.releaseHands()
-          await runtime.dispose().catch(() => undefined)
+          try {
+            ref.releaseHands()
+            await runtime.dispose().catch(() => undefined)
+          } finally {
+            const isolateId = runtimeIsolateIds.get(runtime)
+            if (isolateId !== undefined) {
+              runtimeIsolateIds.delete(runtime)
+              IsolateMemory.unregister(isolateId)
+            }
+          }
         })
       retiring = next
       await next
@@ -1147,6 +1192,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     run: () => Promise<T>,
   ): Promise<T> {
     reading.set(key, (reading.get(key) ?? 0) + 1)
+    syncActive(key)
     let set = readingPromises.get(runtime)
     if (!set) {
       set = new Set()
@@ -1162,6 +1208,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const next = (reading.get(key) ?? 1) - 1
       if (next <= 0) reading.delete(key)
       else reading.set(key, next)
+      syncActive(key)
     }
   }
 
@@ -1169,22 +1216,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     retireBytes?: number,
     limit = Math.max(0, defaultMaxWarmSessions - 1),
   ): Promise<void> {
-    const shellOverhead = app.workspace === false ? 0 : workspaceShellOverheadBytes
-    const overBudget = () => {
-      if (warm.size > limit) return true
-      if (retireBytes === undefined) return false
-      let total = 0
-      for (const [key, entry] of warm) {
-        if (driving.has(key) || reading.has(key)) continue
-        total += entry.runtime.memoryBytes + shellOverhead
-      }
-      return total >= retireBytes
-    }
-    while (warm.size > 0 && overBudget()) {
+    const budgetTarget =
+      retireBytes === undefined ? isolateBudget : Math.min(isolateBudget, retireBytes)
+    await IsolateMemory.evictIdleToFit(budgetTarget)
+    while (warm.size > limit) {
       let oldestKey: string | undefined
       let oldestAt = Infinity
       for (const [key, entry] of warm) {
-        if (driving.has(key) || reading.has(key)) continue
+        if (isKeyActive(key)) continue
         if (entry.lastUsedAt < oldestAt) {
           oldestAt = entry.lastUsedAt
           oldestKey = key
@@ -1193,6 +1232,43 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (oldestKey === undefined) break
       await evict(oldestKey)
     }
+  }
+
+  async function persistTurnReport(persistOptions: {
+    env: E
+    epoch?: number | undefined
+    ref: RunnerRef<E>
+    requestId: string
+    runtime: AgentRuntime.AgentRuntime
+    scope: string
+    sessionId: string
+    turnView?: Contracts.TurnView | undefined
+  }): Promise<void> {
+    const { env, epoch, ref, requestId, runtime, scope, sessionId } = persistOptions
+    if (!ref.stub.saveTurnReport) return
+    const view =
+      persistOptions.turnView ?? (await runtime.turn(scope, requestId).catch(() => null))
+    if (!view || unfinishedStatuses.has(view.report.status)) return
+    const full = await reported(
+      runtime,
+      scope,
+      sessionId,
+      eventPageSize,
+      view,
+      env,
+      ref.metadata.codex_calls,
+    ).catch(() => view.report)
+    if (unfinishedStatuses.has(full.status)) return
+    const serialized = JSON.stringify(full)
+    if (encoder.encode(serialized).byteLength > valueLimit) return
+    await ref.stub
+      .saveTurnReport({
+        ...(epoch === undefined ? {} : { epoch }),
+        report: serialized,
+        request_id: requestId,
+        scope,
+      })
+      .catch(() => undefined)
   }
 
   function takeSpare(request: Contracts.SpareSocket['request']): Contracts.SpareSocket | undefined {
@@ -1878,7 +1954,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     sessionId: string
     slice?: { maxDurationMs: number; yielded: boolean } | undefined
   }): Promise<Contracts.TurnReport> {
-    const { activeKey, descriptor, ref, remoteSql, requestId, runtime, scope, slice } = driveOptions
+    const { activeKey, descriptor, ref, remoteSql, requestId, runtime, scope, sessionId, slice } =
+      driveOptions
     const driveEntry: ActiveDrive = {
       abort: ref.abort,
       cancelApplied: new Set<string>(),
@@ -1897,8 +1974,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       resolveDone = resolve
     })
     driving.set(activeKey, driveEntry)
+    syncActive(activeKey)
 
-    const heartbeatMs = Math.max(25, Math.floor(recoveryDelayMs / 2))
+    const heartbeatMs = Math.max(25, Math.floor(recoveryDelayMs / 3))
     // A cancel for the running turn reaches this drive through the heartbeat, so the runtime's own
     // cancel, which ends a model call still streaming, runs in the request context that drives it.
     const cancelling = new Set<string>()
@@ -1921,6 +1999,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         .dispose()
         .catch(() => undefined)
         .finally(() => {
+          const isolateId = runtimeIsolateIds.get(runtime)
+          if (isolateId !== undefined) {
+            runtimeIsolateIds.delete(runtime)
+            IsolateMemory.unregister(isolateId)
+          }
           driveEntry.evictApplied = true
         })
     }
@@ -1935,29 +2018,33 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (typeof (cancelPoll as unknown as { unref?: () => void }).unref === 'function') {
       ;(cancelPoll as unknown as { unref: () => void }).unref()
     }
+    const sendHeartbeat = (id: string) => {
+      if (!ref.stub.heartbeat) return
+      void ref.stub
+        .heartbeat({ epoch: ref.epoch, request_id: id })
+        .then(async (res) => {
+          if (res.kind === 'stale') {
+            ref.abort.abort(new Error('runner lease moved'))
+            return
+          }
+          if (typeof res.hand_version === 'number' && res.hand_version > ref.handVersion) {
+            ref.handVersion = Math.max(ref.handVersion, res.hand_version)
+            void ref.syncHands?.()
+          }
+          const currentId = driveEntry.requestId
+          if (!res.cancelled?.includes(currentId) || cancelling.has(currentId)) return
+          await cancelNow(currentId)
+        })
+        .catch((error) => {
+          if (/session deleted/i.test(String(error))) {
+            driveEntry.evicting = true
+            evictNow()
+          }
+        })
+    }
     const heartbeat = ref.stub.heartbeat
       ? setInterval(() => {
-          void ref.stub
-            .heartbeat?.({ epoch: ref.epoch, request_id: driveEntry.requestId })
-            .then(async (res) => {
-              if (res.kind === 'stale') {
-                ref.abort.abort(new Error('runner lease moved'))
-                return
-              }
-              if (typeof res.hand_version === 'number' && res.hand_version > ref.handVersion) {
-                ref.handVersion = Math.max(ref.handVersion, res.hand_version)
-                void ref.syncHands?.()
-              }
-              const id = driveEntry.requestId
-              if (!res.cancelled?.includes(id) || cancelling.has(id)) return
-              await cancelNow(id)
-            })
-            .catch((error) => {
-              if (/session deleted/i.test(String(error))) {
-                driveEntry.evicting = true
-                evictNow()
-              }
-            })
+          sendHeartbeat(driveEntry.requestId)
         }, heartbeatMs)
       : undefined
     if (heartbeat && typeof (heartbeat as unknown as { unref?: () => void }).unref === 'function') {
@@ -1982,6 +2069,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ref.current = activeId
         if (ref.cancelled.has(activeId)) {
           await runtime.cancel(scope, activeId, {}).catch(() => undefined)
+          await persistTurnReport({
+            env: ref.env,
+            epoch: ref.epoch,
+            ref,
+            requestId: activeId,
+            runtime,
+            scope,
+            sessionId,
+          })
           await ref.stub
             .clearCancelled({ epoch: ref.epoch, request_id: activeId })
             .catch(() => undefined)
@@ -2010,6 +2106,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const unhandledSteers = await drainSteers(runtime, ref, scope, activeId)
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
         if (driven.finished) await ackFinished(ref, activeId)
+        if (driven.finished) {
+          await persistTurnReport({
+            env: ref.env,
+            epoch: ref.epoch,
+            ref,
+            requestId: activeId,
+            runtime,
+            scope,
+            sessionId,
+          })
+        }
         if (driven.finished && ref.cancelled.has(activeId)) {
           ref.cancelled.delete(activeId)
           await ref.stub
@@ -2053,7 +2160,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             for (;;) {
               const driven = await runtime.drive(steer.request_id)
               if (driven.retry) throw new Error('turn requires reopen')
-              if (driven.finished) break
+              if (driven.finished) {
+                await persistTurnReport({
+                  env: ref.env,
+                  epoch: ref.epoch,
+                  ref,
+                  requestId: steer.request_id,
+                  runtime,
+                  scope,
+                  sessionId,
+                })
+                break
+              }
               if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
             }
           }
@@ -2068,12 +2186,25 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
+      if (!unfinishedStatuses.has(found.report.status)) {
+        await persistTurnReport({
+          env: ref.env,
+          epoch: ref.epoch,
+          ref,
+          requestId,
+          runtime,
+          scope,
+          sessionId,
+          turnView: found,
+        })
+      }
       void remoteSql
       return found.report
     } finally {
       clearInterval(cancelPoll)
       if (heartbeat !== undefined) clearInterval(heartbeat)
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
+      syncActive(activeKey)
       ref.current = undefined
       resolveDone()
       if (driveEntry.evicting) {
@@ -2453,6 +2584,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function acquireSession(acquireOptions: {
+    active?: boolean | undefined
+    admitWaitMs?: number | undefined
     child?: Lease.BeginRequest['child']
     deferQueued?: boolean | undefined
     descriptor: App.SessionDescriptor
@@ -2461,6 +2594,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ifIdle?: boolean | undefined
     input: Record<string, unknown>
     key: string
+    requestId?: string | undefined
+    reservation?: IsolateMemory.Reservation | undefined
     scope: string
     skipHandWait?: boolean | undefined
     stub: AgentSessionStub
@@ -2488,6 +2623,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function acquireSessionLocked(acquireOptions: {
+    active?: boolean | undefined
+    admitWaitMs?: number | undefined
     child?: Lease.BeginRequest['child']
     deferQueued?: boolean | undefined
     descriptor: App.SessionDescriptor
@@ -2496,6 +2633,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ifIdle?: boolean | undefined
     input: Record<string, unknown>
     key: string
+    requestId?: string | undefined
+    reservation?: IsolateMemory.Reservation | undefined
     scope: string
     skipHandWait?: boolean | undefined
     stub: AgentSessionStub
@@ -2598,19 +2737,44 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
           existing.ref.descriptor = descriptor
           existing.lastUsedAt = Date.now()
+          if (acquireOptions.active) beginUse(key, existing)
           return { session: existing }
         }
       }
     }
 
     const started = subscribing(descriptor, input, env)
-    const begun = await stub.begin({
-      ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
-      ...(acquireOptions.ifIdle ? { if_idle: true } : {}),
-      ...(existing ? { reuse_epoch: existing.epoch } : {}),
-      scope,
-    })
-    if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
+    // If no reusable warm session exists, check isolate admission BEFORE taking a DO lease
+    // or instantiating WASM so saturated isolates refuse cleanly without OOM-killing active work.
+    let reservation = acquireOptions.reservation
+    let ownsReservation = false
+    let adoptedReservation = false
+    if (!existing || !existing.runtime.reusable || acquireOptions.forceBegin) {
+      if (existing && acquireOptions.forceBegin && !isKeyActive(key)) {
+        await evict(key, existing)
+      }
+      if (!reservation) {
+        reservation = await IsolateMemory.admit({
+          budgetBytes: isolateBudget,
+          child: acquireOptions.child !== undefined,
+          hasWorkspace: app.workspace !== false,
+          maxActive: maxConcurrentActive,
+          waitMs: acquireOptions.admitWaitMs ?? 50,
+        })
+        ownsReservation = true
+      }
+    }
+
+    try {
+      const begun = await stub.begin({
+        ...(acquireOptions.active ? { active: true } : {}),
+        ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
+        ...(acquireOptions.ifIdle ? { if_idle: true } : {}),
+        ...(acquireOptions.requestId ? { request_id: acquireOptions.requestId } : {}),
+        ...(existing ? { reuse_epoch: existing.epoch } : {}),
+        scope,
+      })
+      if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
 
     const initialized = Object.keys(begun.metadata).length > 0
     const identity = JSON.stringify({
@@ -2741,11 +2905,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
         existing.metadata.codex_calls = begun.metadata.codex_calls
       existing.lastUsedAt = Date.now()
+      if (acquireOptions.active) beginUse(key, existing)
       return { ...(deferredQueued ? { deferredQueued } : {}), session: existing }
     }
 
     await evict(key)
     await evictOldest(retireBytes)
+
+    if (!reservation) {
+      reservation = await IsolateMemory.admit({
+        budgetBytes: isolateBudget,
+        child: acquireOptions.child !== undefined,
+        hasWorkspace: app.workspace !== false,
+        maxActive: maxConcurrentActive,
+        waitMs: acquireOptions.admitWaitMs ?? 50,
+      })
+      ownsReservation = true
+    }
     await retiring
 
     const nextMeta: Record<string, string> = {
@@ -2834,6 +3010,28 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         stub,
       })
     const runtime = await open()
+    let sessionRef: WarmSession<E> | undefined
+    const isolateId = IsolateMemory.register(
+      {
+        active: acquireOptions.active === true,
+        child: acquireOptions.child !== undefined,
+        evict: async () => {
+          if (sessionRef && warm.get(key) === sessionRef) {
+            await evict(key, sessionRef)
+          } else {
+            await retireRuntime(ref, runtime)
+          }
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
+        },
+        hasWorkspace: app.workspace !== false,
+        lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
+        memoryBytes: () => runtime.memoryBytes,
+      },
+      reservation,
+    )
+    adoptedReservation = true
+    runtimeIsolateIds.set(runtime, isolateId)
 
     const drainDelivery = attachEventDelivery(ref, runtime, stub, scope)
     const queued = begun.pending_turns ?? []
@@ -2852,6 +3050,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           sessionId: begun.session_id,
         }).catch(async (error: unknown) => {
           await runtime.dispose().catch(() => undefined)
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
           throw error
         })
         await drainDelivery.flush()
@@ -2865,10 +3065,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         thinkingError = await applyThinking(runtime, descriptor.thinking)
       } catch (error) {
         await runtime.dispose().catch(() => undefined)
+        runtimeIsolateIds.delete(runtime)
+        IsolateMemory.unregister(isolateId)
         throw error
       }
       if (thinkingError) {
         await runtime.dispose().catch(() => undefined)
+        runtimeIsolateIds.delete(runtime)
+        IsolateMemory.unregister(isolateId)
         return { error: thinkingError }
       }
     }
@@ -2883,6 +3087,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ),
       epoch: begun.epoch,
       handVersion: ref.handVersion,
+      isolateId,
       lastUsedAt: Date.now(),
       metadata: nextMeta,
       recorded: begun.recorded ?? false,
@@ -2893,10 +3098,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       sessionId: begun.session_id,
       watched: ref.watched,
     }
+    sessionRef = session
     const prior = warm.get(key)
     if (prior && prior !== session) await evict(key)
     warm.set(key, session)
+    if (acquireOptions.active) beginUse(key, session)
+    else syncActive(key, session)
     return { ...(deferredQueued ? { deferredQueued } : {}), session }
+    } finally {
+      if (ownsReservation && !adoptedReservation) reservation?.release()
+    }
   }
 
   // A turn submitted while this isolate drives the session joins the running runtime's queue and
@@ -3095,11 +3306,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }> => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const acquired = await acquireSession({
+          active: true,
           descriptor,
           env,
           forceBegin: attempt > 0,
           input,
           key,
+          requestId,
           scope,
           stub,
         })
@@ -3224,7 +3437,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           await delivery.flush()
           session.watched = ref.watched
           session.lastUsedAt = Date.now()
-          if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+          if (
+            session.runtime.memoryBytes > retireBytes ||
+            keepsCrossRequestIo(session) ||
+            IsolateMemory.totalBytes() > isolateBudget
+          )
             await evict(key, session)
           return { report, status: 200 }
         } catch (error) {
@@ -3247,6 +3464,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
           if (moved && attempt < 2) continue
           throw error
+        } finally {
+          endUse(key, session)
         }
       }
       throw new Error('worker turn retries exhausted')
@@ -3270,12 +3489,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (behind) return behind
         for (let attempt = 0; attempt < 2; attempt++) {
           const acquired = await acquireSession({
+            active: true,
             deferQueued: true,
             descriptor,
             env,
             forceBegin: attempt > 0,
             input,
             key,
+            requestId,
             scope,
             stub,
           })
@@ -3353,6 +3574,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               return { submitted }
             })
             if (prep.response) {
+              endUse(key, session)
               if (keepsCrossRequestIo(session)) await evict(key, session)
               return prep.response
             }
@@ -3419,10 +3641,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                     .setAlarm({ delay_ms: null, epoch: session.epoch })
                     .catch(() => undefined)
                   session.lastUsedAt = Date.now()
-                  if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+                  endUse(key, session)
+                  if (
+                    session.runtime.memoryBytes > retireBytes ||
+                    keepsCrossRequestIo(session) ||
+                    IsolateMemory.totalBytes() > isolateBudget
+                  )
                     await evict(key, session)
                 })
                 .catch(async () => {
+                  endUse(key, session)
                   await evict(key, session)
                 })
               ctx.waitUntil(background)
@@ -3452,18 +3680,32 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                     .setAlarm({ delay_ms: null, epoch: session.epoch })
                     .catch(() => undefined)
                   session.lastUsedAt = Date.now()
-                  if (session.runtime.memoryBytes > retireBytes || keepsCrossRequestIo(session))
+                  endUse(key, session)
+                  if (
+                    session.runtime.memoryBytes > retireBytes ||
+                    keepsCrossRequestIo(session) ||
+                    IsolateMemory.totalBytes() > isolateBudget
+                  )
                     await evict(key, session)
                 })
                 .catch(async () => {
+                  endUse(key, session)
                   await evict(key, session)
                 })
               ctx.waitUntil(background)
-            } else if (keepsCrossRequestIo(session)) {
-              await evict(key, session)
+            } else {
+              endUse(key, session)
+              if (
+                keepsCrossRequestIo(session) ||
+                session.runtime.memoryBytes > retireBytes ||
+                IsolateMemory.totalBytes() > isolateBudget
+              ) {
+                await evict(key, session)
+              }
             }
             return json(submitted.turn.report, unfinished ? 202 : 200)
           } catch (error) {
+            endUse(key, session)
             await evict(key, session)
             const moved =
               error instanceof RemoteSql.StaleLeaseError ||
@@ -3544,6 +3786,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E,
     params: SessionParams,
   ): Promise<AgentRuntime.AgentRuntime> {
+    const reservation = await IsolateMemory.admit({
+      budgetBytes: isolateBudget,
+      child: false,
+      hasWorkspace: false,
+      maxActive: maxConcurrentActive,
+      waitMs: 25,
+    })
     const { descriptor, scope, stub } = params
     const meta = read
     const provider =
@@ -3594,26 +3843,83 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       takenSteers: new Set(),
       watched: false,
     }
-    return openRuntime({
-      attachedHands: [],
-      descriptor: readDescriptor,
-      env,
-      epoch: 0,
-      readOnly: true,
-      ref,
-      scope,
-      sessionDate: meta.session_date ?? new Date().toISOString().slice(0, 10),
-      sessionId: meta.session_id ?? '',
-      sql: readSql,
-      stub,
-    })
+    let runtime: AgentRuntime.AgentRuntime
+    try {
+      runtime = await openRuntime({
+        attachedHands: [],
+        descriptor: readDescriptor,
+        env,
+        epoch: 0,
+        readOnly: true,
+        ref,
+        scope,
+        sessionDate: meta.session_date ?? new Date().toISOString().slice(0, 10),
+        sessionId: meta.session_id ?? '',
+        sql: readSql,
+        stub,
+      })
+    } catch (error) {
+      reservation.release()
+      throw error
+    }
+    const isolateId = IsolateMemory.register(
+      {
+        active: true,
+        child: false,
+        evict: async () => {},
+        hasWorkspace: false,
+        lastUsedAt: () => Date.now(),
+        memoryBytes: () => runtime.memoryBytes,
+      },
+      reservation,
+    )
+    const originalDispose = runtime.dispose.bind(runtime)
+    runtime.dispose = async () => {
+      try {
+        await originalDispose()
+      } finally {
+        IsolateMemory.unregister(isolateId)
+      }
+    }
+    return runtime
+  }
+
+  async function admitRecover(
+    params: SessionParams,
+  ): Promise<
+    | { admitted: false }
+    | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
+  > {
+    const key = warmKey(params.account, params.name, params.scope)
+    if (driving.has(key) || resuming.has(key)) return { admitted: true }
+    const existing = warm.get(key)
+    if (existing && !isKeyActive(key)) {
+      await evict(key, existing)
+    }
+    try {
+      const reservation = await IsolateMemory.admit({
+        budgetBytes: isolateBudget,
+        child: false,
+        hasWorkspace: app.workspace !== false,
+        maxActive: maxConcurrentActive,
+        waitMs: 0,
+      })
+      return { admitted: true, reservation }
+    } catch (error) {
+      if (error instanceof IsolateMemory.CapacityError) return { admitted: false }
+      throw error
+    }
   }
 
   async function resumeSession(
     env: E,
     params: SessionParams,
     seedInput: Record<string, unknown> = {},
-    resumeOptions: { ifIdle?: boolean | undefined; maxDurationMs?: number | undefined } = {},
+    resumeOptions: {
+      ifIdle?: boolean | undefined
+      maxDurationMs?: number | undefined
+      reservation?: IsolateMemory.Reservation | undefined
+    } = {},
   ): Promise<'busy' | 'done'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
@@ -3624,8 +3930,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await Promise.race([stale.done, new Promise((resolve) => setTimeout(resolve, 1000))])
     if (driving.has(key) || resuming.has(key)) return 'busy'
     resuming.add(key)
+    let acquiredSession: WarmSession<E> | undefined
     try {
       const acquired = await acquireSession({
+        active: true,
+        admitWaitMs: 0,
         deferQueued: true,
         descriptor,
         env,
@@ -3633,6 +3942,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ifIdle: resumeOptions.ifIdle,
         input: seedInput,
         key,
+        reservation: resumeOptions.reservation,
         scope,
         stub,
       })
@@ -3642,6 +3952,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return status >= 400 && status < 500 && status !== 408 && status !== 429 ? 'done' : 'busy'
       }
       const session = acquired.session
+      acquiredSession = session
       const deferredQueued = acquired.deferredQueued ?? []
       const delivery = attachEventDelivery(session.ref, session.runtime, stub, scope)
       let pending: Awaited<ReturnType<typeof session.runtime.pending>>
@@ -3720,6 +4031,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       return failed ? 'busy' : 'done'
     } finally {
       resuming.delete(key)
+      if (acquiredSession) endUse(key, acquiredSession)
     }
   }
 
@@ -3834,6 +4146,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (found && !unfinishedStatuses.has(found.status)) return json(found)
     }
     const meta = await stub.readOpen({ request_id: requestId, scope })
+    if (meta.turn_report !== undefined) {
+      try {
+        return json(JSON.parse(meta.turn_report))
+      } catch {}
+    }
     if (meta.active_running) {
       return json({
         request_id: requestId,
@@ -3888,6 +4205,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await runtime.dispose().catch(() => undefined)
     }
     if (!found) return json({ error: 'request not found' }, 404)
+    if (!unfinishedStatuses.has(found.report.status) && stub.saveTurnReport) {
+      const serialized = JSON.stringify(found.report)
+      if (encoder.encode(serialized).byteLength <= valueLimit) {
+        await stub
+          .saveTurnReport({
+            report: serialized,
+            request_id: requestId,
+            scope,
+          })
+          .catch(() => undefined)
+      }
+    }
     if (unfinishedStatuses.has(found.report.status) && !meta.lease_fresh && !driving.has(key)) {
       if (ctx && env.SELF) {
         await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
@@ -4047,7 +4376,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       held.ref.env = env
       held.ref.stub = stub
       const cancelled = await held.runtime.cancel(scope, requestId, {}).catch(() => null)
-      if (cancelled?.turn) return json(cancelled.turn.report, cancelled.dequeued ? 200 : 202)
+      if (cancelled?.turn) {
+        if (!unfinishedStatuses.has(cancelled.turn.report.status)) {
+          await persistTurnReport({
+            env,
+            epoch: held.epoch,
+            ref: held.ref,
+            requestId,
+            runtime: held.runtime,
+            scope,
+            sessionId: held.sessionId,
+            turnView: cancelled.turn,
+          })
+        }
+        return json(cancelled.turn.report, cancelled.dequeued ? 200 : 202)
+      }
     }
     void env
     return json(
@@ -4066,17 +4409,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const key = warmKey(account, name, scope)
     if (driving.has(key)) return new Response(null, { status: 204 })
-    const acquired = await acquireSession({
-      descriptor,
-      env,
-      forceBegin: false,
-      ifIdle: true,
-      input,
-      key,
-      scope,
-      skipHandWait: true,
-      stub,
-    })
+    let acquired: Awaited<ReturnType<typeof acquireSession>>
+    try {
+      acquired = await acquireSession({
+        admitWaitMs: 0,
+        descriptor,
+        env,
+        forceBegin: false,
+        ifIdle: true,
+        input,
+        key,
+        scope,
+        skipHandWait: true,
+        stub,
+      })
+    } catch (error) {
+      if (error instanceof IsolateMemory.CapacityError) return new Response(null, { status: 204 })
+      throw error
+    }
     if (acquired.busy) return new Response(null, { status: 204 })
     if (acquired.error) return acquired.error
     const session = acquired.session!
@@ -4455,6 +4805,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   return {
+    admitRecover,
     evict: evictAccountSession,
     handleCancel,
     handleEvents,
@@ -4478,6 +4829,12 @@ export declare namespace create {
   }
 
   type ReturnType<E extends App.Env> = {
+    admitRecover?(
+      params: SessionParams,
+    ): Promise<
+      | { admitted: false }
+      | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
+    >
     evict(account: string, name: string, options?: { deferActive?: boolean }): Promise<void>
     handleCancel(requestId: string, env: E, params: SessionParams): Promise<Response>
     handleEvents(request: Request, env: E, params: SessionParams): Promise<Response>
@@ -4509,7 +4866,11 @@ export declare namespace create {
       env: E,
       params: SessionParams,
       seedInput?: Record<string, unknown>,
-      resumeOptions?: { ifIdle?: boolean | undefined; maxDurationMs?: number | undefined },
+      resumeOptions?: {
+        ifIdle?: boolean | undefined
+        maxDurationMs?: number | undefined
+        reservation?: IsolateMemory.Reservation | undefined
+      },
     ): Promise<'busy' | 'done'>
     warmCount(): number
   }

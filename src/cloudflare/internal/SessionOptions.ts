@@ -95,7 +95,12 @@ export const eventStreamKeepaliveMs = 5_000
 export const modelSocketLingerMs = 30_000
 export const remoteMaxFrameBytes = 1024 * 1024
 export const remoteTimeoutMs = 30_000
-export const runtimeMemoryBudgetBytes = 64 * 1024 * 1024
+export const runtimeMemoryBudgetBytes = 48 * 1024 * 1024
+export const isolateMemoryBudgetBytes = 80 * 1024 * 1024
+export const maxConcurrentActiveRuntimes = 3
+export const runtimeFloorBytes = 12 * 1024 * 1024
+export const runtimeJsOverheadBytes = 6 * 1024 * 1024
+export const workspaceShellOverheadBytes = 16 * 1024 * 1024
 export const snapshotGates = 96
 
 export function codexOptions(

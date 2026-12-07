@@ -730,6 +730,57 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('Cold GET /turns/<id> serves settled reports from DO SQLite turn_reports with zero WASM/sqlRead RPCs', async () => {
+    const zwDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-zerowasm-'))
+    let worker = await startWorkerd(zwDir, { MODEL_DELAY_FIXED_MS: '0' })
+    try {
+      const session = 'zero-wasm-turn-read'
+      const res = await postTurn(worker.base, session, {
+        prompt: 'persisted settled report',
+        request_id: 'zw1',
+      })
+      Assert.equal(res.status, 200)
+      Assert.ok(!res.body.includes('event: error'), res.body)
+
+      // Cold restart workerd so warm isolate cache is completely empty
+      await stopWorkerd(worker)
+      worker = await launchWorkerd(zwDir, Path.join(zwDir, 'config.capnp'))
+
+      const before = (await (
+        await fetch(worker.base + '/test/inspect?session=' + session, { headers: authHeaders })
+      ).json()) as {
+        rpc_breakdown: Record<string, number>
+        tables: Record<string, number>
+      }
+      Assert.ok((before.tables.turn_reports ?? 0) >= 1, JSON.stringify(before.tables))
+
+      const readRes = await fetch(worker.base + '/sessions/' + session + '/turns/zw1', {
+        headers: authHeaders,
+      })
+      Assert.equal(readRes.status, 200)
+      const report = (await readRes.json()) as {
+        ok?: { message?: string }
+        request_id: string
+        status: string
+      }
+      Assert.equal(report.request_id, 'zw1')
+      Assert.equal(report.status, 'completed')
+      Assert.equal(report.ok?.message, 'reply:persisted settled report')
+
+      const after = (await (
+        await fetch(worker.base + '/test/inspect?session=' + session, { headers: authHeaders })
+      ).json()) as {
+        rpc_breakdown: Record<string, number>
+      }
+      // Must only call readOpen (1 RPC) and 0 sqlRead RPCs (no WASM runtime opened)
+      Assert.equal((after.rpc_breakdown.readOpen ?? 0) - (before.rpc_breakdown.readOpen ?? 0), 1)
+      Assert.equal((after.rpc_breakdown.sqlRead ?? 0) - (before.rpc_breakdown.sqlRead ?? 0), 0)
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(zwDir, { force: true, recursive: true })
+    }
+  })
+
   test('Cold read-only turn and event reads skip workspace shell writes', async () => {
     const roDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-ro-ws-'))
     let worker = await startWorkerd(roDir, { MODEL_DELAY_FIXED_MS: '0' })
