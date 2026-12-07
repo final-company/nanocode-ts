@@ -2815,10 +2815,6 @@ async function create(
       return (await internal.command('settle', {})) === true
     },
 
-    async flush(): Promise<void> {
-      await internal.command('flush', {})
-    },
-
     async snapshot(
       options: { gates?: number | undefined; bytes?: number | undefined } = {},
     ): Promise<Contracts.Snapshotted> {
@@ -2873,14 +2869,6 @@ async function create(
         edit_id,
         text,
       })) as Contracts.Replaced
-    },
-
-    async moveQueued(requestId: string, into?: string): Promise<Contracts.MovedQueued> {
-      return (
-        (await internal.command('move_queued', { request_id: requestId, into })) as {
-          moved: Contracts.MovedQueued
-        }
-      ).moved
     },
 
     subagents: {
@@ -3020,7 +3008,6 @@ function configureFields(
   reads: readonly string[] | 'all',
 ) {
   return {
-    acknowledges: options.log_acknowledge_started === true,
     at_risk: options.log_at_risk,
     blob_threshold: options.blobs
       ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)

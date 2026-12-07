@@ -57,7 +57,7 @@ use nanocode::{
     durability::{InitialSettings, SessionRecord, SessionStore},
     hedge::{HedgePolicy, Hedging},
     session_host::{
-        Driven, ImportedTurn, InboxError, LogEntry, LoggedEvent, MovedQueued, Replaced, Submission,
+        Driven, ImportedTurn, InboxError, LogEntry, LoggedEvent, Replaced, Submission,
         Submitted, TurnInbox, TurnRecord, TurnState,
     },
     tool_contract::{Tool, ToolCollection},
@@ -3695,7 +3695,7 @@ async fn submit(scope: &str, submission: Submission, buffered: bool) -> Result<V
     };
     let (status, record) = match submitted.map_err(text)? {
         Submitted::Accepted { record, event } => {
-            events::publish(log.withhold(event).into_iter().collect()).await?;
+            events::publish(vec![event]).await?;
             ("accepted", record)
         }
         Submitted::Existing(record) => ("existing", record),
@@ -3977,8 +3977,6 @@ fn models() -> Value {
 #[derive(Deserialize)]
 struct ConfigureArgs {
     #[serde(default)]
-    acknowledges: bool,
-    #[serde(default)]
     at_risk: Option<u64>,
     #[serde(default)]
     blob_threshold: Option<usize>,
@@ -4014,7 +4012,6 @@ fn apply_configure(args: ConfigureArgs) {
     #[cfg(not(feature = "agents"))]
     let _ = args.row_reads;
     BLOB_THRESHOLD.set(args.blob_threshold);
-    gates::configure_acknowledges(args.acknowledges);
     gates::configure_at_risk(args.at_risk);
     gates::configure_pins(args.model_boundaries);
     gates::configure_shard(args.gate_shard);
@@ -4356,7 +4353,6 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
         },
         Settle {},
         Compact {},
-        Flush {},
         Preconnect {},
         Settings {
             #[serde(default)]
@@ -4382,11 +4378,6 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
             request_id: String,
             edit_id: String,
             text: String,
-        },
-        MoveQueued {
-            request_id: String,
-            #[serde(default)]
-            into: Option<String>,
         },
         #[cfg(not(nanocode_gates_only))]
         Agents {},
@@ -4600,7 +4591,6 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
             raw(&settled)
         }),
         Cold::Compact {} => pending_value(async move { ready()?.compact().await }),
-        Cold::Flush {} => ready_null(),
         Cold::Models {} => ready_value(Ok(models())),
         Cold::Preconnect {} => pending_value(async move {
             ready()?.inbox.agent().preconnect().await.map_err(text)?;
@@ -4826,20 +4816,6 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
         } => pending_raw(async move {
             let replaced = replace(&scope, &request_id, &edit_id, &edited).await?;
             raw(&replaced)
-        }),
-        Cold::MoveQueued { request_id, into } => pending_value(async move {
-            let moved = ready()?
-                .inbox
-                .move_queued(&request_id, into.as_deref())
-                .await
-                .map_err(text)?;
-            Ok(json!({"moved": match moved {
-                MovedQueued::Moved => "moved",
-                MovedQueued::NotQueued => "not_queued",
-                MovedQueued::NotRunning => "not_running",
-                MovedQueued::Conflict => "conflict",
-                MovedQueued::Unknown => "unknown",
-            }}))
         }),
         #[cfg(not(nanocode_gates_only))]
         Cold::Catalog {

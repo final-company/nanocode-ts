@@ -346,8 +346,6 @@ export type Replaced =
   | { replaced: 'applied' | 'already_applied' | 'not_queued' | 'conflict' }
   | { replaced: 'too_large'; bytes: number; limit: number }
 
-export type MovedQueued = 'moved' | 'not_queued' | 'not_running' | 'conflict' | 'unknown'
-
 export type LoggedEvent = {
   seq: number
   request_id: string | null
@@ -633,15 +631,6 @@ export type QueuedTurn = { hand: string | null; prompt: string; request_id: stri
 
 export type HostOptions = {
   blobs?: BlobHost
-  /**
-   * On the gate log, a started turn's prompt reaches storage with the turn's first gate (its first
-   * external tool call, an at-risk model output or its end), so a crash before then loses the turn.
-   * A host that tells callers a turn was accepted or is running before it ends, and keeps no durable
-   * copy of the turns it accepted (as App's pending turns are), sets this: each started turn's prompt
-   * is then written as one gate before the turn is reported running, and its queued event is
-   * published only after that write.
-   */
-  log_acknowledge_started?: boolean
   engine?: EngineFactory
   gate_shard?: GateShardHost
   log_at_risk?: number

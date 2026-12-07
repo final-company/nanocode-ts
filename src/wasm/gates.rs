@@ -1,8 +1,7 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use nanocode::{
     durability::{SessionStore, StoreError},
-    session_host::{LoggedEvent, Started, TurnState},
     gates::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
@@ -149,12 +148,9 @@ pub struct Gates {
     log: Arc<GateFactLog>,
     tools: Arc<HostTools>,
     turns: OnceLock<GateLog>,
-    acknowledges: bool,
-    withheld: Mutex<Vec<LoggedEvent>>,
 }
 
 thread_local! {
-    static ACKNOWLEDGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AT_RISK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SHARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -162,7 +158,7 @@ thread_local! {
     static STORE: std::cell::RefCell<Option<SharedGates>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>, bool, bool);
+pub(crate) type Saved = (bool, bool, Option<SharedGates>, Option<u64>, bool);
 
 pub(crate) fn save() -> Saved {
     let saved = (
@@ -171,13 +167,11 @@ pub(crate) fn save() -> Saved {
         STORE.with(|v| v.borrow_mut().take()),
         AT_RISK.get(),
         PINS.get(),
-        ACKNOWLEDGES.get(),
     );
     SHARDED.set(false);
     SOLE.set(false);
     AT_RISK.set(None);
     PINS.set(false);
-    ACKNOWLEDGES.set(false);
     saved
 }
 
@@ -187,18 +181,10 @@ pub(crate) fn restore(saved: Saved) {
     STORE.with(|v| *v.borrow_mut() = saved.2);
     AT_RISK.set(saved.3);
     PINS.set(saved.4);
-    ACKNOWLEDGES.set(saved.5);
 }
 
 pub fn configure_at_risk(max: Option<u64>) {
     AT_RISK.set(max);
-}
-
-/// A host that answers callers before a turn's first gate, and keeps no
-/// durable copy of the turns it accepted, has each started turn's prompt
-/// written as a gate before the turn is reported running.
-pub fn configure_acknowledges(acknowledges: bool) {
-    ACKNOWLEDGES.set(acknowledges);
 }
 
 pub fn configure_pins(pins: bool) {
@@ -295,62 +281,7 @@ impl Gates {
             log,
             tools,
             turns: OnceLock::new(),
-            acknowledges: ACKNOWLEDGES.get(),
-            withheld: Mutex::new(Vec::new()),
         })
-    }
-
-    /// Holds a submitted turn's queued event, when the host asked for each
-    /// started turn's prompt to be written before it is reported, until
-    /// [`Self::started`] has written that prompt. A queued turn is written
-    /// nowhere, so a caller told it was queued would otherwise wait on a turn
-    /// a crash before its first gate loses. Returns the event to publish now.
-    pub fn withhold(&self, event: LoggedEvent) -> Option<LoggedEvent> {
-        if !self.acknowledges {
-            return Some(event);
-        }
-        self.withheld
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(event);
-        None
-    }
-
-    /// Drops a turn's withheld queued event, as when it is cancelled before
-    /// it starts: no prompt of it is ever written.
-    pub fn discard(&self, request_id: &str) {
-        drop(self.taken(request_id));
-    }
-
-    fn taken(&self, request_id: &str) -> Vec<LoggedEvent> {
-        let mut withheld = self
-            .withheld
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (taken, kept) = std::mem::take(&mut *withheld)
-            .into_iter()
-            .partition(|event| event.request_id.as_deref() == Some(request_id));
-        *withheld = kept;
-        taken
-    }
-
-    /// Writes a started turn's prompt as a gate when the host asked for it,
-    /// and returns the turn's withheld queued event, now safe to publish
-    /// before its running event. A started turn's prompt otherwise reaches
-    /// storage with its first gate.
-    pub async fn started(&self, started: &Option<Started>) -> Result<Vec<LoggedEvent>, StoreError> {
-        let Some(started) = started
-            .as_ref()
-            .filter(|started| self.acknowledges && started.previous == TurnState::Queued)
-        else {
-            return Ok(Vec::new());
-        };
-        let queued = self.taken(&started.record.request_id);
-        self.log
-            .ack()
-            .await
-            .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
-        Ok(queued)
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
