@@ -2247,6 +2247,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
       })()
       if (typeof parsed.prompt !== 'string' || !parsed.prompt) continue
+      shapeTurn(ref.descriptor, parsed)
       if (
         typeof parsed.thinking === 'string' &&
         thinkingLevels.includes(parsed.thinking as Contracts.Thinking)
@@ -2776,6 +2777,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         scope,
       })
       if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
+      const pending = begun.pending_turns ?? []
+      if (Object.keys(input).length === 0 && pending.length > 0) {
+        try {
+          const firstQueued = JSON.parse(pending[0]!.input) as Record<string, unknown>
+          shapeTurn(descriptor, firstQueued)
+          if (
+            typeof firstQueued.thinking === 'string' &&
+            thinkingLevels.includes(firstQueued.thinking as Contracts.Thinking)
+          ) {
+            descriptor.thinking = firstQueued.thinking as Contracts.Thinking
+          }
+        } catch {}
+      }
 
     const initialized = Object.keys(begun.metadata).length > 0
     const identity = JSON.stringify({
@@ -3489,18 +3503,59 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         })
         if (behind) return behind
         for (let attempt = 0; attempt < 2; attempt++) {
-          const acquired = await acquireSession({
-            active: true,
-            deferQueued: true,
-            descriptor,
-            env,
-            forceBegin: attempt > 0,
-            input,
-            key,
-            requestId,
-            scope,
-            stub,
-          })
+          let acquired: Awaited<ReturnType<typeof acquireSession>>
+          try {
+            acquired = await acquireSession({
+              active: true,
+              deferQueued: true,
+              descriptor,
+              env,
+              forceBegin: attempt > 0,
+              input,
+              key,
+              requestId,
+              scope,
+              stub,
+            })
+          } catch (error) {
+            if (!(error instanceof IsolateMemory.CapacityError)) throw error
+            // Isolate is at capacity for a new WASM runtime. Enqueue the async 202 turn directly
+            // into DO SQLite pending_turns with ZERO WASM instantiation so callers (e.g. workspace
+            // runs) never hit 503 retry exhaustion and the DO alarm dispatches POST /recover.
+            const readMeta = await stub.readOpen({ request_id: requestId, scope })
+            if (readMeta.turn_report !== undefined) {
+              try {
+                return json(JSON.parse(readMeta.turn_report), 200)
+              } catch {}
+            }
+            const begun = await stub.begin({ if_idle: true, scope })
+            if (begun.kind === 'busy') throw error
+            const boundError = validateImmutableBindings(
+              begun.metadata,
+              Object.keys(begun.metadata).length > 0,
+              input,
+              descriptor,
+            )
+            if (boundError) return boundError
+            const queued = await stub.enqueueTurn({
+              alarm_ms: Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500)),
+              bind: metadataBindEntries(scope, descriptor),
+              epoch: begun.epoch,
+              input: body,
+              request_id: requestId,
+              scope,
+            })
+            if (queued.kind === 'stale') {
+              if (attempt === 0) continue
+              throw error
+            }
+            if (!begun.recorded && app.recordSession) {
+              void Promise.resolve(app.recordSession(account, name, env))
+                .then(() => stub.markRecorded({ epoch: begun.epoch }))
+                .catch(() => undefined)
+            }
+            return json({ request_id: requestId, status: 'queued' }, 202)
+          }
           if (acquired.error) return acquired.error
           const session = acquired.session!
           const deferredQueued = (acquired.deferredQueued ?? []).filter(

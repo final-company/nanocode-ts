@@ -102,7 +102,7 @@ export const maxConcurrentActiveRuntimes = 12
 export const maxConcurrentReadOnlyRuntimes = 4
 export const runtimeFloorBytes = 4 * 1024 * 1024
 export const runtimeJsOverheadBytes = 2 * 1024 * 1024
-export const workspaceShellOverheadBytes = 20 * 1024 * 1024
+export const workspaceShellOverheadBytes = 6 * 1024 * 1024
 export const snapshotGates = 96
 
 export function codexOptions(

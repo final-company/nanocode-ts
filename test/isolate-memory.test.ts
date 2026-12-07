@@ -96,9 +96,9 @@ describe('IsolateMemory', () => {
   })
 
   it('accounts for active memory + workspace overhead and rejects excess before WASM open', async () => {
-    const budget = 40 * MiB
+    const budget = 20 * MiB
     const perWs = runtimeFloorBytes + runtimeJsOverheadBytes + workspaceShellOverheadBytes
-    Assert.equal(perWs, 26 * MiB)
+    Assert.equal(perWs, 12 * MiB)
 
     const r1 = await IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: true, maxActive: 3, waitMs: 0 })
     try {
@@ -113,7 +113,7 @@ describe('IsolateMemory', () => {
         waitMs: 0,
       })
       try {
-        Assert.equal(IsolateMemory.totalBytes(), 32 * MiB)
+        Assert.equal(IsolateMemory.totalBytes(), 18 * MiB)
       } finally {
         r2.release()
       }

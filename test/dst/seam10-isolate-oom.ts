@@ -385,6 +385,8 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     ops += 3
 
     // 3. Cross-app workspace request in same isolate must ALSO see the shared cap and return 503
+    //    for sync turns (no ctx), while async 202 workspace turns (with ctx) enqueue directly onto
+    //    the DO with ZERO WASM opens (never 503!) and recover via DO alarm once capacity frees.
     const createdBeforeWs = runtimeRegistry.totalCreated
     const wsOverCap = await appWorkspaces.fetch(
       new Request('https://test.local/sessions/ws-' + seed + '/turns', {
@@ -399,6 +401,27 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       runtimeRegistry.totalCreated,
       createdBeforeWs,
       'cross-app over-capacity turn must NOT instantiate WASM',
+    )
+    ops++
+
+    const wsAsyncSession = 'ws-async-' + seed
+    const wsAsyncCtx = createExecutionContext(false)
+    const wsAsyncRes = await appWorkspaces.fetch(
+      new Request('https://test.local/sessions/' + wsAsyncSession + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'ws queued under pressure', request_id: 'wsq-' + seed }),
+      }),
+      envPrimary,
+      wsAsyncCtx as unknown as ExecutionContext,
+    )
+    assert.equal(wsAsyncRes.status, 202, 'async 202 turn under saturation must enqueue, not 503')
+    const wsAsyncBody = (await wsAsyncRes.json()) as { request_id: string; status: string }
+    assert.equal(wsAsyncBody.status, 'queued')
+    assert.equal(
+      runtimeRegistry.totalCreated,
+      createdBeforeWs,
+      'zero-WASM enqueue under saturation must NOT instantiate WASM',
     )
     ops++
 
@@ -419,6 +442,19 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     releaseBusy()
     await Promise.all([ctx1.flush(), ctx2.flush()])
     runtimeRegistry.faults.onDriveStep = undefined
+
+    // Now that capacity is free, fire wsAsyncSession's DO alarm -> completes cleanly!
+    const wsAsyncEntry = doMap.get(JSON.stringify(['acct-oom', wsAsyncSession]))
+    assert.ok(wsAsyncEntry, 'expected wsAsync DO')
+    ;(wsAsyncEntry.instance as { env: App.Env }).env = envPrimary
+    await (wsAsyncEntry.instance as { alarm(): Promise<void> }).alarm()
+    const wsAsyncDone = await appCold.fetch(
+      new Request('https://test.local/sessions/' + wsAsyncSession + '/turns/wsq-' + seed),
+      envCold,
+    )
+    assert.equal(wsAsyncDone.status, 200)
+    assert.equal(((await wsAsyncDone.json()) as { status: string }).status, 'completed')
+    ops++
 
     const pollS1 = await appCold.fetch(
       new Request('https://test.local/sessions/' + s1 + '/turns/busy-1-' + seed),
@@ -563,7 +599,14 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     }
   } finally {
     runtimeRegistry.faults.onDriveStep = undefined
-    for (const s of [sessionA, 'cap-1-' + seed, 'cap-2-' + seed, 'cap-3-' + seed, 'hand-late-' + seed]) {
+    for (const s of [
+      sessionA,
+      'cap-1-' + seed,
+      'cap-2-' + seed,
+      'cap-3-' + seed,
+      'ws-async-' + seed,
+      'hand-late-' + seed,
+    ]) {
       await appPrimary.deleteSession(envPrimary, { account: 'acct-oom', name: s }).catch(() => undefined)
     }
   }
