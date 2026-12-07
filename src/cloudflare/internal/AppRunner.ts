@@ -3038,6 +3038,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const remoteSql = RemoteSql.create(() => ref.stub, {
       epoch: begun.epoch,
       onSideband: (sideband) => applySideband(ref, sideband),
+      readAhead: begun.read_ahead,
       valueLimit: begun.value_limit,
     })
     ref.remoteSql = remoteSql

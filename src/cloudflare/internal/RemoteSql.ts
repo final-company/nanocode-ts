@@ -1,6 +1,6 @@
 import * as Sql from '../Sql.ts'
 import type * as Contracts from '../../Contracts.ts'
-import type * as Lease from './Lease.ts'
+import * as Lease from './Lease.ts'
 
 export type CommitOptions = {
   alarm_ms?: number | null | undefined
@@ -76,6 +76,11 @@ export function create(
 
   const current = typeof stub === 'function' ? stub : () => stub
   let pendingCommit: CommitOptions | undefined
+  const ahead = new Map<string, Lease.ReadAhead>()
+  for (const read of options.readAhead ?? []) ahead.set(readKey(read.kind, read.statements), read)
+  const opened = new Map<string, Lease.OpenRead>()
+  let opening = options.readAhead !== undefined
+  let missed = false
 
   return {
     commitNext(commit: CommitOptions) {
@@ -103,6 +108,18 @@ export function create(
     epoch: options.epoch,
     sole_writer: true,
     async transaction(kind, operation, statements, access) {
+      let openReads: Lease.OpenRead[] | undefined
+      if (opening && access === 'read') {
+        const key = readKey(kind, statements)
+        opened.set(key, { kind, statements })
+        const read = ahead.get(key)
+        if (read !== undefined) return read.rows
+        missed = true
+      } else if (opening) {
+        opening = false
+        ahead.clear()
+        if (missed) openReads = [...opened.values()]
+      }
       const writesGate =
         access !== 'read' &&
         statements.some(
@@ -121,6 +138,7 @@ export function create(
         ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
         epoch: options.epoch,
         kind,
+        ...(openReads === undefined ? {} : { open_reads: openReads }),
         operation,
         ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
         ...(attached?.set_metadata === undefined ? {} : { set_metadata: attached.set_metadata }),
@@ -152,25 +170,13 @@ export declare namespace create {
   type Options = {
     epoch: number
     onSideband?: ((sideband: Lease.Sideband) => void | Promise<void>) | undefined
+    readAhead?: Lease.ReadAhead[] | undefined
     valueLimit: number
   }
 }
 
 function readKey(kind: Contracts.SqlKind, statements: readonly Contracts.Statement[]): string {
-  return JSON.stringify([
-    kind,
-    statements.map((statement) =>
-      statement.map((value) =>
-        value instanceof ArrayBuffer
-          ? {
-              bytes: Array.from(new Uint8Array(value), (byte) =>
-                byte.toString(16).padStart(2, '0'),
-              ).join(''),
-            }
-          : value,
-      ),
-    ),
-  ])
+  return JSON.stringify([kind, statements.map((statement) => statement.map(Lease.packValue))])
 }
 
 /**

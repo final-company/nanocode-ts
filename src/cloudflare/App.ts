@@ -267,6 +267,9 @@ const optionalTables = {
     'CREATE TABLE IF NOT EXISTS subagent_events (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL, event TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS subagent_events_scope ON subagent_events (scope, id)',
   ],
+  open_reads: [
+    'CREATE TABLE IF NOT EXISTS open_reads (scope TEXT PRIMARY KEY, reads TEXT NOT NULL) WITHOUT ROWID',
+  ],
   turn_reports: [
     'CREATE TABLE IF NOT EXISTS turn_reports (scope TEXT NOT NULL, request_id TEXT NOT NULL, report TEXT NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID',
   ],
@@ -511,6 +514,7 @@ export function compose<E extends Env>(
     >()
     private readonly heldCatalogs = new Map<string, { definitions: string; holders: number }>()
     private readonly metadata: Metadata.Metadata
+    private opener: { epoch: number; scope: string } | undefined
     private sseWatchers = 0
     private readonly store: Sql.Host
     private readonly tables: Set<string>
@@ -907,7 +911,9 @@ export function compose<E extends Env>(
       })
       this.leaseEpoch = leased.epoch
       const pendingTurns = this.pendingTurns(request.scope)
+      const hasGates = this.hasRows('mws_gate')
       if (!leased.reused) {
+        this.opener = { epoch: leased.epoch, scope: request.scope }
         this.leaseHeartbeatAt = null
         if (request.request_id !== undefined) {
           this.touchLeaseActive(leased.epoch, request.request_id)
@@ -938,13 +944,14 @@ export function compose<E extends Env>(
           ? {}
           : { child_notices: JSON.parse(leased.notices) as Lease.ChildNotice[] }),
         epoch: leased.epoch,
-        has_gates: this.hasRows('mws_gate'),
+        has_gates: hasGates,
         has_subagent_events: this.hasRows('subagent_events'),
         kind: 'leased',
         metadata: {
           ...Lease.bound(this.metadata, request),
         },
         pending_turns: pendingTurns,
+        ...(hasGates && !leased.reused ? { read_ahead: this.openReadAhead(request.scope) } : {}),
         recorded: this.metadata.get('recorded') === '1',
         session_date: sessionDate,
         session_id: leased.session_id,
@@ -1651,6 +1658,8 @@ export function compose<E extends Env>(
             if (sql.includes('mws_template')) this.tables.add('mws_template')
             if (sql.includes('pending_turns')) this.tables.add('pending_turns')
           }
+          if (request.open_reads !== undefined && this.opener?.epoch === request.epoch)
+            this.learnOpenReads(this.opener.scope, request.open_reads)
           if (request.clear_pending_turn !== undefined && this.tables.has('pending_turns')) {
             this.ctx.storage.sql.exec(
               'DELETE FROM pending_turns WHERE request_id = ?',
@@ -2016,6 +2025,29 @@ export function compose<E extends Env>(
         resumes: true,
         timeout_ms: remoteTimeoutMs,
       }
+    }
+
+    private openReadAhead(scope: string): Lease.ReadAhead[] {
+      if (!this.tables.has('open_reads')) return []
+      const row = this.ctx.storage.sql
+        .exec<{ reads: string }>('SELECT reads FROM open_reads WHERE scope = ?', scope)
+        .toArray()[0]
+      return row === undefined ? [] : Lease.openReadAhead(this.store, row.reads)
+    }
+
+    private learnOpenReads(scope: string, reads: Lease.OpenRead[]): void {
+      const packed = Lease.packOpenReads(reads)
+      if (packed === undefined) {
+        if (this.tables.has('open_reads'))
+          this.ctx.storage.sql.exec('DELETE FROM open_reads WHERE scope = ?', scope)
+        return
+      }
+      this.ensureTable('open_reads')
+      this.ctx.storage.sql.exec(
+        'INSERT INTO open_reads (scope, reads) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET reads = excluded.reads',
+        scope,
+        packed,
+      )
     }
 
     private hasRows(table: string): boolean {

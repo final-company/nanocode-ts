@@ -28,6 +28,7 @@ export type Begun =
       kind: 'leased'
       metadata: Record<string, string>
       pending_turns?: PendingTurn[] | undefined
+      read_ahead?: ReadAhead[] | undefined
       recorded?: boolean | undefined
       session_date?: string | undefined
       session_id: string
@@ -325,6 +326,58 @@ export declare namespace readAhead {
   type Options = { session_id: string; tables: ReadonlySet<string> }
 }
 
+export type OpenRead = { kind: Contracts.SqlKind; statements: Contracts.Statement[] }
+
+type PackedValue = string | number | null | { bytes: string }
+
+const openReadsMax = 32
+
+const openReadsBytes = 64 * 1024
+
+export function packValue(value: Contracts.SqlValue | ArrayBufferView): PackedValue {
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    const view =
+      value instanceof ArrayBuffer
+        ? new Uint8Array(value)
+        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+    return { bytes: Array.from(view, (byte) => byte.toString(16).padStart(2, '0')).join('') }
+  }
+  return value
+}
+
+function unpackValue(value: PackedValue): Contracts.SqlValue {
+  if (value === null || typeof value !== 'object') return value
+  const bytes = new Uint8Array(value.bytes.length / 2)
+  for (let i = 0; i < bytes.length; i++)
+    bytes[i] = Number.parseInt(value.bytes.slice(i * 2, i * 2 + 2), 16)
+  return bytes.buffer
+}
+
+export function packOpenReads(reads: readonly OpenRead[]): string | undefined {
+  if (reads.length === 0 || reads.length > openReadsMax) return undefined
+  const packed = JSON.stringify(
+    reads.map((read) => [read.kind, read.statements.map((statement) => statement.map(packValue))]),
+  )
+  return packed.length <= openReadsBytes ? packed : undefined
+}
+
+export function openReadAhead(store: transaction.Store, packed: string): ReadAhead[] {
+  const found: ReadAhead[] = []
+  for (const [kind, packedStatements] of JSON.parse(packed) as [
+    Contracts.SqlKind,
+    PackedValue[][],
+  ][]) {
+    const statements = packedStatements.map((statement) =>
+      statement.map(unpackValue),
+    ) as Contracts.Statement[]
+    try {
+      const rows = store.transaction(kind, 'read_ahead', statements, 'read')
+      found.push({ kind, rows, shared: true, statements })
+    } catch {}
+  }
+  return found
+}
+
 export function take(metadata: Metadata.Metadata): number {
   const epoch = current(metadata) + 1
   metadata.set(epochKey, String(epoch))
@@ -377,6 +430,7 @@ export declare namespace transaction {
     clear_pending_turn?: string | undefined
     epoch: number
     kind: Contracts.SqlKind
+    open_reads?: OpenRead[] | undefined
     operation: string
     session_id?: string | undefined
     set_metadata?: Record<string, string> | undefined
