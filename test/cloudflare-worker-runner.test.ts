@@ -781,6 +781,33 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
   })
 
+  test('A settled turn writes its turn report row once', async () => {
+    const onceDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-report-once-'))
+    const worker = await startWorkerd(onceDir, { MODEL_DELAY_FIXED_MS: '0' })
+    try {
+      const session = 'turn-report-once'
+      for (const requestId of ['once1', 'once2']) {
+        const res = await postTurn(worker.base, session, {
+          prompt: 'report once ' + requestId,
+          request_id: requestId,
+        })
+        Assert.equal(res.status, 200)
+        Assert.ok(!res.body.includes('event: error'), res.body)
+      }
+      const inspected = (await (
+        await fetch(worker.base + '/test/inspect?session=' + session, { headers: authHeaders })
+      ).json()) as {
+        tables: Record<string, number>
+        turn_report_rows_written: number
+      }
+      Assert.equal(inspected.tables.turn_reports, 2, JSON.stringify(inspected.tables))
+      Assert.equal(inspected.turn_report_rows_written, 2)
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(onceDir, { force: true, recursive: true })
+    }
+  })
+
   test('Cold read-only turn and event reads skip workspace shell writes', async () => {
     const roDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-ro-ws-'))
     let worker = await startWorkerd(roDir, { MODEL_DELAY_FIXED_MS: '0' })

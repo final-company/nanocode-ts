@@ -683,6 +683,7 @@ export class AgentSession extends BaseSession {
   private readonly doState: DurableObjectState
   private rpcBreakdown: Record<string, number> = {}
   private rpcTotal = 0
+  private readonly turnReportCursors: { rowsWritten: number }[] = []
 
   private readonly beginDelayMs: number
 
@@ -690,6 +691,17 @@ export class AgentSession extends BaseSession {
     super(ctx, env)
     this.doState = ctx
     this.beginDelayMs = Number(env.BEGIN_DELAY_MS ?? '0')
+    const sql = ctx.storage.sql
+    const exec = sql.exec
+    const cursors = this.turnReportCursors
+    Object.defineProperty(sql, 'exec', {
+      configurable: true,
+      value: function (this: SqlStorage, query: string, ...values: SqlStorageValue[]) {
+        const cursor = exec.call(this, query, ...values)
+        if (query.includes('INTO turn_reports')) cursors.push(cursor)
+        return cursor
+      },
+    })
   }
 
   override async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
@@ -728,6 +740,7 @@ export class AgentSession extends BaseSession {
     rpc_breakdown: Record<string, number>
     rpc_total: number
     tables: Record<string, number>
+    turn_report_rows_written: number
   }> {
     const tableNames = this.doState.storage.sql
       .exec<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'")
@@ -756,6 +769,10 @@ export class AgentSession extends BaseSession {
       rpc_breakdown: { ...this.rpcBreakdown },
       rpc_total: this.rpcTotal,
       tables,
+      turn_report_rows_written: this.turnReportCursors.reduce(
+        (total, cursor) => total + cursor.rowsWritten,
+        0,
+      ),
     }
     this.activeMs = 0
     this.rpcBreakdown = {}
