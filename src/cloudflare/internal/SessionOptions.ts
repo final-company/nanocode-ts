@@ -96,7 +96,7 @@ export const modelSocketLingerMs = 30_000
 export const remoteMaxFrameBytes = 1024 * 1024
 export const remoteTimeoutMs = 30_000
 export const runtimeMemoryBudgetBytes = 64 * 1024 * 1024
-export const snapshotGates = 32
+export const snapshotGates = 96
 
 export function codexOptions(
   descriptor: App.SessionDescriptor,
