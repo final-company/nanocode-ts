@@ -231,18 +231,22 @@ export type ReadAhead = {
 
 /**
  * The gate log reads nanocode's sole-writer open makes, one dependent round trip each, when a
- * read-only runtime opens a session: the gatelog format, the session records, the head with every
- * live gate, then the templates those gates name. Copied from nanocode's binary-row statements
- * (crates/core/gatelog/src/sqlite.rs, crates/core/durability/src/sql.rs); a statement nanocode
- * stops issuing only misses, and that read goes over sqlRead as before.
+ * read-only runtime opens a session: the gatelog format, the gate root column probe, the session
+ * records, the snapshot head with the live gates past it, the first snapshot page, then the
+ * templates those gates name. Copied from nanocode's binary-row statements at the pinned revision
+ * (crates/core/gatelog/src/sqlite.rs RAW and ROOT_PRESENT, crates/core/durability/src/sql.rs); the
+ * read-only open in test/cloudflare-objects.test.ts fails when the runtime stops issuing one, and
+ * a read it misses goes over sqlRead as before.
  */
 const gateSql = {
   format: 'SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1',
-  head: 'SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT substr(g.body, CAST(?3 AS INTEGER)) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)',
+  head: 'SELECT CAST(coalesce(g.root, m.root) AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), substr(g.body, CAST(?3 AS INTEGER)), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)',
   key: 'SELECT CAST(session AS TEXT) FROM mws_root WHERE id = ?1',
-  live: 'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
+  live: 'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
+  page: 'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER)',
   records:
     'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest',
+  root: "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate' AND instr(sql, ' root INTEGER') > 0",
   template: 'SELECT body FROM mws_template WHERE digest = ?1',
   templates:
     'SELECT digest, body FROM mws_template WHERE length(digest) = 32 ORDER BY digest LIMIT ?1',
@@ -253,6 +257,8 @@ const gateSpan = '4294967296'
 const gateTail = '-8'
 
 const readAheadTemplates = 16
+
+const snapshotPageRows = 16
 
 function latin1(text: string): ArrayBuffer {
   return Uint8Array.from(text, (char) => char.charCodeAt(0)).buffer
@@ -282,12 +288,29 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
   }
   once([[gateSql.format, 'gatelog']])
   once([[gateSql.records, latin1('\0nanocode-session\0'), latin1('\0nanocode-session\x01')]])
+  once([[gateSql.root]])
   const key = run([[gateSql.key, options.session_id]])?.[0]?.[0]?.[0]
-  if (typeof key === 'string')
-    once([
+  if (typeof key === 'string') {
+    const snapshot = '\0nanocode-snapshot\0' + options.session_id
+    const open: Contracts.Statement[] = [
+      [gateSql.template, latin1(snapshot)],
       [gateSql.head, key, gateSpan, gateTail],
-      [gateSql.live, key, gateSpan],
-    ])
+      [gateSql.live, key, gateSpan, latin1(snapshot)],
+    ]
+    const opened = run(open)
+    if (opened) {
+      found.push({ kind: 'log', rows: opened, shared: false, statements: open })
+      if (opened[0]?.length)
+        once([
+          [
+            gateSql.page,
+            latin1(snapshot + '\0'),
+            latin1(snapshot + '\x01'),
+            String(snapshotPageRows),
+          ],
+        ])
+    }
+  }
   for (const [digest, body] of run([[gateSql.templates, readAheadTemplates]])?.[0] ?? [])
     found.push({
       kind: 'log',

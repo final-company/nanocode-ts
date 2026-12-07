@@ -375,9 +375,11 @@ describe('A Claude session on Durable Object SQLite', () => {
     type Ran = {
       bodies: string[][]
       compacted: unknown[]
+      compactions: { deleted: number[]; retirable: number[] }[]
       gates: number
       reads: string[][]
       reposts: string[]
+      written: number
     }
     const run = async (worker: Running, steps: unknown[]) => {
       const response = await fetch(worker.base, { body: JSON.stringify(steps), method: 'POST' })
@@ -404,7 +406,18 @@ describe('A Claude session on Durable Object SQLite', () => {
         { compacted: true },
       ])
       Assert.deepEqual(unread(first.reads[0]!), [], 'every turn reads back before the restart')
-      Assert.equal(first.gates, 1001, 'only gates of 4 KiB or more go below a compaction root')
+      Assert.deepEqual(
+        first.compactions.map((compaction) => compaction.deleted),
+        first.compactions.map((compaction) => compaction.retirable),
+        'a compaction deletes exactly the gates below its root that free 4 KiB per row',
+      )
+      const retired = first.compactions.flatMap((compaction) => compaction.retirable)
+      Assert.ok(retired.length > 0, 'a compaction retires a gate below its root')
+      Assert.equal(
+        first.gates,
+        first.written - retired.length,
+        'every gate stays but those retired below a compaction root: ' + retired.join(','),
+      )
       await stop(worker)
       worker = await launch(dir, file)
       const resumed = await run(worker, [
@@ -421,7 +434,27 @@ describe('A Claude session on Durable Object SQLite', () => {
       Assert.deepEqual(resumed.bodies[1], [], 'a repost of t-1 sends no model request')
       Assert.deepEqual(resumed.bodies[2], [], 'a repost of t-500 sends no model request')
       Assert.deepEqual(resumed.reads[1], ['completed', 'completed'])
-      Assert.equal(resumed.gates, 1001, 'a repost writes no gate')
+      Assert.equal(resumed.gates, first.gates, 'a repost writes no gate')
+      const look = async (ahead: boolean) => {
+        const response = await fetch(worker.base + '/look', {
+          body: JSON.stringify({ ahead, read: ['t-1', 't-500', 't-1000'] }),
+          method: 'POST',
+        })
+        const text = await response.text()
+        Assert.equal(response.status, 200, text.slice(0, 2000) + '\n' + worker.log())
+        return JSON.parse(text) as {
+          hits: number
+          missed: number
+          reads: number
+          statuses: string[]
+        }
+      }
+      const plain = await look(false)
+      const ahead = await look(true)
+      Assert.deepEqual(plain.statuses, ['completed', 'completed', 'completed'])
+      Assert.deepEqual(ahead.statuses, plain.statuses)
+      Assert.equal(ahead.missed, 0, 'a read-only open issues every read it read ahead')
+      Assert.equal(ahead.reads, 0, 'a read-only open makes no sqlRead of ' + plain.reads)
     } finally {
       await stop(worker)
       Fs.rmSync(dir, { force: true, recursive: true })

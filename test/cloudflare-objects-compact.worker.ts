@@ -1,12 +1,17 @@
 import { DurableObject } from 'cloudflare:workers'
 import wasm from 'nanocode-ts/nanocode_wasm_gates.wasm'
 import * as AgentRuntime from '../src/AgentRuntime.ts'
+import type * as Contracts from '../src/Contracts.ts'
 import * as Sql from '../src/cloudflare/Sql.ts'
+import * as Lease from '../src/cloudflare/internal/Lease.ts'
+import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
 
 // A Durable Object that drives a Claude session on its own SQLite storage: turns, a manual
 // compact, and later turns, answering with the model request bodies each phase sent.
 
 const encoder = new TextEncoder()
+const span = 2 ** 32
+const retiredGateBytes = 4096
 const decoder = new TextDecoder()
 
 function events(id: number, text: string): [string, unknown][] {
@@ -78,6 +83,26 @@ function events(id: number, text: string): [string, unknown][] {
   ]
 }
 
+const config = {
+  auto_compact_window_tokens: 200000,
+  claude_orchestration: 'direct',
+  code_mode: false,
+  endpoint: 'https://api.anthropic.com/v1/messages',
+  model: 'claude-sonnet-4-6',
+  provider: 'claude',
+  scope: 's',
+  session_id: '5e55104e-0800-4320-8000-00000000c0de',
+  subscription: false,
+  tools: [
+    {
+      description: 'Read a file',
+      effect: 'none',
+      name: 'read',
+      parameters: { properties: { path: { type: 'string' } }, type: 'object' },
+    },
+  ],
+} satisfies Contracts.AgentConfiguration
+
 type Step =
   | { compact: true }
   | { request_id: string; prompt: string; quiet?: true }
@@ -90,12 +115,36 @@ export class CompactSession extends DurableObject {
     bodies: string[][]
     reads: string[][]
     reposts: string[]
+    compactions: { deleted: number[]; retirable: number[] }[]
     gates: number
+    written: number
   }> {
     const bodies: string[][] = []
     const compacted: unknown[] = []
     const reads: string[][] = []
     const reposts: string[] = []
+    const compactions: { deleted: number[]; retirable: number[] }[] = []
+    const stored = () => {
+      const sql = this.ctx.storage.sql
+      const gates = new Map<number, { bytes: number; pieces: number; spilled: number }>()
+      for (const row of sql.exec(
+        'SELECT id, length(body) + coalesce(length(chunks), 0) AS bytes FROM mws_gate ORDER BY id',
+      ))
+        gates.set(Number(row.id), { bytes: Number(row.bytes), pieces: 0, spilled: 0 })
+      const spill = sql.exec(
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'mws_spill'",
+      )
+      if (Number(spill.one().n) > 0)
+        for (const row of sql.exec(
+          'SELECT gate, count(*) AS pieces, sum(length(body)) AS spilled FROM mws_spill GROUP BY gate',
+        )) {
+          const gate = gates.get(Number(row.gate))
+          if (gate)
+            Object.assign(gate, { pieces: Number(row.pieces), spilled: Number(row.spilled) })
+        }
+      const head = sql.exec('SELECT slot, root FROM mws_root').one()
+      return { base: Number(head.slot) * span, gates, root: Number(head.root) }
+    }
     let quiet = false
     let call = 0
     const runtime = await AgentRuntime.instantiate(wasm, Sql.create(this.ctx.storage), {
@@ -107,49 +156,45 @@ export class CompactSession extends DurableObject {
       resume: true,
       wake() {},
     })
-    await runtime.open(
-      {
-        auto_compact_window_tokens: 200000,
-        claude_orchestration: 'direct',
-        code_mode: false,
-        endpoint: 'https://api.anthropic.com/v1/messages',
-        model: 'claude-sonnet-4-6',
-        provider: 'claude',
-        scope: 's',
-        session_id: '5e55104e-0800-4320-8000-00000000c0de',
-        subscription: false,
-        tools: [
-          {
-            description: 'Read a file',
-            effect: 'none',
-            name: 'read',
-            parameters: { properties: { path: { type: 'string' } }, type: 'object' },
-          },
-        ],
+    await runtime.open(config, {
+      async dispatch(request: { body: Uint8Array | ReadableStream<Uint8Array> }) {
+        const bytes =
+          request.body instanceof Uint8Array
+            ? request.body
+            : new Uint8Array(await new Response(request.body).arrayBuffer())
+        const text = decoder.decode(bytes)
+        bodies.at(-1)?.push(quiet ? '' : text)
+        const sse = events(call++, text)
+          .map(([name, data]) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
+          .join('')
+        return new Response(encoder.encode(sse), {
+          headers: { 'content-type': 'text/event-stream' },
+        })
       },
-      {
-        async dispatch(request: { body: Uint8Array | ReadableStream<Uint8Array> }) {
-          const bytes =
-            request.body instanceof Uint8Array
-              ? request.body
-              : new Uint8Array(await new Response(request.body).arrayBuffer())
-          const text = decoder.decode(bytes)
-          bodies.at(-1)?.push(quiet ? '' : text)
-          const sse = events(call++, text)
-            .map(([name, data]) => 'event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
-            .join('')
-          return new Response(encoder.encode(sse), {
-            headers: { 'content-type': 'text/event-stream' },
-          })
-        },
-        tools: { call: async () => 'file-content' },
-      },
-    )
+      tools: { call: async () => 'file-content' },
+    })
     try {
       for (const step of steps) {
         bodies.push([])
         if ('compact' in step) {
+          const before = stored()
           compacted.push(await runtime.compact())
+          const after = stored()
+          const retires = (gate: { bytes: number; pieces: number; spilled: number }) =>
+            gate.pieces === 0
+              ? gate.bytes >= retiredGateBytes
+              : gate.bytes + gate.spilled >= retiredGateBytes * (gate.pieces + 1)
+          compactions.push({
+            deleted: [...before.gates.keys()]
+              .filter((id) => !after.gates.has(id))
+              .map((id) => id - after.base),
+            retirable: [...before.gates]
+              .filter(
+                ([id, gate]) =>
+                  id >= after.base + before.root && id < after.base + after.root && retires(gate),
+              )
+              .map(([id]) => id - after.base),
+          })
           continue
         }
         if ('read' in step) {
@@ -187,14 +232,89 @@ export class CompactSession extends DurableObject {
     } finally {
       await runtime.dispose()
     }
-    const gates = Number(this.ctx.storage.sql.exec('SELECT count(*) AS n FROM mws_gate').one().n)
-    return { bodies, compacted, gates, reads, reposts }
+    const sql = this.ctx.storage.sql
+    const gates = Number(sql.exec('SELECT count(*) AS n FROM mws_gate').one().n)
+    const top = sql.exec('SELECT max(g.id) - m.slot * ? AS n FROM mws_gate g, mws_root m', span)
+    const written = Number(top.one().n)
+    return { bodies, compacted, compactions, gates, reads, reposts, written }
+  }
+
+  async look(request: { ahead: boolean; read: string[] }): Promise<{
+    missed: number
+    reads: number
+    rows_read: number
+    statuses: string[]
+  }> {
+    let rows_read = 0
+    const host = Sql.create(this.ctx.storage, {
+      observe: (observation) => (rows_read += observation.rows_read),
+    })
+    const tables = new Set(
+      [...this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'")].map(
+        (row) => String(row.name),
+      ),
+    )
+    const readAhead = request.ahead
+      ? Lease.readAhead(host, { session_id: config.session_id, tables })
+      : []
+    let reads = 0
+    const sql = RemoteSql.readOnly(
+      {
+        async sqlRead(read) {
+          reads++
+          return Lease.read(host, read)
+        },
+      },
+      { readAhead, valueLimit: Sql.valueLimitBytes },
+    )
+    const asked = new Set<string>()
+    const runtime = await AgentRuntime.instantiate(
+      wasm,
+      {
+        ...sql,
+        transaction(kind, operation, statements, access) {
+          asked.add(kind + JSON.stringify(statements))
+          return sql.transaction(kind, operation, statements, access)
+        },
+      },
+      {
+        live() {},
+        log_retained_turns: 8,
+        memory_budget: Sql.valueLimitBytes,
+        published() {},
+        resume: true,
+        wake() {},
+      },
+    )
+    const statuses: string[] = []
+    try {
+      await runtime.open(config, {
+        async dispatch() {
+          throw new Error('a read-only open sends no model request')
+        },
+        tools: { call: async () => 'file-content' },
+      })
+      for (const id of request.read)
+        statuses.push((await runtime.turn('s', id))?.report.status ?? 'missing')
+    } finally {
+      await runtime.dispose().catch(() => undefined)
+    }
+    const once = readAhead.filter((read) => !read.shared)
+    return {
+      missed: once.filter((read) => !asked.has(read.kind + JSON.stringify(read.statements))).length,
+      reads,
+      rows_read,
+      statuses,
+    }
   }
 }
 
 export default {
   async fetch(request: Request, env: { COMPACT: DurableObjectNamespace<CompactSession> }) {
     const stub = env.COMPACT.get(env.COMPACT.idFromName('compact'))
-    return Response.json(await stub.run((await request.json()) as Step[]))
+    const body = await request.json()
+    if (new URL(request.url).pathname === '/look')
+      return Response.json(await stub.look(body as { ahead: boolean; read: string[] }))
+    return Response.json(await stub.run(body as Step[]))
   },
 }
