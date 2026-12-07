@@ -14,7 +14,9 @@ import { randomUUID } from 'node:crypto'
 const WEB = process.env.WEB ?? 'http://127.0.0.1:18470'
 const NODES = (process.env.NODES ?? 'http://127.0.0.1:18480').split(',')
 const OUT = process.env.OUT ?? './out'
-const PHASES = (process.env.PHASES ?? 'auth,basic,fanout8,fanout32,blip,reload,subagents,soak').split(',')
+const PHASES = (
+  process.env.PHASES ?? 'auth,basic,fanout8,fanout32,blip,reload,subagents,soak'
+).split(',')
 const PROBES = Number(process.env.PROBES ?? '8')
 const SOAK_MS = Number(process.env.SOAK_MIN ?? '10') * 60_000
 const SEEN_MS = Number(process.env.SEEN_MS ?? '30000')
@@ -31,8 +33,19 @@ const pct = (xs: number[], p: number) => {
   const s = [...xs].sort((a, b) => a - b)
   return s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))]
 }
-const dist = (xs: number[]) => ({ n: xs.length, p50: pct(xs, 50), p99: pct(xs, 99), max: xs.length ? Math.max(...xs) : null })
-const result: any = { started: new Date().toISOString(), web: WEB, nodes: NODES, phases: {}, logs: {} }
+const dist = (xs: number[]) => ({
+  n: xs.length,
+  p50: pct(xs, 50),
+  p99: pct(xs, 99),
+  max: xs.length ? Math.max(...xs) : null,
+})
+const result: any = {
+  started: new Date().toISOString(),
+  web: WEB,
+  nodes: NODES,
+  phases: {},
+  logs: {},
+}
 let scenario = 'setup'
 const log = (kind: string, text: string) => {
   const l = (result.logs[scenario] ??= { console: [], pageerror: [], requestfailed: [], http: [] })
@@ -46,7 +59,11 @@ async function v1(path: string, init: any = {}) {
   for (let attempt = 0; ; attempt++) {
     const res = await fetch(NODES[0] + '/v1' + path, {
       ...init,
-      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(init.headers ?? {}) },
+      headers: {
+        authorization: 'Bearer ' + token,
+        'content-type': 'application/json',
+        ...init.headers,
+      },
     }).catch((e: any) => {
       if (refused(e)) noteDown(NODES[0], 'ECONNREFUSED ' + path)
       throw e
@@ -71,26 +88,47 @@ async function until(what: string, ok: () => Promise<boolean>, timeout = 45_000,
   throw new Error('timed out: ' + what)
 }
 async function newThread() {
-  return (await v1('/threads', { method: 'POST', body: JSON.stringify({ request_id: randomUUID() }) })).thread.id as string
+  return (
+    await v1('/threads', { method: 'POST', body: JSON.stringify({ request_id: randomUUID() }) })
+  ).thread.id as string
 }
 async function turn(thread: string, input: string) {
   const sent = Date.now()
-  await v1('/threads/' + thread + '/turns', { method: 'POST', body: JSON.stringify({ turn_id: randomUUID(), input }) })
+  await v1('/threads/' + thread + '/turns', {
+    method: 'POST',
+    body: JSON.stringify({ turn_id: randomUUID(), input }),
+  })
   return sent
 }
 async function answered(thread: string, needle: string) {
   const snap = await v1('/threads/' + thread + '/snapshot')
-  return snap.messages.some((m: any) => m.role === 'assistant' && JSON.stringify(m).includes(needle))
+  return snap.messages.some(
+    (m: any) => m.role === 'assistant' && JSON.stringify(m).includes(needle),
+  )
 }
 
 // Node restarts: each node's /readyz is polled every second (and a fetch that fails with ECONNREFUSED counts too); a
 // down period is recorded with timestamps, and a phase that overlaps one is confounded (and not ok).
-type Restart = { node: string; down_at: string; up_at: string | null; down_ms: number; up_ms: number | null; reason: string }
+type Restart = {
+  node: string
+  down_at: string
+  up_at: string | null
+  down_ms: number
+  up_ms: number | null
+  reason: string
+}
 const restarts: Restart[] = []
 const downNow = new Map<string, Restart>()
 function noteDown(node: string, reason: string) {
   if (downNow.has(node)) return
-  const r: Restart = { node, down_at: new Date().toISOString(), up_at: null, down_ms: Date.now(), up_ms: null, reason }
+  const r: Restart = {
+    node,
+    down_at: new Date().toISOString(),
+    up_at: null,
+    down_ms: Date.now(),
+    up_ms: null,
+    reason,
+  }
   downNow.set(node, r)
   restarts.push(r)
 }
@@ -101,7 +139,10 @@ function noteUp(node: string) {
   r.up_ms = Date.now()
   downNow.delete(node)
 }
-const refused = (e: any) => /ECONNREFUSED/.test(String(e?.cause?.code ?? e?.code ?? '') + String(e?.cause?.message ?? e?.message ?? ''))
+const refused = (e: any) =>
+  /ECONNREFUSED/.test(
+    String(e?.cause?.code ?? e?.code ?? '') + String(e?.cause?.message ?? e?.message ?? ''),
+  )
 let polling = true
 const poller = (async () => {
   while (polling) {
@@ -112,7 +153,12 @@ const poller = (async () => {
           await res.text().catch(() => '')
           res.ok ? noteUp(n) : noteDown(n, 'readyz ' + res.status)
         } catch (e: any) {
-          noteDown(n, refused(e) ? 'ECONNREFUSED' : 'readyz ' + String(e?.cause?.code ?? e?.message ?? e).slice(0, 80))
+          noteDown(
+            n,
+            refused(e)
+              ? 'ECONNREFUSED'
+              : 'readyz ' + String(e?.cause?.code ?? e?.message ?? e).slice(0, 80),
+          )
         }
       }),
     )
@@ -137,7 +183,9 @@ wss.on('connection', (client, req) => {
     frames.set(s, (frames.get(s) ?? 0) + 1)
     if (client.readyState === 1) client.send(m, { binary })
   })
-  client.on('message', (m, binary) => (up.readyState === 1 ? up.send(m, { binary }) : queue.push(binary ? m : String(m))))
+  client.on('message', (m, binary) =>
+    up.readyState === 1 ? up.send(m, { binary }) : queue.push(binary ? m : String(m)),
+  )
   const end = () => {
     set.delete(client)
     if (up.readyState <= 1) up.close()
@@ -159,7 +207,18 @@ type S = { name: string; context: any; page: any; mode: Mode; first: boolean }
 async function session(name: string, m: Mode = mode): Promise<S> {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } })
   // __Host- needs Secure, path / and no Domain; Chromium treats a loopback http origin as secure.
-  if (m === 'cookie') await context.addCookies([{ name: SESSION_COOKIE, value: token, domain: new URL(WEB).hostname, path: '/', secure: true, httpOnly: true, sameSite: 'Lax' }])
+  if (m === 'cookie')
+    await context.addCookies([
+      {
+        name: SESSION_COOKIE,
+        value: token,
+        domain: new URL(WEB).hostname,
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'Lax',
+      },
+    ])
   await context.addInitScript(
     ([t, l]: string[]) => {
       try {
@@ -173,8 +232,21 @@ async function session(name: string, m: Mode = mode): Promise<S> {
   const page = await context.newPage()
   page.on('console', (m: any) => m.type() === 'error' && log('console', name + ': ' + m.text()))
   page.on('pageerror', (e: any) => log('pageerror', name + ': ' + e))
-  page.on('requestfailed', (r: any) => log('requestfailed', name + ': ' + r.method() + ' ' + r.url().split('?')[0] + ' ' + r.failure()?.errorText))
-  page.on('response', (r: any) => r.status() >= 400 && log('http', name + ': ' + r.status() + ' ' + r.request().method() + ' ' + r.url().split('?')[0]))
+  page.on('requestfailed', (r: any) =>
+    log(
+      'requestfailed',
+      name + ': ' + r.method() + ' ' + r.url().split('?')[0] + ' ' + r.failure()?.errorText,
+    ),
+  )
+  page.on(
+    'response',
+    (r: any) =>
+      r.status() >= 400 &&
+      log(
+        'http',
+        name + ': ' + r.status() + ' ' + r.request().method() + ' ' + r.url().split('?')[0],
+      ),
+  )
   const s = { name, context, page, mode: m, first: true }
   opened.add(s)
   context.on('close', () => opened.delete(s))
@@ -185,16 +257,34 @@ async function evidence(tag: string) {
   const out: any[] = []
   for (const s of [...opened].slice(0, 3)) {
     await shot(s.page, 'fail-' + tag + '-' + s.name)
-    const text = (await s.page.locator('body').innerText({ timeout: 3000 }).catch(() => '')) as string
-    out.push({ session: s.name, url: s.page.url().replace(/token=[^&]*/, 'token=x'), chip: await chip(s.page), body: text.replace(/\s+/g, ' ').slice(0, 700) })
+    const text = (await s.page
+      .locator('body')
+      .innerText({ timeout: 3000 })
+      .catch(() => '')) as string
+    out.push({
+      session: s.name,
+      url: s.page.url().replace(/token=[^&]*/, 'token=x'),
+      chip: await chip(s.page),
+      body: text.replace(/\s+/g, ' ').slice(0, 700),
+    })
   }
   return out
 }
-const chip = async (p: any) => ((await p.locator('[aria-label^="Connection:"]').first().innerText({ timeout: 5000 }).catch(() => '?')) as string).trim().replace(/\s+/g, ' ')
+const chip = async (p: any) =>
+  (
+    (await p
+      .locator('[aria-label^="Connection:"]')
+      .first()
+      .innerText({ timeout: 5000 })
+      .catch(() => '?')) as string
+  )
+    .trim()
+    .replace(/\s+/g, ' ')
 const shot = (p: any, n: string) => p.screenshot({ path: OUT + '/' + n + '.png' }).catch(() => {})
 async function open(s: S, path: string) {
   let url = WEB + path
-  if (s.mode === 'query' && s.first) url += (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token)
+  if (s.mode === 'query' && s.first)
+    url += (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token)
   s.first = false
   await s.page.goto(url, { waitUntil: 'load' })
   await until(s.name + ' synced', async () => /^Synced/.test(await chip(s.page)), 45_000, 250)
@@ -207,7 +297,7 @@ async function watch(p: any) {
     w.__seen = {}
     w.__streaming = 0
     const hit = (s: string) => {
-      for (const m of w.__want) if (s.includes(m)) (w.__seen[m] = Date.now()), w.__want.delete(m)
+      for (const m of w.__want) if (s.includes(m)) ((w.__seen[m] = Date.now()), w.__want.delete(m))
     }
     w.__obs = new MutationObserver((records) => {
       if (document.querySelector('[data-streaming]')) w.__streaming++
@@ -215,10 +305,19 @@ async function watch(p: any) {
       for (const r of records) {
         if (r.type === 'characterData') hit(r.target.textContent ?? '')
         else if (r.type === 'attributes') hit((r.target as Element).outerHTML ?? '')
-        else r.addedNodes.forEach((n) => hit(n.nodeType === 1 ? (n as Element).outerHTML : n.textContent ?? ''))
+        else
+          r.addedNodes.forEach((n) =>
+            hit(n.nodeType === 1 ? (n as Element).outerHTML : (n.textContent ?? '')),
+          )
       }
     })
-    w.__obs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['href'] })
+    w.__obs.observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['href'],
+    })
   })
 }
 const want = (p: any, marks: string[]) =>
@@ -229,7 +328,13 @@ const want = (p: any, marks: string[]) =>
   }, marks)
 const seen = (p: any) => p.evaluate(() => (window as any).__seen)
 const count = (p: any, mark: string) =>
-  p.evaluate((m: string) => [...document.querySelectorAll('[role="log"] article')].filter((a) => (a.textContent ?? '').includes(m)).length, mark)
+  p.evaluate(
+    (m: string) =>
+      [...document.querySelectorAll('[role="log"] article')].filter((a) =>
+        (a.textContent ?? '').includes(m),
+      ).length,
+    mark,
+  )
 const stuck = (p: any) =>
   p.evaluate(() => ({
     pending: document.querySelectorAll('[data-pending]').length,
@@ -240,16 +345,35 @@ async function metrics(s: S) {
   await cdp.send('Performance.enable')
   return async () => {
     await cdp.send('HeapProfiler.collectGarbage').catch(() => {})
-    const m = Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((x: any) => [x.name, x.value]))
+    const m = Object.fromEntries(
+      (await cdp.send('Performance.getMetrics')).metrics.map((x: any) => [x.name, x.value]),
+    )
     const dom = await s.page.evaluate(() => document.getElementsByTagName('*').length)
-    return { t: Date.now(), heapMB: Math.round(m.JSHeapUsedSize / 1e5) / 10, nodes: m.Nodes, listeners: m.JSEventListeners, dom }
+    return {
+      t: Date.now(),
+      heapMB: Math.round(m.JSHeapUsedSize / 1e5) / 10,
+      nodes: m.Nodes,
+      listeners: m.JSEventListeners,
+      dom,
+    }
   }
 }
 async function pane(p: any, timeout = 20_000) {
   const t = Date.now()
-  const ok = await p.locator('[role="log"] article').first().waitFor({ timeout }).then(() => true, () => false)
+  const ok = await p
+    .locator('[role="log"] article')
+    .first()
+    .waitFor({ timeout })
+    .then(
+      () => true,
+      () => false,
+    )
   const ms = Date.now() - t
-  const dialog = (await p.locator('[role="dialog"]').first().innerText({ timeout: 2000 }).catch(() => '<no dialog>')) as string
+  const dialog = (await p
+    .locator('[role="dialog"]')
+    .first()
+    .innerText({ timeout: 2000 })
+    .catch(() => '<no dialog>')) as string
   return { rendered: ok, ms: ok ? ms : null, dialog: dialog.replace(/\s+/g, ' ').slice(0, 300) }
 }
 async function closeAll(ss: S[]) {
@@ -275,7 +399,12 @@ async function auth() {
     try {
       s = await session('auth-' + m, m)
     } catch (e: any) {
-      tried[m] = { ok: false, error: String(e?.message ?? e).split('\n')[0].slice(0, 200) }
+      tried[m] = {
+        ok: false,
+        error: String(e?.message ?? e)
+          .split('\n')[0]
+          .slice(0, 200),
+      }
       step(m + ' ' + JSON.stringify(tried[m]))
       continue
     }
@@ -286,16 +415,35 @@ async function auth() {
       synced = Date.now() - t0
     } catch {}
     const c = await chip(s.page)
-    const board = await until('seed thread on the board', async () => (await s.page.locator('a[href*="' + watched + '"]').count()) > 0, synced == null ? 3000 : 20_000, 250).catch(() => null)
+    const board = await until(
+      'seed thread on the board',
+      async () => (await s.page.locator('a[href*="' + watched + '"]').count()) > 0,
+      synced == null ? 3000 : 20_000,
+      250,
+    ).catch(() => null)
     const links = await s.page.locator('a[href^="/t/"],a[href*="open="]').count()
-    const http = (result.logs.auth?.http ?? []).filter((x: string) => x.startsWith('auth-' + m + ':')).slice(0, 5)
-    const live = await s.page.evaluate(() => sessionStorage.getItem('pyramid2-web.live')).catch(() => null)
+    const http = (result.logs.auth?.http ?? [])
+      .filter((x: string) => x.startsWith('auth-' + m + ':'))
+      .slice(0, 5)
+    const live = await s.page
+      .evaluate(() => sessionStorage.getItem('pyramid2-web.live'))
+      .catch(() => null)
     await shot(s.page, 'auth-' + m)
     await s.context.close()
-    const reachedSynced = synced != null && /^Synced/.test(c)
+    const reachedSynced = synced != null && c.startsWith('Synced')
     const syncedWithoutData = reachedSynced && board == null
     const ok = reachedSynced && !/Fixture/i.test(c) && board != null
-    tried[m] = { ok, synced_without_data: syncedWithoutData, chip: c, synced_ms: synced, fixture: /Fixture/i.test(c), seed_thread_on_board_ms: board, thread_links: links, live_override: live ? 'relay' : 'same-origin', http }
+    tried[m] = {
+      ok,
+      synced_without_data: syncedWithoutData,
+      chip: c,
+      synced_ms: synced,
+      fixture: /Fixture/i.test(c),
+      seed_thread_on_board_ms: board,
+      thread_links: links,
+      live_override: live ? 'relay' : 'same-origin',
+      http,
+    }
     step(m + ' ' + JSON.stringify(tried[m]))
     if (ok && !picked) {
       picked = m
@@ -305,7 +453,12 @@ async function auth() {
   if (!picked) throw new Error('no live mode synced: ' + JSON.stringify(tried))
   mode = picked
   result.mode = mode
-  return { mode, tried, synced_without_data: Object.keys(tried).filter((k) => tried[k].synced_without_data), token_login_authenticates_live: !!(tried.token?.ok || tried.query?.ok) }
+  return {
+    mode,
+    tried,
+    synced_without_data: Object.keys(tried).filter((k) => tried[k].synced_without_data),
+    token_login_authenticates_live: !!(tried.token?.ok || tried.query?.ok),
+  }
 }
 
 async function basic() {
@@ -330,9 +483,16 @@ async function basic() {
   await composer.press('Control+Enter')
   await until('own steer shows', async () => (await seen(s.page))[mark] != null, 10_000, 20)
   const ownMs = (await seen(s.page))[mark] - t0
-  const running = await s.page.getByText(/running|queued/i).first().isVisible().catch(() => false)
+  const running = await s.page
+    .getByText(/running|queued/i)
+    .first()
+    .isVisible()
+    .catch(() => false)
   await shot(s.page, 'basic-3-running')
-  await s.page.locator('[role="log"] article', { hasText: 'e2e slow done' }).last().waitFor({ timeout: 60_000 })
+  await s.page
+    .locator('[role="log"] article', { hasText: 'e2e slow done' })
+    .last()
+    .waitFor({ timeout: 60_000 })
   const doneMs = Date.now() - t0
   await sleep(1500)
   const after = await stuck(s.page)
@@ -340,7 +500,15 @@ async function basic() {
   const copies = await count(s.page, mark)
   await shot(s.page, 'basic-4-answered')
   await s.context.close()
-  return { thread_links_on_root: threadLinks, steer_echo_ms: ownMs, running_badge_seen: running, answer_ms: doneMs, streaming_mutations: streamingSeen, after, user_copies: copies }
+  return {
+    thread_links_on_root: threadLinks,
+    steer_echo_ms: ownMs,
+    running_badge_seen: running,
+    answer_ms: doneMs,
+    streaming_mutations: streamingSeen,
+    after,
+    user_copies: copies,
+  }
 }
 
 async function fanout(n: number) {
@@ -350,7 +518,9 @@ async function fanout(n: number) {
   const panes = await Promise.all(ss.map((s) => pane(s.page, 30_000)))
   const loadMs = Date.now() - t0
   await Promise.all(ss.map((s) => watch(s.page)))
-  const thr: number[] = [], trn: number[] = [], miss: string[] = []
+  const thr: number[] = [],
+    trn: number[] = [],
+    miss: string[] = []
   const marks: string[] = []
   for (let k = 0; k < PROBES; k++) {
     const mark = 'tn' + randomUUID().slice(0, 8)
@@ -361,10 +531,15 @@ async function fanout(n: number) {
     const sentTurn = await turn(watched, 'e2e:hello ' + mark)
     await turn(id, 'e2e:hello first ' + mark)
     const t = Date.now()
-    await until('probe ' + k, async () => {
-      const all = await Promise.all(ss.map((s) => seen(s.page)))
-      return all.every((x) => x[id] != null && x[mark] != null) || Date.now() - t > SEEN_MS
-    }, SEEN_MS + 5000, 100).catch(() => {})
+    await until(
+      'probe ' + k,
+      async () => {
+        const all = await Promise.all(ss.map((s) => seen(s.page)))
+        return all.every((x) => x[id] != null && x[mark] != null) || Date.now() - t > SEEN_MS
+      },
+      SEEN_MS + 5000,
+      100,
+    ).catch(() => {})
     const all = await Promise.all(ss.map((s) => seen(s.page)))
     all.forEach((x, i) => {
       x[id] != null ? thr.push(x[id] - created) : miss.push(ss[i].name + ' thread ' + id)
@@ -374,14 +549,28 @@ async function fanout(n: number) {
   }
   await sleep(2000)
   const dups: string[] = []
-  for (const s of ss) for (const m of marks) {
-    const c = await count(s.page, m)
-    if (c !== 1) dups.push(s.name + ' ' + m + ' x' + c)
-  }
+  for (const s of ss)
+    for (const m of marks) {
+      const c = await count(s.page, m)
+      if (c !== 1) dups.push(s.name + ' ' + m + ' x' + c)
+    }
   await shot(ss[0].page, 'fanout' + n + '-s0')
   const chips = await Promise.all(ss.map((s) => chip(s.page)))
   await closeAll(ss)
-  return { sessions: n, mode, panes_rendered: panes.filter((x) => x.rendered).length, deep_link_pane_ms: dist(panes.flatMap((x) => (x.ms == null ? [] : [x.ms]))), pane_sample: panes[0], initial_load_ms: loadMs, new_thread_ms: dist(thr), new_turn_ms: dist(trn), misses: miss.slice(0, 40), miss_count: miss.length, user_message_not_exactly_once: dups.slice(0, 40), chips_not_synced: chips.filter((c) => !/^Synced/.test(c)) }
+  return {
+    sessions: n,
+    mode,
+    panes_rendered: panes.filter((x) => x.rendered).length,
+    deep_link_pane_ms: dist(panes.flatMap((x) => (x.ms == null ? [] : [x.ms]))),
+    pane_sample: panes[0],
+    initial_load_ms: loadMs,
+    new_thread_ms: dist(thr),
+    new_turn_ms: dist(trn),
+    misses: miss.slice(0, 40),
+    miss_count: miss.length,
+    user_message_not_exactly_once: dups.slice(0, 40),
+    chips_not_synced: chips.filter((c) => !c.startsWith('Synced')),
+  }
 }
 
 async function blip() {
@@ -416,22 +605,29 @@ async function blip() {
     await s.context.setOffline(false)
   }
   const tOn = Date.now()
-  await until('blip catch-up', async () => {
-    const all = await Promise.all(ss.map((s) => seen(s.page)))
-    return all.every((x) => [...marks, ...thr].every((m) => x[m] != null))
-  }, 60_000, 100).catch(() => {})
+  await until(
+    'blip catch-up',
+    async () => {
+      const all = await Promise.all(ss.map((s) => seen(s.page)))
+      return all.every((x) => [...marks, ...thr].every((m) => x[m] != null))
+    },
+    60_000,
+    100,
+  ).catch(() => {})
   const all = await Promise.all(ss.map((s) => seen(s.page)))
   const catchUp = all.map((x) => {
     const v = Math.max(...[...marks, ...thr].map((m) => (x[m] ?? NaN) - tOn))
     return Number.isFinite(v) ? v : null
   })
-  for (const m of marks) await until('answer ' + m, () => answered(watched, m), 60_000, 500).catch(() => {})
+  for (const m of marks)
+    await until('answer ' + m, () => answered(watched, m), 60_000, 500).catch(() => {})
   await sleep(4000)
   const counts: string[] = []
-  for (const s of ss) for (const m of marks) {
-    const c = await count(s.page, m)
-    if (c !== 1) counts.push(s.name + ' ' + m + ' x' + c)
-  }
+  for (const s of ss)
+    for (const m of marks) {
+      const c = await count(s.page, m)
+      if (c !== 1) counts.push(s.name + ' ' + m + ' x' + c)
+    }
   const st = await Promise.all(ss.map((s) => stuck(s.page)))
   const chips = await Promise.all(ss.map((s) => chip(s.page)))
   await shot(ss[0].page, 'blip-2-back')
@@ -440,10 +636,21 @@ async function blip() {
   const failures: string[] = []
   ss.forEach((s, i) => {
     if (catchUp[i] == null) failures.push(s.name + ' catch_up_ms is null')
-    if (missing[i] > 0) failures.push(s.name + ' missing ' + missing[i] + ' posted item(s) after reconnect')
+    if (missing[i] > 0)
+      failures.push(s.name + ' missing ' + missing[i] + ' posted item(s) after reconnect')
   })
-  if (counts.length) failures.push('duplicated or missing after reconnect: ' + counts.slice(0, 10).join(', '))
-  return { panes_rendered: panes.filter((x) => x.rendered).length, offline_chips: offChips, catch_up_ms: catchUp, missing, user_message_not_exactly_once: counts, stuck: st, chips, failures }
+  if (counts.length)
+    failures.push('duplicated or missing after reconnect: ' + counts.slice(0, 10).join(', '))
+  return {
+    panes_rendered: panes.filter((x) => x.rendered).length,
+    offline_chips: offChips,
+    catch_up_ms: catchUp,
+    missing,
+    user_message_not_exactly_once: counts,
+    stuck: st,
+    chips,
+    failures,
+  }
 }
 
 async function reload() {
@@ -466,16 +673,30 @@ async function reload() {
   await shot(s.page, 'reload-2-after')
   let doneMs: number | null = null
   try {
-    await until('answer after the mark', async () =>
-      s.page.evaluate((mk: string) => {
-        const a = [...document.querySelectorAll('[role="log"] article')]
-        const i = a.findIndex((x) => (x.textContent ?? '').includes(mk))
-        return i >= 0 && a.slice(i + 1).some((x) => (x.textContent ?? '').includes('e2e slow done'))
-      }, m), 30_000, 100)
+    await until(
+      'answer after the mark',
+      async () =>
+        s.page.evaluate((mk: string) => {
+          const a = [...document.querySelectorAll('[role="log"] article')]
+          const i = a.findIndex((x) => (x.textContent ?? '').includes(mk))
+          return (
+            i >= 0 && a.slice(i + 1).some((x) => (x.textContent ?? '').includes('e2e slow done'))
+          )
+        }, m),
+      30_000,
+      100,
+    )
     doneMs = Date.now() - r0
   } catch {}
   await sleep(2000)
-  const res = { repaint_ms: repaintMs, during, answer_after_reload_ms: doneMs, user_copies: await count(s.page, m), after: await stuck(s.page), chip: await chip(s.page) }
+  const res = {
+    repaint_ms: repaintMs,
+    during,
+    answer_after_reload_ms: doneMs,
+    user_copies: await count(s.page, m),
+    after: await stuck(s.page),
+    chip: await chip(s.page),
+  }
   await shot(s.page, 'reload-3-done')
   await s.context.close()
   return res
@@ -487,40 +708,69 @@ async function subagents() {
   const SWARM = 4
   await turn(id, 'e2e:swarm ' + SWARM + ' ' + tag)
   // The API first: the snapshot's thread.subagents lists the running children.
-  let apiMax = 0, apiFirst: number | null = null
+  let apiMax = 0,
+    apiFirst: number | null = null
   const t0 = Date.now()
-  await until('subagent rows in the API', async () => {
-    const snap = await v1('/threads/' + id + '/snapshot')
-    const n = (snap.thread?.subagents ?? []).length
-    if (n > apiMax) apiMax = n
-    if (n > 0 && apiFirst == null) apiFirst = Date.now() - t0
-    return apiMax >= SWARM
-  }, 60_000, 300).catch(() => {})
+  await until(
+    'subagent rows in the API',
+    async () => {
+      const snap = await v1('/threads/' + id + '/snapshot')
+      const n = (snap.thread?.subagents ?? []).length
+      if (n > apiMax) apiMax = n
+      if (n > 0 && apiFirst == null) apiFirst = Date.now() - t0
+      return apiMax >= SWARM
+    },
+    60_000,
+    300,
+  ).catch(() => {})
   const api = { max_running_subagents: apiMax, first_row_ms: apiFirst, requested: SWARM }
   step('api ' + JSON.stringify(api))
   const s = await session('subagents')
   await open(s, '/t/' + encodeURIComponent(id))
   await shot(s.page, 'subagents-1-board-early')
   let children = 0
-  await until('children on the board', async () => {
-    children = await s.page.locator('section[aria-labelledby="s-threads"] a[href^="/t/"]').count()
-    return children >= SWARM
-  }, 90_000, 500).catch(() => {})
+  await until(
+    'children on the board',
+    async () => {
+      children = await s.page.locator('section[aria-labelledby="s-threads"] a[href^="/t/"]').count()
+      return children >= SWARM
+    },
+    90_000,
+    500,
+  ).catch(() => {})
   await shot(s.page, 'subagents-2-board')
   const sections = await s.page.locator('main h2').allInnerTexts()
-  await s.page.goto(WEB + '/t/' + encodeURIComponent(id) + '?open=' + encodeURIComponent(id), { waitUntil: 'load' })
-  await s.page.locator('[role="log"] article').first().waitFor({ timeout: 30_000 }).catch(() => {})
+  await s.page.goto(WEB + '/t/' + encodeURIComponent(id) + '?open=' + encodeURIComponent(id), {
+    waitUntil: 'load',
+  })
+  await s.page
+    .locator('[role="log"] article')
+    .first()
+    .waitFor({ timeout: 30_000 })
+    .catch(() => {})
   await until('swarm answered', () => answered(id, 'child'), 120_000, 1000).catch(() => {})
   await sleep(3000)
   const articles = await s.page.locator('[role="log"] article').count()
-  const text = (await s.page.locator('[role="log"]').innerText().catch(() => '')) as string
+  const text = (await s.page
+    .locator('[role="log"]')
+    .innerText()
+    .catch(() => '')) as string
   await shot(s.page, 'subagents-3-thread')
   const st = await stuck(s.page)
   await s.context.close()
   const failures: string[] = []
   if (apiMax < SWARM) failures.push('max_running_subagents ' + apiMax + ' < requested ' + SWARM)
   if (children === 0) failures.push('no child shows on the board')
-  return { thread: id, api, child_links_on_board: children, sections, articles, shows_children_done: /child \d+ done/.test(text), stuck: st, failures }
+  return {
+    thread: id,
+    api,
+    child_links_on_board: children,
+    sections,
+    articles,
+    shows_children_done: /child \d+ done/.test(text),
+    stuck: st,
+    failures,
+  }
 }
 
 async function soak() {
@@ -538,17 +788,39 @@ async function soak() {
     step('soak ' + JSON.stringify(samples[samples.length - 1]))
   }
   await shot(s.page, 'soak-end')
-  const res = { pane: pv, minutes: Math.round((samples[samples.length - 1].t - samples[0].t) / 600) / 100, first: samples[0], last: samples[samples.length - 1], max_heap_mb: Math.max(...samples.map((x) => x.heapMB)), max_dom: Math.max(...samples.map((x) => x.dom)), samples, chip: await chip(s.page), after: await stuck(s.page) }
+  const res = {
+    pane: pv,
+    minutes: Math.round((samples[samples.length - 1].t - samples[0].t) / 600) / 100,
+    first: samples[0],
+    last: samples[samples.length - 1],
+    max_heap_mb: Math.max(...samples.map((x) => x.heapMB)),
+    max_dom: Math.max(...samples.map((x) => x.dom)),
+    samples,
+    chip: await chip(s.page),
+    after: await stuck(s.page),
+  }
   await s.context.close()
   return res
 }
 
-const run: Record<string, () => Promise<any>> = { auth, basic, fanout8: () => fanout(8), fanout32: () => fanout(32), blip, reload, subagents, soak }
-const guard = setTimeout(() => {
-  result.deadline_hit = true
-  save()
-  process.exit(3)
-}, Math.max(0, DEADLINE - Date.now()))
+const run: Record<string, () => Promise<any>> = {
+  auth,
+  basic,
+  fanout8: () => fanout(8),
+  fanout32: () => fanout(32),
+  blip,
+  reload,
+  subagents,
+  soak,
+}
+const guard = setTimeout(
+  () => {
+    result.deadline_hit = true
+    save()
+    process.exit(3)
+  },
+  Math.max(0, DEADLINE - Date.now()),
+)
 let failed = false
 try {
   await seed()
@@ -560,7 +832,19 @@ try {
     const confound = () => {
       const end = Date.now()
       const hit = restarts.filter((r) => r.down_ms <= end && (r.up_ms ?? end) >= t)
-      return { confounded: hit.length > 0, ...(hit.length ? { restarts: hit.map(({ node, down_at, up_at, reason }) => ({ node, down_at, up_at, reason })) } : {}) }
+      return {
+        confounded: hit.length > 0,
+        ...(hit.length
+          ? {
+              restarts: hit.map(({ node, down_at, up_at, reason }) => ({
+                node,
+                down_at,
+                up_at,
+                reason,
+              })),
+            }
+          : {}),
+      }
     }
     try {
       const out = await run[p]()
@@ -570,10 +854,16 @@ try {
       result.phases[p] = { ok: !bad, ...out, ...c, ms: Date.now() - t }
     } catch (e: any) {
       failed = true
-      result.phases[p] = { ok: false, error: String(e?.stack ?? e).slice(0, 1500), ms: Date.now() - t, ...confound(), evidence: await evidence(p).catch(() => []) }
+      result.phases[p] = {
+        ok: false,
+        error: String(e?.stack ?? e).slice(0, 1500),
+        ms: Date.now() - t,
+        ...confound(),
+        evidence: await evidence(p).catch(() => []),
+      }
     }
     await closeAll([...opened])
-    for (const [k, v] of frames) frames.delete(k), ((result.frames ??= {})[p + ':' + k] = v)
+    for (const [k, v] of frames) (frames.delete(k), ((result.frames ??= {})[p + ':' + k] = v))
     step(JSON.stringify(result.phases[p]).slice(0, 1500))
     save()
   }
@@ -581,7 +871,12 @@ try {
   clearTimeout(guard)
   polling = false
   await poller
-  result.node_restarts = restarts.map(({ node, down_at, up_at, reason }) => ({ node, down_at, up_at, reason }))
+  result.node_restarts = restarts.map(({ node, down_at, up_at, reason }) => ({
+    node,
+    down_at,
+    up_at,
+    reason,
+  }))
   await browser.close()
   wss.close()
   result.ended = new Date().toISOString()

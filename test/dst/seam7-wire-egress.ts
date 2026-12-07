@@ -233,7 +233,10 @@ export async function runSeam7(seed: number): Promise<SeamResult> {
         const ws = new WebSocket('ws://127.0.0.1:' + relayPort + '/backend-api/codex/responses', {
           headers: { 'x-nanocode-relay-secret': secret },
         })
-        ws.once('unexpected-response', (_req, res) => { res.resume(); resolve(res.statusCode ?? 0) })
+        ws.once('unexpected-response', (_req, res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        })
         ws.once('open', () => {
           ws.close()
           resolve(101)

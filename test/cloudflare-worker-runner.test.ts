@@ -1963,7 +1963,11 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       })
       ws.addEventListener('message', (event) => {
         if (typeof event.data !== 'string') return
-        const frame = JSON.parse(event.data) as { id?: number; operation?: Record<string, unknown>; type?: string }
+        const frame = JSON.parse(event.data) as {
+          id?: number
+          operation?: Record<string, unknown>
+          type?: string
+        }
         if (frame.type === 'request' && typeof frame.id === 'number') {
           const op = frame.operation ?? {}
           const isCancel = 'Cancel' in op || 'CancelTurn' in op
@@ -2006,13 +2010,22 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         method: 'POST',
       })
       Assert.equal(warmRes.status, 204)
-      Assert.ok(Date.now() - warmStarted < 1_500, 'warm should skip remoteTimeoutMs wait when hand is absent')
+      Assert.ok(
+        Date.now() - warmStarted < 1_500,
+        'warm should skip remoteTimeoutMs wait when hand is absent',
+      )
 
       // 2. Missing pinned hand must fail BEFORE any model call for pi, claude direct, and codex.
       const missingCases = [
         {
           session: 'missing-hand-pi',
-          turn: { hand: 'slot', model: 'gpt-6.1-sol', prompt: 'prove theorem', provider: 'pi', request_id: 'm1' },
+          turn: {
+            hand: 'slot',
+            model: 'gpt-6.1-sol',
+            prompt: 'prove theorem',
+            provider: 'pi',
+            request_id: 'm1',
+          },
         },
         {
           session: 'missing-hand-claude-direct',
@@ -2042,9 +2055,14 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         Assert.equal(queued.status, 202, `${entry.session}: ${queued.body}`)
         const report = await pollTurn(entry.session, 'm1')
         Assert.equal(report.status, 'failed', `${entry.session}: ${JSON.stringify(report)}`)
-        Assert.match(String(report.error ?? ''), /hand `slot` selected for this session is not connected/i)
+        Assert.match(
+          String(report.error ?? ''),
+          /hand `slot` selected for this session is not connected/i,
+        )
         const reqs = (await (
-          await fetch(`${worker.base}/test/requests?session=${entry.session}`, { headers: authHeaders })
+          await fetch(`${worker.base}/test/requests?session=${entry.session}`, {
+            headers: authHeaders,
+          })
         ).json()) as { requests: { tools: string[] }[] }
         Assert.equal(
           reqs.requests.length,
@@ -2073,10 +2091,13 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
             .catch(reject)
         }, 250)
       })
-      const queued1 = await submitRaw(
-        session,
-        { hand: 'slot', model: 'gpt-6.1-sol', prompt: 'USE_HAND_TOOL first', provider: 'pi', request_id: 'p1' },
-      )
+      const queued1 = await submitRaw(session, {
+        hand: 'slot',
+        model: 'gpt-6.1-sol',
+        prompt: 'USE_HAND_TOOL first',
+        provider: 'pi',
+        request_id: 'p1',
+      })
       await attachLater
       Assert.equal(queued1.status, 202, queued1.body)
       const report1 = await pollTurn(session, 'p1')
@@ -2093,10 +2114,13 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       const secondWs = await connectPiHand(session, handToken, 'rt-pi-2')
       await new Promise((resolve) => setTimeout(resolve, 150))
       try {
-        const queued2 = await submitRaw(
-          session,
-          { hand: 'slot', model: 'gpt-6.1-sol', prompt: 'USE_HAND_TOOL second', provider: 'pi', request_id: 'p2' },
-        )
+        const queued2 = await submitRaw(session, {
+          hand: 'slot',
+          model: 'gpt-6.1-sol',
+          prompt: 'USE_HAND_TOOL second',
+          provider: 'pi',
+          request_id: 'p2',
+        })
         Assert.equal(queued2.status, 202, queued2.body)
         const report2 = await pollTurn(session, 'p2')
         Assert.equal(report2.status, 'completed', JSON.stringify(report2))

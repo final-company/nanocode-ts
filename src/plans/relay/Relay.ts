@@ -193,7 +193,9 @@ export function create(options: create.Options): http.Server {
     const refused = admitted(request)
     if (refused) {
       socket.end(
-        'HTTP/1.1 ' + (refused.includes('secret') ? 401 : 403) + ' Forbidden\r\nconnection: close\r\n\r\n',
+        'HTTP/1.1 ' +
+          (refused.includes('secret') ? 401 : 403) +
+          ' Forbidden\r\nconnection: close\r\n\r\n',
       )
       return
     }

@@ -235,9 +235,7 @@ test('no statement binds more than the host row limit while a gate outgrows it, 
   }
 
   const db = new DatabaseSync(host.path)
-  const parts = db
-    .prepare('SELECT count(*) AS n FROM mws_spill')
-    .get()
+  const parts = db.prepare('SELECT count(*) AS n FROM mws_spill').get()
   db.close()
   assert.deepEqual(host.refused, [])
   assert.ok(Number(parts?.n) > 0, 'no gate spilled past the ' + valueLimit + '-byte limit')

@@ -2487,75 +2487,76 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ) {
         // Do not reuse a handless warm session when a named hand is required.
       } else {
-      const held = stub
-        .leaseHeld({ epoch: existing.epoch, scope })
-        .catch(() => ({ attached_hands: [], held: false }))
-      shapeTurn(descriptor, input)
-      if (
-        descriptor.max_output_tokens === undefined &&
-        existing.metadata.max_output_tokens !== undefined
-      ) {
-        const boundMax = Number(existing.metadata.max_output_tokens)
-        if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
-      }
-      const warmBoundThinking =
-        typeof existing.metadata.thinking === 'string' &&
-        thinkingLevels.includes(existing.metadata.thinking as Contracts.Thinking)
-          ? (existing.metadata.thinking as Contracts.Thinking)
-          : undefined
-      descriptor.thinking = (input.thinking as Contracts.Thinking | undefined) ?? warmBoundThinking
-      descriptor.web_search = input.web_search as boolean | undefined
-      descriptor.project_instructions =
-        (input.project_instructions as string | undefined) || undefined
-      await resolveSubscription(
-        descriptor,
-        descriptor.provider ?? 'claude',
-        descriptor.model,
-        descriptor.payer,
-        env,
-      )
-      if (
-        !subscribes &&
-        Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
-      )
-        descriptor.subscription = descriptor.codex_subscription ?? true
-      const subscribed = descriptor.subscription
-      descriptor.subscription = served(
-        descriptor.provider ?? 'claude',
-        descriptor.model,
-        descriptor.subscription,
-        descriptor.payer,
-      )
-      if (descriptor.payer === 'plan' && !descriptor.subscription)
-        return {
-          error: json(
-            {
-              error: subscribed
-                ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
-                : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
-            },
-            403,
-          ),
+        const held = stub
+          .leaseHeld({ epoch: existing.epoch, scope })
+          .catch(() => ({ attached_hands: [], held: false }))
+        shapeTurn(descriptor, input)
+        if (
+          descriptor.max_output_tokens === undefined &&
+          existing.metadata.max_output_tokens !== undefined
+        ) {
+          const boundMax = Number(existing.metadata.max_output_tokens)
+          if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
         }
-      const lease = await held
-      const nextConfigKey = configDigest(
-        descriptor,
-        descriptor.provider ?? 'claude',
-        descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
-        lease.attached_hands,
-      )
-      if (existing.configKey === nextConfigKey && lease.held) {
-        existing.ref.abort = new AbortController()
-        existing.ref.env = env
-        existing.ref.stub = stub
-        if (descriptor.thinking !== undefined) {
-          const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
-          if (thinkingError) return { error: thinkingError }
+        const warmBoundThinking =
+          typeof existing.metadata.thinking === 'string' &&
+          thinkingLevels.includes(existing.metadata.thinking as Contracts.Thinking)
+            ? (existing.metadata.thinking as Contracts.Thinking)
+            : undefined
+        descriptor.thinking =
+          (input.thinking as Contracts.Thinking | undefined) ?? warmBoundThinking
+        descriptor.web_search = input.web_search as boolean | undefined
+        descriptor.project_instructions =
+          (input.project_instructions as string | undefined) || undefined
+        await resolveSubscription(
+          descriptor,
+          descriptor.provider ?? 'claude',
+          descriptor.model,
+          descriptor.payer,
+          env,
+        )
+        if (
+          !subscribes &&
+          Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
+        )
+          descriptor.subscription = descriptor.codex_subscription ?? true
+        const subscribed = descriptor.subscription
+        descriptor.subscription = served(
+          descriptor.provider ?? 'claude',
+          descriptor.model,
+          descriptor.subscription,
+          descriptor.payer,
+        )
+        if (descriptor.payer === 'plan' && !descriptor.subscription)
+          return {
+            error: json(
+              {
+                error: subscribed
+                  ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
+                  : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
+              },
+              403,
+            ),
+          }
+        const lease = await held
+        const nextConfigKey = configDigest(
+          descriptor,
+          descriptor.provider ?? 'claude',
+          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+          lease.attached_hands,
+        )
+        if (existing.configKey === nextConfigKey && lease.held) {
+          existing.ref.abort = new AbortController()
+          existing.ref.env = env
+          existing.ref.stub = stub
+          if (descriptor.thinking !== undefined) {
+            const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
+            if (thinkingError) return { error: thinkingError }
+          }
+          existing.ref.descriptor = descriptor
+          existing.lastUsedAt = Date.now()
+          return { session: existing }
         }
-        existing.ref.descriptor = descriptor
-        existing.lastUsedAt = Date.now()
-        return { session: existing }
-      }
       }
     }
 

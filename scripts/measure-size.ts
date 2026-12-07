@@ -5,7 +5,17 @@ import { gzipSync } from 'node:zlib'
 const target = process.env.CARGO_TARGET_DIR ?? 'target/size'
 const build = spawnSync(
   'cargo',
-  ['rustc', '--locked', '--lib', '--crate-type', 'cdylib', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'],
+  [
+    'rustc',
+    '--locked',
+    '--lib',
+    '--crate-type',
+    'cdylib',
+    '--target',
+    'wasm32-unknown-unknown',
+    '--profile',
+    'wasm',
+  ],
   {
     stdio: 'inherit',
     env: { ...process.env, CARGO_TARGET_DIR: target, CARGO_PROFILE_WASM_STRIP: 'none' },

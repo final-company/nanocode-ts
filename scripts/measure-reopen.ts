@@ -547,10 +547,19 @@ for (const entry of readbacks) {
   )
   if (entry.lost.length > 0)
     failures.push(
-      'after a reopen at ' + entry.turns + ' turns these turns do not read back completed: ' + entry.lost.slice(0, 10).join(', '),
+      'after a reopen at ' +
+        entry.turns +
+        ' turns these turns do not read back completed: ' +
+        entry.lost.slice(0, 10).join(', '),
     )
   if (entry.reran > 0)
-    failures.push('reposting an old request ID after a reopen at ' + entry.turns + ' turns sent ' + entry.reran + ' model requests')
+    failures.push(
+      'reposting an old request ID after a reopen at ' +
+        entry.turns +
+        ' turns sent ' +
+        entry.reran +
+        ' model requests',
+    )
 }
 
 writeFileSync(
