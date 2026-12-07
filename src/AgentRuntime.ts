@@ -2121,7 +2121,10 @@ async function create(
         state.warming = undefined
         await internal.instantiate()
         state.warming = Promise.resolve()
-        await internal.init(state.lastInit, configureFields(sql, { ...hostOptions, resume: true }, state.reads))
+        await internal.init(
+          state.lastInit,
+          configureFields(sql, { ...hostOptions, resume: true }, state.reads),
+        )
         state.recycleFloor = Math.max(threshold, state.engine.memoryBytes + 4 * 1024 * 1024)
       } finally {
         state.recycling = false
