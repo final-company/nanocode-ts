@@ -72,8 +72,10 @@ describe('IsolateMemory', () => {
     })
 
     try {
+      // Total currently: 3 * (20 + 2) = 66 MiB. New non-workspace needs 6 MiB.
+      // Budget 45 MiB -> must evict oldest idle A first, then B, never ACTIVE.
       const res = await IsolateMemory.admit({
-        budgetBytes: 65 * MiB,
+        budgetBytes: 45 * MiB,
         hasWorkspace: false,
         maxActive: 3,
         waitMs: 0,
@@ -81,7 +83,7 @@ describe('IsolateMemory', () => {
       try {
         Assert.deepEqual(evicted, ['A', 'B'])
         Assert.equal(IsolateMemory.activeCount(), 2)
-        Assert.ok(IsolateMemory.totalBytes() <= 65 * MiB)
+        Assert.ok(IsolateMemory.totalBytes() <= 45 * MiB)
       } finally {
         res.release()
       }
@@ -94,9 +96,9 @@ describe('IsolateMemory', () => {
   })
 
   it('accounts for active memory + workspace overhead and rejects excess before WASM open', async () => {
-    const budget = 60 * MiB
+    const budget = 40 * MiB
     const perWs = runtimeFloorBytes + runtimeJsOverheadBytes + workspaceShellOverheadBytes
-    Assert.equal(perWs, 34 * MiB)
+    Assert.equal(perWs, 26 * MiB)
 
     const r1 = await IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: true, maxActive: 3, waitMs: 0 })
     try {
@@ -111,13 +113,57 @@ describe('IsolateMemory', () => {
         waitMs: 0,
       })
       try {
-        Assert.equal(IsolateMemory.totalBytes(), 52 * MiB)
+        Assert.equal(IsolateMemory.totalBytes(), 32 * MiB)
       } finally {
         r2.release()
       }
     } finally {
       r1.release()
     }
+    Assert.equal(IsolateMemory.totalBytes(), 0)
+  })
+
+  it('never 503-blocks readOnly turn reads/drains when drive slots are 100% saturated, and serializes bursts cleanly', async () => {
+    const budget = 84 * MiB
+    const drives = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive: 12, waitMs: 0 }),
+      ),
+    )
+    try {
+      Assert.equal(IsolateMemory.activeCount(), 12)
+      // 13th drive MUST be refused cleanly before WASM open
+      await Assert.rejects(
+        () => IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive: 12, waitMs: 0 }),
+        IsolateMemory.CapacityError,
+      )
+
+      // Meanwhile, a burst of 10 concurrent readOnly opens (turn reads / event drains) MUST ALL
+      // succeed without 503 by serializing cleanly through maxReadOnly=4!
+      let peakReadOnly = 0
+      const completed = await Promise.all(
+        Array.from({ length: 10 }, async (_, idx) => {
+          const r = await IsolateMemory.admit({
+            budgetBytes: budget,
+            hasWorkspace: false,
+            maxReadOnly: 4,
+            readOnly: true,
+            waitMs: 2_000,
+          })
+          peakReadOnly = Math.max(peakReadOnly, IsolateMemory.readOnlyCount())
+          Assert.ok(IsolateMemory.totalBytes() <= 104 * MiB)
+          await new Promise((resolve) => setTimeout(resolve, 10 + (idx % 3) * 5))
+          r.release()
+          return idx
+        }),
+      )
+      Assert.equal(completed.length, 10)
+      Assert.ok(peakReadOnly >= 2 && peakReadOnly <= 4, 'peakReadOnly=' + peakReadOnly)
+      Assert.equal(IsolateMemory.readOnlyCount(), 0)
+    } finally {
+      for (const r of drives) r.release()
+    }
+    Assert.equal(IsolateMemory.activeCount(), 0)
     Assert.equal(IsolateMemory.totalBytes(), 0)
   })
 

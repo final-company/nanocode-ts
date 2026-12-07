@@ -1,6 +1,8 @@
 import {
   isolateMemoryBudgetBytes,
+  isolateReadCeilingBytes,
   maxConcurrentActiveRuntimes,
+  maxConcurrentReadOnlyRuntimes,
   runtimeFloorBytes,
   runtimeJsOverheadBytes,
   workspaceShellOverheadBytes,
@@ -21,11 +23,13 @@ export type TrackedRuntime = {
   hasWorkspace: boolean
   lastUsedAt(): number
   memoryBytes(): number
+  readOnly?: boolean | undefined
 }
 
 export type Reservation = {
   readonly bytes: number
   readonly child: boolean
+  readonly readOnly: boolean
   release(): void
 }
 
@@ -34,23 +38,29 @@ export type AdmitOptions = {
   child?: boolean | undefined
   hasWorkspace: boolean
   maxActive?: number | undefined
+  maxReadOnly?: number | undefined
+  readCeilingBytes?: number | undefined
+  readOnly?: boolean | undefined
   waitMs?: number | undefined
 }
 
 export type Snapshot = {
   activeCount: number
   idleCount: number
+  readOnlyCount: number
   reservationCount: number
   runtimeCount: number
   totalBytes: number
 }
 
-const maxWaiters = 16
+const maxDriveWaiters = 16
+const maxReadWaiters = 64
 
 const runtimes = new Map<symbol, TrackedRuntime>()
-const reservations = new Map<symbol, { bytes: number; child: boolean }>()
+const reservations = new Map<symbol, { bytes: number; child: boolean; readOnly: boolean }>()
 const evicting = new Set<symbol>()
 const waiters = new Set<() => void>()
+const readWaiters = new Set<() => void>()
 
 export function reservationBytes(hasWorkspace: boolean): number {
   return runtimeFloorBytes + runtimeJsOverheadBytes + (hasWorkspace ? workspaceShellOverheadBytes : 0)
@@ -74,10 +84,21 @@ export function totalBytes(): number {
 export function activeCount(): number {
   let count = 0
   for (const entry of runtimes.values()) {
-    if (entry.active && !entry.child) count++
+    if (entry.active && !entry.child && !entry.readOnly) count++
   }
   for (const entry of reservations.values()) {
-    if (!entry.child) count++
+    if (!entry.child && !entry.readOnly) count++
+  }
+  return count
+}
+
+export function readOnlyCount(): number {
+  let count = 0
+  for (const entry of runtimes.values()) {
+    if (entry.active && entry.readOnly) count++
+  }
+  for (const entry of reservations.values()) {
+    if (entry.readOnly) count++
   }
   return count
 }
@@ -90,6 +111,7 @@ export function snapshot(): Snapshot {
   return {
     activeCount: activeCount(),
     idleCount: idle,
+    readOnlyCount: readOnlyCount(),
     reservationCount: reservations.size,
     runtimeCount: runtimes.size,
     totalBytes: totalBytes(),
@@ -97,19 +119,26 @@ export function snapshot(): Snapshot {
 }
 
 export function notify(): void {
-  if (waiters.size === 0) return
-  const current = [...waiters]
-  waiters.clear()
-  for (const wake of current) wake()
+  if (readWaiters.size > 0) {
+    const currentReads = [...readWaiters]
+    readWaiters.clear()
+    for (const wake of currentReads) wake()
+  }
+  if (waiters.size > 0) {
+    const current = [...waiters]
+    waiters.clear()
+    for (const wake of current) wake()
+  }
 }
 
-function reserve(bytes: number, child: boolean): Reservation {
+function reserve(bytes: number, child: boolean, readOnly: boolean): Reservation {
   const token = Symbol('isolate-reservation')
-  reservations.set(token, { bytes, child })
+  reservations.set(token, { bytes, child, readOnly })
   let released = false
   return {
     bytes,
     child,
+    readOnly,
     release() {
       if (released) return
       released = true
@@ -170,7 +199,7 @@ export async function evictIdleToFit(
   }
 }
 
-function waitForChange(ms: number): Promise<boolean> {
+function waitForChange(ms: number, queue: Set<() => void>): Promise<boolean> {
   if (ms <= 0) return Promise.resolve(true)
   return new Promise((resolve) => {
     let done = false
@@ -178,12 +207,12 @@ function waitForChange(ms: number): Promise<boolean> {
       if (done) return
       done = true
       clearTimeout(timer)
-      waiters.delete(onNotify)
+      queue.delete(onNotify)
       resolve(timedOut)
     }
     const onNotify = () => finish(false)
     const timer = setTimeout(() => finish(true), ms)
-    waiters.add(onNotify)
+    queue.add(onNotify)
   })
 }
 
@@ -192,32 +221,67 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
   const budget = options.budgetBytes ?? isolateMemoryBudgetBytes
   const maxActive = options.maxActive ?? maxConcurrentActiveRuntimes
   const child = options.child === true
+  const readOnly = options.readOnly === true
 
   if (child) {
-    const held = reserve(needed, true)
+    const held = reserve(needed, true, false)
     if (totalBytes() > budget) await evictIdleToFit(budget)
     return held
   }
 
+  if (readOnly) {
+    // Transient read/drain/backfill opens (GET /turns/:id fallback, GET /events) must NEVER be
+    // starved by long-lived active drives. They run through a dedicated concurrency semaphore
+    // with headroom up to readCeiling (still well below Cloudflare's 128 MiB hard limit).
+    const maxReadOnly = options.maxReadOnly ?? maxConcurrentReadOnlyRuntimes
+    const readCeiling =
+      options.readCeilingBytes ??
+      (options.budgetBytes === undefined
+        ? isolateReadCeilingBytes
+        : Math.min(isolateReadCeilingBytes, options.budgetBytes + 20 * 1024 * 1024))
+    const fitsRead = () =>
+      readOnlyCount() < maxReadOnly && totalBytes() + needed <= readCeiling
+    if (fitsRead()) return reserve(needed, false, true)
+    if (totalBytes() + needed > readCeiling) {
+      await evictIdleToFit(Math.max(0, readCeiling - needed))
+      if (fitsRead()) return reserve(needed, false, true)
+    }
+    const waitMs = options.waitMs ?? 3_000
+    if (waitMs > 0 && readWaiters.size < maxReadWaiters) {
+      const deadline = Date.now() + waitMs
+      for (let spins = 0; spins < 32; spins++) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const timedOut = await waitForChange(remaining, readWaiters)
+        if (totalBytes() + needed > readCeiling) {
+          await evictIdleToFit(Math.max(0, readCeiling - needed))
+        }
+        if (fitsRead()) return reserve(needed, false, true)
+        if (timedOut) break
+      }
+    }
+    throw new CapacityError()
+  }
+
   const fits = () => activeCount() < maxActive && totalBytes() + needed <= budget
-  if (fits()) return reserve(needed, false)
+  if (fits()) return reserve(needed, false, false)
 
   if (totalBytes() + needed > budget) {
     await evictIdleToFit(Math.max(0, budget - needed))
-    if (fits()) return reserve(needed, false)
+    if (fits()) return reserve(needed, false, false)
   }
 
   const waitMs = options.waitMs ?? 0
-  if (waitMs > 0 && waiters.size < maxWaiters) {
+  if (waitMs > 0 && waiters.size < maxDriveWaiters) {
     const deadline = Date.now() + waitMs
     for (let spins = 0; spins < 8; spins++) {
       const remaining = deadline - Date.now()
       if (remaining <= 0) break
-      const timedOut = await waitForChange(remaining)
+      const timedOut = await waitForChange(remaining, waiters)
       if (totalBytes() + needed > budget) {
         await evictIdleToFit(Math.max(0, budget - needed))
       }
-      if (fits()) return reserve(needed, false)
+      if (fits()) return reserve(needed, false, false)
       if (timedOut) break
     }
   }

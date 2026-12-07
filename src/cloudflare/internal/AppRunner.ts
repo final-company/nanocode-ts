@@ -793,6 +793,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   const valueLimit = options.valueLimit
   const isolateBudget = app.isolateMemoryBudgetBytes ?? isolateMemoryBudgetBytes
   const maxConcurrentActive = app.maxConcurrentActiveRuntimes ?? maxConcurrentActiveRuntimes
+  const isolateSoftBudget = Math.floor(isolateBudget * 0.75)
   const plans = app.plans
     ? Plans.create<E & Plans.Env>({
         ...app.plans,
@@ -3440,7 +3441,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           if (
             session.runtime.memoryBytes > retireBytes ||
             keepsCrossRequestIo(session) ||
-            IsolateMemory.totalBytes() > isolateBudget
+            IsolateMemory.totalBytes() > isolateSoftBudget
           )
             await evict(key, session)
           return { report, status: 200 }
@@ -3508,6 +3509,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
           const ref = session.ref
           const delivery = attachEventDelivery(ref, session.runtime, stub, scope)
+          let handedToBackground = false
           try {
             if (warm.get(key) !== session || !session.runtime.reusable) {
               if (attempt === 0) continue
@@ -3574,7 +3576,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               return { submitted }
             })
             if (prep.response) {
-              endUse(key, session)
               if (keepsCrossRequestIo(session)) await evict(key, session)
               return prep.response
             }
@@ -3645,7 +3646,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   if (
                     session.runtime.memoryBytes > retireBytes ||
                     keepsCrossRequestIo(session) ||
-                    IsolateMemory.totalBytes() > isolateBudget
+                    IsolateMemory.totalBytes() > isolateSoftBudget
                   )
                     await evict(key, session)
                 })
@@ -3653,6 +3654,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   endUse(key, session)
                   await evict(key, session)
                 })
+              handedToBackground = true
               ctx.waitUntil(background)
             } else if (deferredQueued.length > 0) {
               const slice = { maxDurationMs: 20_000, yielded: false }
@@ -3684,7 +3686,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   if (
                     session.runtime.memoryBytes > retireBytes ||
                     keepsCrossRequestIo(session) ||
-                    IsolateMemory.totalBytes() > isolateBudget
+                    IsolateMemory.totalBytes() > isolateSoftBudget
                   )
                     await evict(key, session)
                 })
@@ -3692,20 +3694,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   endUse(key, session)
                   await evict(key, session)
                 })
+              handedToBackground = true
               ctx.waitUntil(background)
             } else {
-              endUse(key, session)
               if (
                 keepsCrossRequestIo(session) ||
                 session.runtime.memoryBytes > retireBytes ||
-                IsolateMemory.totalBytes() > isolateBudget
+                IsolateMemory.totalBytes() > isolateSoftBudget
               ) {
                 await evict(key, session)
               }
             }
             return json(submitted.turn.report, unfinished ? 202 : 200)
           } catch (error) {
-            endUse(key, session)
             await evict(key, session)
             const moved =
               error instanceof RemoteSql.StaleLeaseError ||
@@ -3715,6 +3716,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               return json({ error: 'runner lease moved; retry request' }, 409)
             }
             throw error
+          } finally {
+            if (!handedToBackground) endUse(key, session)
           }
         }
         return json({ error: 'runner lease moved; retry request' }, 409)
@@ -3786,12 +3789,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E,
     params: SessionParams,
   ): Promise<AgentRuntime.AgentRuntime> {
+    // Transient read-only opens (GET /turns/:id legacy fallback, GET /events, GET /subagents)
+    // use the dedicated readOnly semaphore so active drives NEVER 503-livelock turn reading/draining.
     const reservation = await IsolateMemory.admit({
       budgetBytes: isolateBudget,
       child: false,
       hasWorkspace: false,
-      maxActive: maxConcurrentActive,
-      waitMs: 25,
+      readOnly: true,
+      waitMs: 3_000,
     })
     const { descriptor, scope, stub } = params
     const meta = read
@@ -3870,6 +3875,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         hasWorkspace: false,
         lastUsedAt: () => Date.now(),
         memoryBytes: () => runtime.memoryBytes,
+        readOnly: true,
       },
       reservation,
     )

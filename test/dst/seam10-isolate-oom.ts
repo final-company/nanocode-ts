@@ -342,20 +342,50 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     )
     ops++
 
-    // 2. Excess openReadOnlyRuntime (GET /events on cold isolate) must return 503 BEFORE WASM open
-    const eventsOverCap = await appCold.fetch(
+    // 2. Under 100% drive saturation + heavy attach pressure, read/drain paths MUST NOT 503-livelock!
+    //    (a) Legacy GET /turns/:id without turn_reports succeeds via readOnly semaphore & backfills turn_reports
+    //    (b) GET /events (attempt drain/transcript read) succeeds with 200 (never 503!)
+    const aEntryLegacy = doMap.get(JSON.stringify(['acct-oom', sessionA]))
+    assert.ok(aEntryLegacy, 'expected sessionA DO')
+    aEntryLegacy.state.sqlStorage.exec('DELETE FROM turn_reports WHERE request_id = ?', reqA)
+
+    const legacyTurnReadUnderPressure = await appCold.fetch(
+      new Request('https://test.local/sessions/' + sessionA + '/turns/' + reqA),
+      envCold,
+    )
+    assert.equal(
+      legacyTurnReadUnderPressure.status,
+      200,
+      'legacy GET /turns/:id must NOT 503 under active drive saturation',
+    )
+    const legacyBody = (await legacyTurnReadUnderPressure.json()) as { status: string }
+    assert.equal(legacyBody.status, 'completed')
+    assert.equal(
+      runtimeRegistry.readOnlyOpens,
+      readOnlyBeforePressure + 1,
+      'legacy read backfills once via readOnly semaphore',
+    )
+    // Subsequent poll of the same turn hits backfilled turn_reports with 0 new WASM opens!
+    const backfilledPoll = await appCold.fetch(
+      new Request('https://test.local/sessions/' + sessionA + '/turns/' + reqA),
+      envCold,
+    )
+    assert.equal(backfilledPoll.status, 200)
+    assert.equal(runtimeRegistry.readOnlyOpens, readOnlyBeforePressure + 1)
+
+    const eventsUnderDrivePressure = await appCold.fetch(
       new Request('https://test.local/sessions/' + sessionA + '/events'),
       envCold,
     )
-    assert.equal(eventsOverCap.status, 503)
     assert.equal(
-      runtimeRegistry.readOnlyOpens,
-      readOnlyBeforePressure,
-      'rejected GET /events must NOT instantiate read-only WASM',
+      eventsUnderDrivePressure.status,
+      200,
+      'GET /events drain must NOT 503 under active drive saturation',
     )
-    ops++
+    ops += 3
 
     // 3. Cross-app workspace request in same isolate must ALSO see the shared cap and return 503
+    const createdBeforeWs = runtimeRegistry.totalCreated
     const wsOverCap = await appWorkspaces.fetch(
       new Request('https://test.local/sessions/ws-' + seed + '/turns', {
         method: 'POST',
@@ -367,7 +397,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     assert.equal(wsOverCap.status, 503)
     assert.equal(
       runtimeRegistry.totalCreated,
-      createdBeforePressure,
+      createdBeforeWs,
       'cross-app over-capacity turn must NOT instantiate WASM',
     )
     ops++
@@ -382,7 +412,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       envPrimary,
     )
     assert.equal(warmOverCap.status, 204)
-    assert.equal(runtimeRegistry.totalCreated, createdBeforePressure)
+    assert.equal(runtimeRegistry.totalCreated, createdBeforeWs)
     ops++
 
     // Release busy turns -> both complete cleanly, and capacity frees up
@@ -400,7 +430,8 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     )
     assert.equal(((await pollS1.json()) as { status: string }).status, 'completed')
     assert.equal(((await pollS2.json()) as { status: string }).status, 'completed')
-    assert.equal(runtimeRegistry.readOnlyOpens, 0)
+    // Neither s1 nor s2 polls opened read-only WASM (readOnlyOpens unchanged since legacy + events checks)
+    assert.equal(runtimeRegistry.readOnlyOpens, readOnlyBeforePressure + 2)
     ops += 2
 
     // -------------------------------------------------------------------------

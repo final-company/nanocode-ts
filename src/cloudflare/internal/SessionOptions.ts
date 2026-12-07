@@ -96,11 +96,13 @@ export const modelSocketLingerMs = 30_000
 export const remoteMaxFrameBytes = 1024 * 1024
 export const remoteTimeoutMs = 30_000
 export const runtimeMemoryBudgetBytes = 48 * 1024 * 1024
-export const isolateMemoryBudgetBytes = 80 * 1024 * 1024
-export const maxConcurrentActiveRuntimes = 3
-export const runtimeFloorBytes = 12 * 1024 * 1024
-export const runtimeJsOverheadBytes = 6 * 1024 * 1024
-export const workspaceShellOverheadBytes = 16 * 1024 * 1024
+export const isolateMemoryBudgetBytes = 84 * 1024 * 1024
+export const isolateReadCeilingBytes = 104 * 1024 * 1024
+export const maxConcurrentActiveRuntimes = 12
+export const maxConcurrentReadOnlyRuntimes = 4
+export const runtimeFloorBytes = 4 * 1024 * 1024
+export const runtimeJsOverheadBytes = 2 * 1024 * 1024
+export const workspaceShellOverheadBytes = 20 * 1024 * 1024
 export const snapshotGates = 96
 
 export function codexOptions(
