@@ -503,6 +503,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           },
         },
       ))
+    runtime.reads(live === silentLive ? ['model.call.completed'] : 'all')
     const configuredFetch = options.sessionFetch?.(ctx.runId) ?? options.fetch
     const githubToken = options.github?.token
     const cellFetch = GitHub.wrap(Egress.guard(configuredFetch), {

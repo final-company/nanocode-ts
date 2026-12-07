@@ -402,6 +402,7 @@ export async function instantiate(_wasm, sql, options = {}) {
         inst.activeDrives--
       }
     },
+    reads() {},
     async settle() {
       checkLive()
       return true

@@ -652,6 +652,7 @@ export type HostOptions = {
   recycle_wasm_bytes?: number
   live?(events: LoggedEvent[]): void
   published?(events: LoggedEvent[], bytes: number[]): void
+  reads?: readonly string[] | 'all'
   resume?: boolean
   wake?(): void
 }

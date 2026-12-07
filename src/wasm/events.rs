@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use nanocode::session_host::{InboxHost, LoggedEvent};
 use nanocode_code_mode::embedded::HostFuture;
@@ -14,23 +14,60 @@ use super::remote;
 thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(true) };
     static PUBLISHED: Cell<bool> = const { Cell::new(true) };
+    static READS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn save() -> (bool, bool) {
-    let saved = (LIVE.get(), PUBLISHED.get());
+pub(crate) struct Saved {
+    live: bool,
+    published: bool,
+    reads: Option<Vec<String>>,
+}
+
+pub(crate) fn save() -> Saved {
+    let saved = Saved {
+        live: LIVE.get(),
+        published: PUBLISHED.get(),
+        reads: READS.take(),
+    };
     LIVE.set(true);
     PUBLISHED.set(true);
     saved
 }
 
-pub(crate) fn restore(saved: (bool, bool)) {
-    LIVE.set(saved.0);
-    PUBLISHED.set(saved.1);
+pub(crate) fn restore(saved: Saved) {
+    LIVE.set(saved.live);
+    PUBLISHED.set(saved.published);
+    READS.set(saved.reads);
 }
 
-pub fn configure(live: bool, published: bool) {
+pub fn configure(live: bool, published: bool, reads: Option<Vec<String>>) {
     LIVE.set(live);
     PUBLISHED.set(published);
+    READS.set(reads);
+}
+
+pub fn read(reads: Option<Vec<String>>) {
+    READS.set(reads);
+}
+
+const AGENT_PREFIX: &str = r#"{"source":"agent","event":{"type":""#;
+
+fn unread(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix(AGENT_PREFIX)?;
+    let kind = &rest[..rest.find('"')?];
+    READS
+        .with_borrow(|reads| {
+            reads
+                .as_ref()
+                .is_some_and(|reads| !reads.iter().any(|read| read == kind))
+        })
+        .then_some(kind)
+}
+
+fn length(bytes: usize) -> Result<[u8; 4], String> {
+    u32::try_from(bytes)
+        .map(u32::to_le_bytes)
+        .map_err(|error| error.to_string())
 }
 
 pub struct WorkerInbox {
@@ -76,37 +113,34 @@ pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
     let size = events
         .iter()
         .map(|event| {
-            24 + event.request_id.as_ref().map_or(0, String::len) + event.event.get().len()
+            28 + event.request_id.as_ref().map_or(0, String::len) + event.event.get().len()
         })
         .sum::<usize>();
     let mut frame = Vec::with_capacity(5 + size);
     frame.push(EVENTS_FRAME);
-    frame.extend_from_slice(
-        &u32::try_from(events.len())
-            .map_err(|error| error.to_string())?
-            .to_le_bytes(),
-    );
+    frame.extend_from_slice(&length(events.len())?);
     for event in &events {
         frame.extend_from_slice(&(event.seq as f64).to_le_bytes());
         frame.extend_from_slice(&(event.created_at as f64).to_le_bytes());
         match &event.request_id {
             Some(id) => {
-                frame.extend_from_slice(
-                    &u32::try_from(id.len())
-                        .map_err(|error| error.to_string())?
-                        .to_le_bytes(),
-                );
+                frame.extend_from_slice(&length(id.len())?);
                 frame.extend_from_slice(id.as_bytes());
             }
             None => frame.extend_from_slice(&u32::MAX.to_le_bytes()),
         }
-        let body = event.event.get().as_bytes();
-        frame.extend_from_slice(
-            &u32::try_from(body.len())
-                .map_err(|error| error.to_string())?
-                .to_le_bytes(),
-        );
-        frame.extend_from_slice(body);
+        let body = event.event.get();
+        match unread(body) {
+            Some(kind) => {
+                frame.extend_from_slice(&u32::MAX.to_le_bytes());
+                frame.extend_from_slice(&length(kind.len())?);
+                frame.extend_from_slice(kind.as_bytes());
+            }
+            None => {
+                frame.extend_from_slice(&length(body.len())?);
+                frame.extend_from_slice(body.as_bytes());
+            }
+        }
     }
     notify_bytes(&frame);
     Ok(())

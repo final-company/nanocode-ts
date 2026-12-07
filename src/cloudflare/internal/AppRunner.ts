@@ -306,6 +306,8 @@ type WarmSession<E extends App.Env> = {
 
 const subagentSeqBase = 4_398_046_511_104
 
+const runnerReads = ['model.call.completed', 'run.started']
+
 const runConfigKeys = [
   'effort',
   'model',
@@ -935,7 +937,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const session = acquired.session!
     const child = session.ref
     let forwarding = Promise.resolve()
-    const delivery = attachEventDelivery(child, stub, scope, {
+    const delivery = attachEventDelivery(child, session.runtime, stub, scope, {
       onPublished: (events) => {
         const forwarded = childEvents(events)
         if (forwarded.length === 0) return
@@ -1661,6 +1663,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       log_retained_turns: app.retainedTurns,
       memory_budget: memoryBudget,
       published: (events, bytes) => ref.published(events, bytes),
+      reads: runnerReads,
       resume: true,
       wake() {},
     })
@@ -2305,36 +2308,72 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
   function attachEventDelivery(
     ref: RunnerRef<E>,
+    runtime: AgentRuntime.AgentRuntime,
     stub: AgentSessionStub,
     scope: string,
     extra?: {
       onLive?: (events: Contracts.LoggedEvent[]) => void
       onPublished?: (events: Contracts.LoggedEvent[], bytes: number[]) => void
+      reads?: 'all'
     },
   ): { flush: () => Promise<void> } {
-    const bufferedEvents: Contracts.LoggedEvent[] = []
-    const bufferedBytes: number[] = []
     let deliverChain = Promise.resolve()
     let sideChain = Promise.resolve()
+    let missed: number | undefined
+    let seen = 0
 
-    const enqueuePublished = (events: Contracts.LoggedEvent[], bytes: number[]) => {
+    const declare = () => runtime.reads(extra?.reads ?? (ref.watched ? 'all' : runnerReads))
+    declare()
+
+    const enqueuePublished = (
+      load: () =>
+        | { events: Contracts.LoggedEvent[]; bytes: number[] }
+        | Promise<{ events: Contracts.LoggedEvent[]; bytes: number[] }>,
+    ) => {
       if (ref.abort.signal.aborted) return
       deliverChain = deliverChain
-        .then(() =>
-          ref.abort.signal.aborted
-            ? ({ epoch: 0, kind: 'stale' } as const)
-            : stub.deliverEvents({
-                epoch: ref.epoch,
-                published: events,
-                published_bytes: bytes,
-                scope,
-              }),
-        )
-        .then((res) => {
-          if (res.kind === 'delivered') ref.watched = res.watched
+        .then(async () => {
+          if (ref.abort.signal.aborted) return
+          const { events, bytes } = await load()
+          if (events.length === 0 || ref.abort.signal.aborted) return
+          const res = await stub.deliverEvents({
+            epoch: ref.epoch,
+            published: events,
+            published_bytes: bytes,
+            scope,
+          })
+          if (res.kind === 'delivered') {
+            ref.watched = res.watched
+            declare()
+          }
         })
         .catch(() => undefined)
     }
+
+    const catchUp = (
+      from: number,
+      through: number,
+      loose: Contracts.LoggedEvent[],
+      looseBytes: number[],
+    ) =>
+      enqueuePublished(async () => {
+        const events: Contracts.LoggedEvent[] = []
+        const bytes: number[] = []
+        let cursor = from - 1
+        for (;;) {
+          const page = await runtime.page(scope, cursor, eventPageSize)
+          for (const event of page.events) {
+            if (event.seq > through) break
+            events.push(event)
+            bytes.push(JSON.stringify(event.event).length)
+          }
+          if (!page.has_more || page.next_cursor <= cursor || page.next_cursor >= through) break
+          cursor = page.next_cursor
+        }
+        events.push(...loose)
+        bytes.push(...looseBytes)
+        return { events, bytes }
+      })
 
     ref.published = (events, bytes) => {
       captureRunConfig(ref, events)
@@ -2365,20 +2404,30 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           .catch(() => undefined)
       }
       extra?.onPublished?.(events, bytes)
-      if (ref.watched) {
-        if (bufferedEvents.length > 0) {
-          const pendingEvents = bufferedEvents.splice(0)
-          const pendingBytes = bufferedBytes.splice(0)
-          enqueuePublished([...pendingEvents, ...events], [...pendingBytes, ...bytes])
-        } else {
-          enqueuePublished(events, bytes)
-        }
-      } else {
-        for (let index = 0; index < events.length; index++) {
-          bufferedEvents.push(events[index]!)
-          bufferedBytes.push(bytes[index] ?? 0)
-        }
+      let first = 0
+      for (const event of events) {
+        if (event.seq <= 0) continue
+        if (first === 0) first = event.seq
+        if (event.seq > seen) seen = event.seq
+        if (missed === undefined && (!ref.watched || Published.unread(event))) missed = event.seq
       }
+      declare()
+      if (!ref.watched) return
+      if (missed === undefined) {
+        enqueuePublished(() => ({ events, bytes }))
+        return
+      }
+      const from = first === 0 ? missed : Math.min(missed, first)
+      missed = undefined
+      const loose: Contracts.LoggedEvent[] = []
+      const looseBytes: number[] = []
+      for (let index = 0; index < events.length; index++) {
+        const event = events[index]!
+        if (event.seq > 0 || Published.unread(event)) continue
+        loose.push(event)
+        looseBytes.push(bytes[index] ?? 0)
+      }
+      catchUp(from, seen, loose, looseBytes)
     }
 
     ref.live = (events) => {
@@ -2396,14 +2445,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     return {
       flush: async () => {
-        if (ref.watched && bufferedEvents.length > 0) {
-          const pendingEvents = bufferedEvents.splice(0)
-          const pendingBytes = bufferedBytes.splice(0)
-          enqueuePublished(pendingEvents, pendingBytes)
-        } else {
-          bufferedEvents.length = 0
-          bufferedBytes.length = 0
-        }
+        if (ref.watched && missed !== undefined) catchUp(missed, seen, [], [])
+        missed = undefined
         await Promise.all([deliverChain, sideChain])
       },
     }
@@ -2792,7 +2835,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
     const runtime = await open()
 
-    const drainDelivery = attachEventDelivery(ref, stub, scope)
+    const drainDelivery = attachEventDelivery(ref, runtime, stub, scope)
     const queued = begun.pending_turns ?? []
     let deferredQueued: readonly Lease.PendingTurn[] | undefined
     if (queued.length > 0) {
@@ -3065,7 +3108,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
         const ref = session.ref
         let streamed = false
-        const delivery = attachEventDelivery(ref, stub, scope, {
+        const delivery = attachEventDelivery(ref, session.runtime, stub, scope, {
+          ...(streaming ? { reads: 'all' as const } : {}),
           onLive: (events) => {
             streamed = true
             onLive(events)
@@ -3242,7 +3286,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           )
           session.ref.waitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined
           const ref = session.ref
-          const delivery = attachEventDelivery(ref, stub, scope)
+          const delivery = attachEventDelivery(ref, session.runtime, stub, scope)
           try {
             if (warm.get(key) !== session || !session.runtime.reusable) {
               if (attempt === 0) continue
@@ -3599,7 +3643,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       const session = acquired.session
       const deferredQueued = acquired.deferredQueued ?? []
-      const delivery = attachEventDelivery(session.ref, stub, scope)
+      const delivery = attachEventDelivery(session.ref, session.runtime, stub, scope)
       let pending: Awaited<ReturnType<typeof session.runtime.pending>>
       try {
         pending = await session.runtime.pending(scope)

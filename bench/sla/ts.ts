@@ -65,6 +65,7 @@ for (let index = 0; index < samples; index++) {
       if (watch && watch.at === undefined && JSON.stringify(events).includes(watch.text))
         watch.at = at
     },
+    reads: 'all',
     published(events) {
       const at = now()
       if (watch && watch.at === undefined && JSON.stringify(events).includes(watch.text))

@@ -5,6 +5,7 @@ export const frameTag = 1
 const decoder = new TextDecoder()
 const agentPrefix = Array.from('{"source":"agent","event":{"type":"', (char) => char.charCodeAt(0))
 const agentTypes = new WeakMap<Contracts.LoggedEvent, string>()
+const stubs = new WeakSet<Contracts.LoggedEvent>()
 
 export function decode(frame: Uint8Array): { events: Contracts.LoggedEvent[]; bytes: number[] } {
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
@@ -24,6 +25,18 @@ export function decode(frame: Uint8Array): { events: Contracts.LoggedEvent[]; by
     }
     const length = view.getUint32(at, true)
     at += 4
+    if (length === 0xffffffff) {
+      const typeLength = view.getUint32(at, true)
+      at += 4
+      const type = decoder.decode(frame.subarray(at, at + typeLength))
+      at += typeLength
+      const event = { seq, request_id, created_at, event: { source: 'agent', event: { type } } }
+      agentTypes.set(event, type)
+      stubs.add(event)
+      events[index] = event
+      bytes[index] = 0
+      continue
+    }
     const body = frame.slice(at, at + length)
     at += length
     const event = lazy(seq, request_id, created_at, body)
@@ -37,6 +50,10 @@ export function decode(frame: Uint8Array): { events: Contracts.LoggedEvent[]; by
 
 export function agentType(event: Contracts.LoggedEvent): string | undefined {
   return agentTypes.get(event)
+}
+
+export function unread(event: Contracts.LoggedEvent): boolean {
+  return stubs.has(event)
 }
 
 function lazy(

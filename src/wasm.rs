@@ -754,7 +754,7 @@ struct ObjectContext {
 struct Modules {
     #[cfg(not(nanocode_gates_only))]
     branch: branch::Saved,
-    events: (bool, bool),
+    events: events::Saved,
     gates: gates::Saved,
     #[cfg(not(nanocode_gates_only))]
     remote: remote::Saved,
@@ -3993,6 +3993,8 @@ struct ConfigureArgs {
     #[serde(default)]
     published: Option<bool>,
     #[serde(default)]
+    reads: Option<Vec<String>>,
+    #[serde(default)]
     restarts: Option<u64>,
     #[serde(default)]
     retain_finished: Option<usize>,
@@ -4018,11 +4020,20 @@ fn apply_configure(args: ConfigureArgs) {
     gates::configure_shard(args.gate_shard);
     gates::configure_sole_writer(args.sole_writer);
     store::configure_pg(!args.gate_shard && !args.sole_writer);
-    events::configure(args.live.unwrap_or(true), args.published.unwrap_or(true));
+    events::configure(
+        args.live.unwrap_or(true),
+        args.published.unwrap_or(true),
+        args.reads,
+    );
     MEMORY_BUDGET.set(args.memory_budget.map(nanocode_sync::Budget::bounded));
     RESTARTS.set(args.restarts);
     RETAIN_FINISHED.set(args.retain_finished);
     store::configure_value_limit(args.value_limit);
+}
+
+#[derive(Deserialize)]
+struct ReadsArgs {
+    types: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -4158,6 +4169,13 @@ fn dispatch_bytes(bytes: &[u8]) -> Dispatch {
         "configure" => match parse_payload::<ConfigureArgs>(payload) {
             Ok(args) => {
                 apply_configure(args);
+                ready_null()
+            }
+            Err(error) => Dispatch::Ready(Err(error)),
+        },
+        "reads" => match parse_payload::<ReadsArgs>(payload) {
+            Ok(args) => {
+                events::read(args.types);
                 ready_null()
             }
             Err(error) => Dispatch::Ready(Err(error)),

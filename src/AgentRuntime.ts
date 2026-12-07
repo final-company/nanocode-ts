@@ -622,6 +622,7 @@ async function create(
     cold: Cold | undefined
     speculative: Speculative | undefined
     warming: Promise<void> | undefined
+    reads: readonly string[] | 'all'
     lastInit: Record<string, unknown> | undefined
     recycling: boolean
     recycleFloor: number
@@ -720,6 +721,7 @@ async function create(
     cold: undefined,
     speculative: undefined,
     warming: undefined,
+    reads: options.reads ?? [],
     lastInit: undefined,
     recycling: false,
     recycleFloor: 0,
@@ -2119,7 +2121,7 @@ async function create(
         state.warming = undefined
         await internal.instantiate()
         state.warming = Promise.resolve()
-        await internal.init(state.lastInit, configureFields(sql, { ...hostOptions, resume: true }))
+        await internal.init(state.lastInit, configureFields(sql, { ...hostOptions, resume: true }, state.reads))
         state.recycleFloor = Math.max(threshold, state.engine.memoryBytes + 4 * 1024 * 1024)
       } finally {
         state.recycling = false
@@ -2157,7 +2159,7 @@ async function create(
       state.warming ??= (async () => {
         const cold = state.cold
         try {
-          await configure(internal, sql, hostOptions)
+          await internal.send('configure', configureFields(sql, hostOptions, state.reads))
           if (cold) await internal.init(cold.config)
           state.cold = undefined
         } catch (error) {
@@ -2499,7 +2501,7 @@ async function create(
       }
       if (state.warming === undefined) {
         state.warming = Promise.resolve()
-        await internal.init(init, configureFields(sql, hostOptions))
+        await internal.init(init, configureFields(sql, hostOptions, state.reads))
         return
       }
       await internal.warm({
@@ -2625,6 +2627,28 @@ async function create(
     async pending(scope: string): Promise<Contracts.TurnView[]> {
       return ((await internal.command('pending', { scope })) as { turns: Contracts.TurnView[] })
         .turns
+    },
+
+    reads(types: readonly string[] | 'all'): void {
+      const current = state.reads
+      if (
+        current === types ||
+        (current !== 'all' &&
+          types !== 'all' &&
+          current.length === types.length &&
+          current.every((type, index) => type === types[index]))
+      )
+        return
+      state.reads = types
+      const warming = state.warming
+      if (warming === undefined) return
+      void warming
+        .then(() =>
+          state.stopped || state.reads !== types
+            ? undefined
+            : internal.send('reads', { types: types === 'all' ? null : types }),
+        )
+        .catch(() => undefined)
     },
 
     async page(
@@ -2982,7 +3006,11 @@ async function create(
   return self
 }
 
-function configureFields(sql: Contracts.SqlHost, options: Contracts.HostOptions) {
+function configureFields(
+  sql: Contracts.SqlHost,
+  options: Contracts.HostOptions,
+  reads: readonly string[] | 'all',
+) {
   return {
     acknowledges: options.log_acknowledge_started === true,
     at_risk: options.log_at_risk,
@@ -2994,20 +3022,13 @@ function configureFields(sql: Contracts.SqlHost, options: Contracts.HostOptions)
     memory_budget: options.memory_budget,
     model_boundaries: options.log_model_boundaries,
     published: options.published !== undefined,
+    reads: reads === 'all' ? null : reads,
     restarts: options.log_restarts,
     retain_finished: options.log_retained_turns,
     row_reads: soleWriter(sql) && sql.sync_reads === true && options.engine === undefined,
     sole_writer: soleWriter(sql),
     value_limit: sql.value_limit,
   }
-}
-
-async function configure(
-  internal: { send(op: string, fields: object): Promise<unknown> },
-  sql: Contracts.SqlHost,
-  options: Contracts.HostOptions,
-) {
-  await internal.send('configure', configureFields(sql, options))
 }
 
 export async function instantiate(
