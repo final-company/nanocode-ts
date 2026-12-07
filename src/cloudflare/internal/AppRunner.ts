@@ -749,6 +749,55 @@ export function shapeTurn(descriptor: App.SessionDescriptor, input: Record<strin
   target.cyber_access_program = input.cyber_access_program
 }
 
+export function extractTurnShape(
+  descriptor: App.SessionDescriptor,
+): Record<string, unknown> | undefined {
+  const source = descriptor as Record<string, unknown>
+  const shape: Record<string, unknown> = {}
+  for (const key of [
+    'codesign',
+    'deadline',
+    'escalate',
+    'tool_result_tokens',
+    'finish_check_min_requests',
+    'finish_retries',
+    'late_finish_check_ms',
+    'result_effort',
+    'yield_floor_ms',
+    'stall_nudge_ms',
+    'yield_share',
+    'refusal_fallback',
+    'cyber_access_program',
+    'web_search',
+    'project_instructions',
+    ...finishLevers,
+    ...codexSwitches,
+    ...codexLimits,
+  ] as const) {
+    if (source[key] !== undefined) shape[key] = source[key]
+  }
+  return Object.keys(shape).length === 0 ? undefined : shape
+}
+
+const retireTimeoutMs = 2_000
+
+function settledWithin(promise: Promise<unknown>, ms = retireTimeoutMs): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      ;(timer as unknown as { unref: () => void }).unref()
+    }
+    promise.then(finish, finish)
+  })
+}
+
 export function configDigest(
   descriptor: App.SessionDescriptor,
   provider: Contracts.ModelProvider,
@@ -818,7 +867,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   const driving = new Map<string, ActiveDrive>()
   const resuming = new Set<string>()
   const spares = new Map<string, HeldSpare[]>()
-  let retiring: Promise<void> = Promise.resolve()
 
   function served(
     provider: Contracts.ModelProvider,
@@ -1111,26 +1159,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     const work = (async () => {
       const reads = readingPromises.get(runtime)
-      if (reads && reads.size > 0) await Promise.allSettled(reads)
-      const previous = retiring
-      const next = previous
-        .catch(() => undefined)
-        .then(async () => {
-          try {
-            ref.releaseHands()
-            await runtime.dispose().catch(() => undefined)
-          } finally {
-            const isolateId = runtimeIsolateIds.get(runtime)
-            if (isolateId !== undefined) {
-              runtimeIsolateIds.delete(runtime)
-              IsolateMemory.unregister(isolateId)
-            }
-          }
-        })
-      retiring = next
-      await next
+      if (reads && reads.size > 0) await settledWithin(Promise.allSettled(reads))
+      try {
+        ref.releaseHands()
+        await settledWithin(runtime.dispose().catch(() => undefined))
+      } finally {
+        const isolateId = runtimeIsolateIds.get(runtime)
+        if (isolateId !== undefined) {
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
+        }
+      }
       const pending = [...ref.handCancels, ...ref.handPending]
-      if (pending.length > 0) await Promise.allSettled(pending)
+      if (pending.length > 0) await settledWithin(Promise.allSettled(pending))
     })()
     retiredRuntimes.set(runtime, work)
     await work
@@ -1143,8 +1184,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     warm.delete(key)
     const active = driving.get(key)
     if (active && active.runtime === held.runtime) {
-      active.abort.abort()
-      await active.done.catch(() => undefined)
+      held.ref.releaseHands()
+      if (!active.abort.signal.aborted) active.abort.abort(new Error('session evicted'))
+      await settledWithin(active.done.catch(() => undefined))
+      if (driving.get(key) === active) {
+        driving.delete(key)
+        syncActive(key)
+      }
     }
     await retireRuntime(held.ref, held.runtime)
   }
@@ -1711,6 +1757,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         },
       },
       modelStarted() {},
+      signal: () => ref.abort.signal,
       parent: {
         async subagent() {
           const runtime = parentRuntime()
@@ -1996,9 +2043,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (!ref.abort.signal.aborted) ref.abort.abort(new Error('session evicted'))
       if (evictingStarted) return
       evictingStarted = true
-      void runtime
-        .dispose()
-        .catch(() => undefined)
+      ref.releaseHands()
+      void settledWithin(runtime.dispose().catch(() => undefined))
         .finally(() => {
           const isolateId = runtimeIsolateIds.get(runtime)
           if (isolateId !== undefined) {
@@ -2057,7 +2103,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let sliceSteps = 0
     try {
       for (;;) {
-        if (driveEntry.evicting) throw new Error('session evicted')
+        if (driveEntry.evicting || ref.abort.signal.aborted) throw new Error('session evicted')
         if (slice && sliceSteps > 0 && Date.now() - sliceStartedAt >= slice.maxDurationMs) {
           slice.yielded = true
           break
@@ -2398,6 +2444,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (descriptor.subagents !== undefined)
       entries[`subagents:${scope}`] = String(descriptor.subagents)
     if (descriptor.thinking !== undefined) entries[`thinking:${scope}`] = descriptor.thinking
+    const turnShape = extractTurnShape(descriptor)
+    if (turnShape !== undefined) entries[`turn_shape:${scope}`] = JSON.stringify(turnShape)
     return entries
   }
 
@@ -2766,16 +2814,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
       if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
       const pending = begun.pending_turns ?? []
-      if (Object.keys(input).length === 0 && pending.length > 0) {
+      const hasExplicitInput = Object.keys(input).length > 0
+      let effectiveInput: Record<string, unknown> = input
+      if (!hasExplicitInput && pending.length > 0) {
         try {
-          const firstQueued = JSON.parse(pending[0]!.input) as Record<string, unknown>
-          shapeTurn(descriptor, firstQueued)
-          if (
-            typeof firstQueued.thinking === 'string' &&
-            thinkingLevels.includes(firstQueued.thinking as Contracts.Thinking)
-          ) {
-            descriptor.thinking = firstQueued.thinking as Contracts.Thinking
-          }
+          const parsed = JSON.parse(pending[0]!.input) as unknown
+          if (parsed && typeof parsed === 'object') effectiveInput = parsed as Record<string, unknown>
+        } catch {}
+      } else if (
+        !hasExplicitInput &&
+        typeof begun.metadata.turn_shape === 'string' &&
+        begun.metadata.turn_shape.length > 0
+      ) {
+        try {
+          const parsed = JSON.parse(begun.metadata.turn_shape) as unknown
+          if (parsed && typeof parsed === 'object') effectiveInput = parsed as Record<string, unknown>
         } catch {}
       }
 
@@ -2790,7 +2843,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor)
     if (boundError) return { error: boundError }
 
-    shapeTurn(descriptor, input)
+    shapeTurn(descriptor, effectiveInput)
     if (
       descriptor.max_output_tokens === undefined &&
       begun.metadata.max_output_tokens !== undefined
@@ -2803,10 +2856,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       thinkingLevels.includes(begun.metadata.thinking as Contracts.Thinking)
         ? (begun.metadata.thinking as Contracts.Thinking)
         : undefined
-    descriptor.thinking = (input.thinking as Contracts.Thinking | undefined) ?? coldBoundThinking
-    descriptor.web_search = input.web_search as boolean | undefined
+    const effectiveThinking =
+      typeof effectiveInput.thinking === 'string' &&
+      thinkingLevels.includes(effectiveInput.thinking as Contracts.Thinking)
+        ? (effectiveInput.thinking as Contracts.Thinking)
+        : undefined
+    descriptor.thinking = effectiveThinking ?? coldBoundThinking
+    descriptor.web_search = effectiveInput.web_search as boolean | undefined
     descriptor.project_instructions =
-      (input.project_instructions as string | undefined) || undefined
+      (effectiveInput.project_instructions as string | undefined) || undefined
 
     await resolveSubscription(
       descriptor,
@@ -2925,8 +2983,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
       ownsReservation = true
     }
-    await retiring
 
+    const serializedShape = (() => {
+      const shape = extractTurnShape(descriptor)
+      return shape === undefined ? '' : JSON.stringify(shape)
+    })()
     const nextMeta: Record<string, string> = {
       ...begun.metadata,
       authority: identity,
@@ -2941,6 +3002,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
       ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
       ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
+      ...(serializedShape ? { turn_shape: serializedShape } : {}),
     }
 
     const ref: RunnerRef<E> = {
@@ -2996,6 +3058,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         String(descriptor.max_output_tokens) !== begun.metadata.max_output_tokens
       )
         updated[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
+      if (
+        (hasExplicitInput || pending.length > 0) &&
+        serializedShape !== (begun.metadata.turn_shape ?? '')
+      )
+        updated[`turn_shape:${scope}`] = serializedShape
       if (Object.keys(updated).length > 0) remoteSql.commitNext({ bind: updated })
     }
 
@@ -3525,6 +3592,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               descriptor,
             )
             if (boundError) return boundError
+            shapeTurn(descriptor, input)
+            if (
+              typeof input.thinking === 'string' &&
+              thinkingLevels.includes(input.thinking as Contracts.Thinking)
+            ) {
+              descriptor.thinking = input.thinking as Contracts.Thinking
+            }
+            descriptor.web_search = input.web_search as boolean | undefined
+            descriptor.project_instructions =
+              (input.project_instructions as string | undefined) || undefined
             const queued = await stub.enqueueTurn({
               alarm_ms: Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500)),
               bind: metadataBindEntries(scope, descriptor),
@@ -3643,9 +3720,80 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 return json({ error: 'runner lease moved; retry request' }, 409)
               }
               session.remoteSql.commitNext({ clear_pending_turn: requestId })
-              const slice = { maxDurationMs: 20_000, yielded: false }
+              const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
               const background = (async () => {
-                if (deferredQueued.length > 0) {
+                let ended = false
+                const finishUse = () => {
+                  if (ended) return
+                  ended = true
+                  endUse(key, session)
+                }
+                try {
+                  if (deferredQueued.length > 0) {
+                    await runQueued({
+                      activeKey: key,
+                      queued: deferredQueued,
+                      ref,
+                      remoteSql: session.remoteSql,
+                      runtime: session.runtime,
+                      scope,
+                      sessionId: session.sessionId,
+                      slice,
+                    })
+                  }
+                  if (!slice.yielded) {
+                    await driveToCompletion({
+                      activeKey: key,
+                      descriptor,
+                      ref,
+                      remoteSql: session.remoteSql,
+                      requestId,
+                      runtime: session.runtime,
+                      scope,
+                      sessionId: session.sessionId,
+                      slice,
+                    })
+                  }
+                  await delivery.flush()
+                  session.watched = ref.watched
+                  if (slice.yielded) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
+                      .catch(() => undefined)
+                    finishUse()
+                    await evict(key, session)
+                    return
+                  }
+                  await stub
+                    .setAlarm({ delay_ms: null, epoch: session.epoch })
+                    .catch(() => undefined)
+                  session.lastUsedAt = Date.now()
+                  finishUse()
+                  if (
+                    session.runtime.memoryBytes > retireBytes ||
+                    keepsCrossRequestIo(session) ||
+                    IsolateMemory.totalBytes() > isolateSoftBudget
+                  )
+                    await evict(key, session)
+                } catch {
+                  finishUse()
+                  await evict(key, session)
+                } finally {
+                  finishUse()
+                }
+              })()
+              handedToBackground = true
+              ctx.waitUntil(background)
+            } else if (deferredQueued.length > 0) {
+              const slice = { maxDurationMs: app.backgroundSliceMs ?? 20_000, yielded: false }
+              const background = (async () => {
+                let ended = false
+                const finishUse = () => {
+                  if (ended) return
+                  ended = true
+                  endUse(key, session)
+                }
+                try {
                   await runQueued({
                     activeKey: key,
                     queued: deferredQueued,
@@ -3656,87 +3804,34 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                     sessionId: session.sessionId,
                     slice,
                   })
-                }
-                if (!slice.yielded) {
-                  await driveToCompletion({
-                    activeKey: key,
-                    descriptor,
-                    ref,
-                    remoteSql: session.remoteSql,
-                    requestId,
-                    runtime: session.runtime,
-                    scope,
-                    sessionId: session.sessionId,
-                    slice,
-                  })
+                  await delivery.flush()
+                  session.watched = ref.watched
+                  if (slice.yielded) {
+                    await stub
+                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
+                      .catch(() => undefined)
+                    finishUse()
+                    await evict(key, session)
+                    return
+                  }
+                  await stub
+                    .setAlarm({ delay_ms: null, epoch: session.epoch })
+                    .catch(() => undefined)
+                  session.lastUsedAt = Date.now()
+                  finishUse()
+                  if (
+                    session.runtime.memoryBytes > retireBytes ||
+                    keepsCrossRequestIo(session) ||
+                    IsolateMemory.totalBytes() > isolateSoftBudget
+                  )
+                    await evict(key, session)
+                } catch {
+                  finishUse()
+                  await evict(key, session)
+                } finally {
+                  finishUse()
                 }
               })()
-                .then(async () => {
-                  await delivery.flush()
-                  session.watched = ref.watched
-                  if (slice.yielded) {
-                    await stub
-                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
-                      .catch(() => undefined)
-                    await evict(key, session)
-                    return
-                  }
-                  await stub
-                    .setAlarm({ delay_ms: null, epoch: session.epoch })
-                    .catch(() => undefined)
-                  session.lastUsedAt = Date.now()
-                  endUse(key, session)
-                  if (
-                    session.runtime.memoryBytes > retireBytes ||
-                    keepsCrossRequestIo(session) ||
-                    IsolateMemory.totalBytes() > isolateSoftBudget
-                  )
-                    await evict(key, session)
-                })
-                .catch(async () => {
-                  endUse(key, session)
-                  await evict(key, session)
-                })
-              handedToBackground = true
-              ctx.waitUntil(background)
-            } else if (deferredQueued.length > 0) {
-              const slice = { maxDurationMs: 20_000, yielded: false }
-              const background = runQueued({
-                activeKey: key,
-                queued: deferredQueued,
-                ref,
-                remoteSql: session.remoteSql,
-                runtime: session.runtime,
-                scope,
-                sessionId: session.sessionId,
-                slice,
-              })
-                .then(async () => {
-                  await delivery.flush()
-                  session.watched = ref.watched
-                  if (slice.yielded) {
-                    await stub
-                      .armRecoveryAlarm({ delay_ms: 100, handoff: true })
-                      .catch(() => undefined)
-                    await evict(key, session)
-                    return
-                  }
-                  await stub
-                    .setAlarm({ delay_ms: null, epoch: session.epoch })
-                    .catch(() => undefined)
-                  session.lastUsedAt = Date.now()
-                  endUse(key, session)
-                  if (
-                    session.runtime.memoryBytes > retireBytes ||
-                    keepsCrossRequestIo(session) ||
-                    IsolateMemory.totalBytes() > isolateSoftBudget
-                  )
-                    await evict(key, session)
-                })
-                .catch(async () => {
-                  endUse(key, session)
-                  await evict(key, session)
-                })
               handedToBackground = true
               ctx.waitUntil(background)
             } else {
@@ -3951,7 +4046,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         child: false,
         hasWorkspace: app.workspace !== false,
         maxActive: maxConcurrentActive,
-        waitMs: 0,
+        waitMs: app.workspace !== false ? 150 : 0,
       })
       return { admitted: true, reservation }
     } catch (error) {
@@ -3968,10 +4063,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ifIdle?: boolean | undefined
       maxDurationMs?: number | undefined
       reservation?: IsolateMemory.Reservation | undefined
+      signal?: AbortSignal | undefined
     } = {},
   ): Promise<'busy' | 'done'> {
     const { account, descriptor, name, scope, stub } = params
     const key = warmKey(account, name, scope)
+    if (resumeOptions.signal?.aborted) return 'busy'
     // A reset or cancelled drive ends once the child turns it waits on settle, which a child
     // notice does right after it arms this alarm.
     const stale = driving.get(key)
@@ -3995,6 +4092,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         scope,
         stub,
       })
+      if (resumeOptions.signal?.aborted) {
+        if (acquired.session) await evict(key, acquired.session)
+        return 'busy'
+      }
       if (acquired.busy) return 'busy'
       if (acquired.error || !acquired.session) {
         const status = acquired.error?.status ?? 500
@@ -4031,41 +4132,82 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           ? { maxDurationMs: resumeOptions.maxDurationMs, yielded: false }
           : undefined
       let failed = false
-      await (async () => {
-        if (pending.length > 0 || session.ref.pendingSteers.length > 0) {
-          await driveToCompletion({
-            activeKey: key,
-            descriptor: session.ref.descriptor,
-            ref: session.ref,
-            remoteSql: session.remoteSql,
-            requestId,
-            runtime: session.runtime,
-            scope,
-            sessionId: session.sessionId,
-            slice,
-          })
+      let aborted = false
+      let triggerAbortWait: (() => void) | undefined
+      const onAbort = () => {
+        if (aborted) return
+        aborted = true
+        const reason = new Error('recovery slice aborted')
+        if (!session.ref.abort.signal.aborted) session.ref.abort.abort(reason)
+        session.ref.releaseHands()
+        const active = driving.get(key)
+        if (active && active.runtime === session.runtime) {
+          if (!active.abort.signal.aborted) active.abort.abort(reason)
         }
-        if (!slice?.yielded && deferredQueued.length > 0) {
-          await runQueued({
-            activeKey: key,
-            queued: deferredQueued,
-            ref: session.ref,
-            remoteSql: session.remoteSql,
-            runtime: session.runtime,
-            scope,
-            sessionId: session.sessionId,
-            slice,
+        triggerAbortWait?.()
+      }
+      const signal = resumeOptions.signal
+      if (signal) {
+        if (signal.aborted) onAbort()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+      try {
+        const work = (async () => {
+          if (aborted) return
+          if (pending.length > 0 || session.ref.pendingSteers.length > 0) {
+            await driveToCompletion({
+              activeKey: key,
+              descriptor: session.ref.descriptor,
+              ref: session.ref,
+              remoteSql: session.remoteSql,
+              requestId,
+              runtime: session.runtime,
+              scope,
+              sessionId: session.sessionId,
+              slice,
+            })
+          }
+          if (!aborted && !slice?.yielded && deferredQueued.length > 0) {
+            await runQueued({
+              activeKey: key,
+              queued: deferredQueued,
+              ref: session.ref,
+              remoteSql: session.remoteSql,
+              runtime: session.runtime,
+              scope,
+              sessionId: session.sessionId,
+              slice,
+            })
+          }
+        })()
+          .then(async () => {
+            if (!aborted) {
+              await delivery.flush()
+              session.watched = session.ref.watched
+            }
           })
+          .catch(async () => {
+            failed = true
+            await evict(key)
+          })
+        if (signal) {
+          const abortBound = new Promise<void>((resolve) => {
+            const arm = () => void settledWithin(work).then(resolve)
+            if (aborted) arm()
+            else triggerAbortWait = arm
+          })
+          await Promise.race([work, abortBound])
+        } else {
+          await work
         }
-      })()
-        .then(async () => {
-          await delivery.flush()
-          session.watched = session.ref.watched
-        })
-        .catch(async () => {
-          failed = true
-          await evict(key)
-        })
+      } finally {
+        signal?.removeEventListener('abort', onAbort)
+      }
+      if (aborted) {
+        await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
+        await evict(key, session)
+        return 'busy'
+      }
       if (slice?.yielded) {
         await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
         await evict(key, session)
@@ -4919,6 +5061,7 @@ export declare namespace create {
         ifIdle?: boolean | undefined
         maxDurationMs?: number | undefined
         reservation?: IsolateMemory.Reservation | undefined
+        signal?: AbortSignal | undefined
       },
     ): Promise<'busy' | 'done'>
     warmCount(): number

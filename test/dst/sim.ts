@@ -589,6 +589,7 @@ export type SimRuntimeInstance = {
   scope: string
   attachedHands: Map<string, string>
   configHandsCount: number
+  lastConfig?: Record<string, unknown> | undefined
 }
 
 export type SimRuntimeFaults = {
@@ -611,6 +612,7 @@ export type SimRuntimeFaults = {
   onBeforeTurnComplete?:
     | ((info: { id: number; requestId: string; scope: string }) => Promise<void>)
     | undefined
+  onDispose?: ((info: { id: number; sessionId: string }) => Promise<void>) | undefined
 }
 
 export class SimRuntimeRegistry {

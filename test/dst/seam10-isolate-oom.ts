@@ -570,6 +570,253 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     clientWs.close()
     ops++
 
+    // -------------------------------------------------------------------------
+    // INVARIANT D: /recover SSE abort (recoverHardCapMs) cancels streamWork,
+    // frees IsolateMemory + driving/resuming/inUse, preserves turn_shape in DO
+    // metadata even after pending_turns is cleared, and next recovery completes!
+    // -------------------------------------------------------------------------
+    const appShortCap = App.create({
+      authenticate: async () => 'acct-oom',
+      backgroundSliceMs: 15,
+      egress: () => ({
+        async fetch(request: Request) {
+          if (abortStallEgress) {
+            await new Promise<void>((_, reject) => {
+              const onAborted = () => {
+                sawSignalAbort = true
+                reject(new Error('egress aborted by recoverHardCapMs'))
+              }
+              if (request.signal.aborted) onAborted()
+              else request.signal.addEventListener('abort', onAborted, { once: true })
+            })
+          }
+          return Response.json({ ok: true })
+        },
+      }),
+      hands: 'always',
+      isolateMemoryBudgetBytes: isolateBudget,
+      maxConcurrentActiveRuntimes: maxActive,
+      recoverHardCapMs: 120,
+      recoverSliceMs: 60,
+      workspace: false,
+    })
+    const envShortCap = createSharedDoEnv(
+      doMap,
+      appShortCap.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
+      (req, env) => appShortCap.fetch(req, env),
+    )
+    const sessionAbort = 'recover-abort-' + seed
+    const reqAbort = 'rabort-' + seed
+    // Hold capacity while submitting so seedAbortRes takes the zero-WASM pending_turns queue path
+    // (no background drive), ensuring DO alarm() exercises the real POST /recover SSE slice!
+    const holdForSeed = await Promise.all([
+      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
+      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
+    ])
+    const ctxAbortSeed = createExecutionContext(true)
+    const seedAbortRes = await appShortCap.fetch(
+      new Request('https://test.local/sessions/' + sessionAbort + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          deadline: { at_ms: 9_999_999_999_999, limit_ms: 600_000 },
+          prompt: 'recover across hard cap',
+          request_id: reqAbort,
+          thinking: 'high',
+          web_search: true,
+        }),
+      }),
+      envShortCap,
+      ctxAbortSeed as unknown as ExecutionContext,
+    )
+    for (const r of holdForSeed) r.release()
+    assert.equal(seedAbortRes.status, 202)
+
+    // First recovery attempt stalls in drive until DO recoverHardCapMs (80ms) aborts SSE
+    let abortRecoverAttempts = 0
+    let abortStallEgress = false
+    let sawSignalAbort = false
+    let recoveredConfig: Record<string, unknown> | undefined
+    runtimeRegistry.faults.onDriveStep = async ({ id, options: rtOpts, requestId }) => {
+      if (requestId !== reqAbort) return
+      abortRecoverAttempts++
+      if (abortRecoverAttempts === 1) {
+        abortStallEgress = true
+        try {
+          await rtOpts.dispatch(
+            {
+              body: new Uint8Array(),
+              endpoint: 'https://api.anthropic.com/v1/messages',
+              headers: [],
+              length: 0,
+              method: 'POST',
+              origin: 'root',
+              provider: 'claude',
+            },
+            new AbortController().signal,
+            { created_at: Date.now() },
+          )
+        } finally {
+          abortStallEgress = false
+        }
+      } else {
+        recoveredConfig = runtimeRegistry.instances.get(id)?.lastConfig
+      }
+    }
+
+    const abortEntry = doMap.get(JSON.stringify(['acct-oom', sessionAbort]))
+    assert.ok(abortEntry, 'expected abortEntry DO')
+    await (abortEntry.instance as { alarm(): Promise<void> }).alarm()
+    // Give worker-side streamWork a tick to finish cleanup after SSE abort
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.ok(sawSignalAbort, 'DO recoverHardCapMs SSE abort MUST cancel worker streamWork')
+    assert.equal(
+      IsolateMemory.activeCount(),
+      0,
+      'aborted /recover must release IsolateMemory active slot immediately',
+    )
+    assert.equal(
+      IsolateMemory.snapshot().reservationCount,
+      0,
+      'aborted /recover must not leak IsolateMemory reservation',
+    )
+
+    // Delete pending_turns row before 2nd recovery to prove turn_shape persists in DO metadata
+    // even after clear_pending_turn has deleted pending_turns!
+    abortEntry.state.sqlStorage.exec('DELETE FROM pending_turns WHERE request_id = ?', reqAbort)
+    await (abortEntry.instance as { alarm(): Promise<void> }).alarm()
+    runtimeRegistry.faults.onDriveStep = undefined
+
+    assert.ok(
+      abortRecoverAttempts >= 2,
+      '2nd recovery must actually drive after aborted 1st recovery',
+    )
+    assert.deepEqual(
+      recoveredConfig?.deadline,
+      { at_ms: 9_999_999_999_999, limit_ms: 600_000 },
+      'turn_shape deadline must survive recovery even after pending_turns is cleared',
+    )
+    assert.equal(
+      recoveredConfig?.web_search,
+      true,
+      'turn_shape web_search must survive recovery even after pending_turns is cleared',
+    )
+    assert.equal(recoveredConfig?.thinking, 'high', 'thinking level must survive recovery')
+    const abortDoneRes = await appCold.fetch(
+      new Request('https://test.local/sessions/' + sessionAbort + '/turns/' + reqAbort),
+      envCold,
+    )
+    assert.equal(abortDoneRes.status, 200)
+    assert.equal(
+      ((await abortDoneRes.json()) as { status: string }).status,
+      'completed',
+      'turn must complete cleanly on recovery after hard-cap SSE abort',
+    )
+    ops += 2
+
+    // -------------------------------------------------------------------------
+    // INVARIANT E: Hanging runtime.dispose() on Session X must NOT poison or
+    // serialize Session Y's retireRuntime / IsolateMemory.unregister()
+    // -------------------------------------------------------------------------
+    const sessionHangX = 'hang-x-' + seed
+    const sessionCleanY = 'clean-y-' + seed
+    const resX = await appPrimary.fetch(
+      new Request('https://test.local/sessions/' + sessionHangX + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'x', request_id: 'hx-' + seed }),
+      }),
+      envPrimary,
+    )
+    assert.equal(resX.status, 200)
+    const xRuntimeId = runtimeRegistry.nextId - 1
+    const resY = await appPrimary.fetch(
+      new Request('https://test.local/sessions/' + sessionCleanY + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'y', request_id: 'hy-' + seed }),
+      }),
+      envPrimary,
+    )
+    assert.equal(resY.status, 200)
+    let releaseHangX!: () => void
+    const hangXPromise = new Promise<void>((resolve) => {
+      releaseHangX = resolve
+    })
+    runtimeRegistry.faults.onDispose = async ({ id }) => {
+      if (id === xRuntimeId) await hangXPromise
+    }
+    const evictX = appPrimary.evictSession({ account: 'acct-oom', name: sessionHangX })
+    const startedY = Date.now()
+    await appPrimary.evictSession({ account: 'acct-oom', name: sessionCleanY })
+    const elapsedY = Date.now() - startedY
+    assert.ok(
+      elapsedY < 1_000,
+      'hanging dispose on Session X must NOT block Session Y retirement (took ' + elapsedY + 'ms)',
+    )
+    releaseHangX()
+    await evictX
+    runtimeRegistry.faults.onDispose = undefined
+    ops += 2
+
+    // -------------------------------------------------------------------------
+    // INVARIANT F: 20s background slice.yielded handoff MUST decrement inUse
+    // (zero activeCount leak) and complete cleanly on DO recovery alarm
+    // -------------------------------------------------------------------------
+    const sessionYield = 'slice-yield-' + seed
+    const reqYield1 = 'sy1-' + seed
+    const reqYield2 = 'sy2-' + seed
+    // Pre-queue reqYield1 on DO without running background work, then submit reqYield2 with
+    // backgroundSliceMs=15 and a 25ms drive step so slice.yielded triggers between the two turns!
+    const holdForYield = await Promise.all([
+      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
+      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
+    ])
+    const ctxYieldPre = createExecutionContext(true)
+    await appShortCap.fetch(
+      new Request('https://test.local/sessions/' + sessionYield + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'first queued', request_id: reqYield1 }),
+      }),
+      envShortCap,
+      ctxYieldPre as unknown as ExecutionContext,
+    )
+    for (const r of holdForYield) r.release()
+    runtimeRegistry.faults.onDriveStep = async ({ requestId }) => {
+      if (requestId === reqYield1) {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }
+    const ctxYield2 = createExecutionContext(false)
+    const yieldRes = await appShortCap.fetch(
+      new Request('https://test.local/sessions/' + sessionYield + '/turns', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'second after yield', request_id: reqYield2 }),
+      }),
+      envShortCap,
+      ctxYield2 as unknown as ExecutionContext,
+    )
+    assert.equal(yieldRes.status, 202)
+    await ctxYield2.flush()
+    runtimeRegistry.faults.onDriveStep = undefined
+    assert.equal(
+      IsolateMemory.activeCount(),
+      0,
+      'slice.yielded handoff must release inUse & IsolateMemory activeCount immediately',
+    )
+    // Fire recovery alarm to finish reqYield2 cleanly
+    const yieldEntry = doMap.get(JSON.stringify(['acct-oom', sessionYield]))
+    assert.ok(yieldEntry, 'expected yieldEntry DO')
+    await (yieldEntry.instance as { alarm(): Promise<void> }).alarm()
+    const yield2Poll = await appCold.fetch(
+      new Request('https://test.local/sessions/' + sessionYield + '/turns/' + reqYield2),
+      envCold,
+    )
+    assert.equal(((await yield2Poll.json()) as { status: string }).status, 'completed')
+    ops += 2
+
     // Global safety assertions
     assert.equal(runtimeRegistry.doubleDisposes, 0, 'double dispose detected')
     assert.equal(runtimeRegistry.useAfterDisposes, 0, 'use after dispose detected')
@@ -599,6 +846,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     }
   } finally {
     runtimeRegistry.faults.onDriveStep = undefined
+    runtimeRegistry.faults.onDispose = undefined
     for (const s of [
       sessionA,
       'cap-1-' + seed,
@@ -606,6 +854,10 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       'cap-3-' + seed,
       'ws-async-' + seed,
       'hand-late-' + seed,
+      'recover-abort-' + seed,
+      'hang-x-' + seed,
+      'clean-y-' + seed,
+      'slice-yield-' + seed,
     ]) {
       await appPrimary.deleteSession(envPrimary, { account: 'acct-oom', name: s }).catch(() => undefined)
     }

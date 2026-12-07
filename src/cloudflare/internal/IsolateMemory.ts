@@ -81,6 +81,15 @@ export function totalBytes(): number {
   return total
 }
 
+export function rawWasmBytes(): number {
+  let total = 0
+  for (const entry of runtimes.values()) total += Math.max(entry.memoryBytes(), runtimeFloorBytes)
+  for (const entry of reservations.values()) {
+    total += entry.readOnly ? runtimeFloorBytes : Math.min(entry.bytes, runtimeFloorBytes)
+  }
+  return total
+}
+
 export function activeCount(): number {
   let count = 0
   for (const entry of runtimes.values()) {
@@ -231,19 +240,24 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
 
   if (readOnly) {
     // Transient read/drain/backfill opens (GET /turns/:id fallback, GET /events) must NEVER be
-    // starved by long-lived active drives. They run through a dedicated concurrency semaphore
-    // with headroom up to readCeiling (still well below Cloudflare's 128 MiB hard limit).
+    // starved by long-lived active drives. They run through a dedicated concurrency semaphore gated
+    // by actual raw WASM bytes (without phantom JS/shell padding) up to readCeiling (still well
+    // below Cloudflare's 128 MiB hard limit).
     const maxReadOnly = options.maxReadOnly ?? maxConcurrentReadOnlyRuntimes
     const readCeiling =
       options.readCeilingBytes ??
       (options.budgetBytes === undefined
         ? isolateReadCeilingBytes
         : Math.min(isolateReadCeilingBytes, options.budgetBytes + 20 * 1024 * 1024))
+    const readNeeded = runtimeFloorBytes
     const fitsRead = () =>
-      readOnlyCount() < maxReadOnly && totalBytes() + needed <= readCeiling
+      readOnlyCount() < maxReadOnly && rawWasmBytes() + readNeeded <= readCeiling
+    if (totalBytes() > budget) {
+      await evictIdleToFit(budget)
+    }
     if (fitsRead()) return reserve(needed, false, true)
-    if (totalBytes() + needed > readCeiling) {
-      await evictIdleToFit(Math.max(0, readCeiling - needed))
+    if (rawWasmBytes() + readNeeded > readCeiling) {
+      await evictIdleToFit(Math.max(0, readCeiling - readNeeded))
       if (fitsRead()) return reserve(needed, false, true)
     }
     const waitMs = options.waitMs ?? 3_000
@@ -253,8 +267,8 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
         const remaining = deadline - Date.now()
         if (remaining <= 0) break
         const timedOut = await waitForChange(remaining, readWaiters)
-        if (totalBytes() + needed > readCeiling) {
-          await evictIdleToFit(Math.max(0, readCeiling - needed))
+        if (rawWasmBytes() + readNeeded > readCeiling) {
+          await evictIdleToFit(Math.max(0, readCeiling - readNeeded))
         }
         if (fitsRead()) return reserve(needed, false, true)
         if (timedOut) break

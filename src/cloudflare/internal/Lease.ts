@@ -120,6 +120,7 @@ const boundKeys = [
   'run_config',
   'subagents',
   'thinking',
+  'turn_shape',
 ] as const
 
 export function bound(metadata: Metadata.Metadata, options: bound.Options): Record<string, string> {

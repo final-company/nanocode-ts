@@ -445,6 +445,10 @@ export function compose<E extends Env>(
 ): create.ReturnType<E> {
   const remoteRunner = composeOptions?.remoteRunner === true
   const selfPrefix = (options.selfPathPrefix ?? '').replace(/\/+$/, '')
+  const recoverSliceMs = options.recoverSliceMs ?? 25 * 60_000
+  const recoverHardCapMs =
+    options.recoverHardCapMs ??
+    Math.max(recoverSliceMs + Math.min(2 * 60_000, recoverSliceMs), recoverSliceMs + 50)
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
   const runner = makeRunner({
     session: async (env, target) =>
@@ -736,12 +740,8 @@ export function compose<E extends Env>(
       // for the recovery slice so Cloudflare Workers never enforces the 30s ctx.waitUntil limit.
       const safetyAlarmAt = Date.now() + recoveryDelayMs
       await this.writeAlarm(safetyAlarmAt)
-      const recoverHardCapMs = 12 * 60_000
       const controller = new AbortController()
       const hardCap = setTimeout(() => controller.abort(), recoverHardCapMs)
-      if (typeof (hardCap as unknown as { unref?: () => void }).unref === 'function') {
-        ;(hardCap as unknown as { unref: () => void }).unref()
-      }
       this.recovering = true
       let completed = false
       let aborted = false
@@ -771,6 +771,11 @@ export function compose<E extends Env>(
         } else if (response.body) {
           let tail = ''
           const reader = response.body.getReader()
+          const onHardCap = () => {
+            void reader.cancel(new Error('recover hard cap')).catch(() => undefined)
+          }
+          if (controller.signal.aborted) onHardCap()
+          else controller.signal.addEventListener('abort', onHardCap, { once: true })
           const decoder = new TextDecoder()
           try {
             for (;;) {
@@ -782,9 +787,11 @@ export function compose<E extends Env>(
             }
             tail = (tail + decoder.decode()).slice(-1024)
           } finally {
+            controller.signal.removeEventListener('abort', onHardCap)
             reader.releaseLock()
           }
-          completed = tail.includes('"dispatched":true')
+          if (controller.signal.aborted) aborted = true
+          else completed = tail.includes('"dispatched":true')
         } else {
           const text = await response.text()
           completed = text.includes('"dispatched":true')
@@ -2769,7 +2776,23 @@ export function compose<E extends Env>(
             },
           )
         }
-        const recoverSliceMs = 10 * 60_000
+        const sliceAbort = new AbortController()
+        let streamDone = false
+        const abortSlice = (reason: string) => {
+          if (streamDone || sliceAbort.signal.aborted) return
+          sliceAbort.abort(new Error(reason))
+        }
+        const onRequestAbort = () => abortSlice('recover request aborted')
+        if (request.signal.aborted) onRequestAbort()
+        else request.signal.addEventListener('abort', onRequestAbort, { once: true })
+        const workerHardCapMs = Math.max(
+          recoverSliceMs + 50,
+          Math.min(recoverSliceMs + 60_000, recoverSliceMs * 2),
+        )
+        const workerHardCap = setTimeout(
+          () => abortSlice('recover worker hard cap'),
+          workerHardCapMs,
+        )
         const work = async (): Promise<'busy' | 'done'> => {
           let state: 'busy' | 'done' = 'done'
           try {
@@ -2777,9 +2800,16 @@ export function compose<E extends Env>(
               env,
               params,
               {},
-              { maxDurationMs: recoverSliceMs, reservation: admitted.reservation },
+              {
+                maxDurationMs: recoverSliceMs,
+                reservation: admitted.reservation,
+                signal: sliceAbort.signal,
+              },
             )
-            if (state === 'busy') {
+            if (sliceAbort.signal.aborted) {
+              await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
+              state = 'busy'
+            } else if (state === 'busy') {
               await stub.armRecoveryAlarm({ delay_ms: recoveryDelayMs }).catch(() => undefined)
             } else if (typeof claimed.alarm_at === 'number') {
               await stub
@@ -2788,25 +2818,32 @@ export function compose<E extends Env>(
             }
           } finally {
             admitted.reservation?.release()
-            if (state !== 'busy') await runner.evict(claimed.call.account, claimed.call.name)
+            if (state !== 'busy' || sliceAbort.signal.aborted)
+              await runner.evict(claimed.call.account, claimed.call.name)
           }
           return state
         }
         // Keep the Worker request open as an SSE stream for the full recovery slice so Cloudflare
         // Workers never applies the 30-second post-response ctx.waitUntil wall-clock limit.
-        const encoder = new TextEncoder()
-        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+        const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
+          cancel() {
+            abortSlice('recover stream cancelled')
+          },
+        })
         const writer = writable.getWriter()
+        void writer.closed.catch(() => abortSlice('recover stream closed'))
         const keepaliveMs = Math.max(1_000, Math.min(recoveryDelayMs, 5_000))
         const streamWork = (async () => {
           const writeChunk = async (chunk: string) => {
             try {
               await writer.write(encoder.encode(chunk))
-            } catch {}
+            } catch {
+              abortSlice('recover stream write failed')
+            }
           }
           await writeChunk(': start\n\n')
           const keepalive = setInterval(() => {
-            void writeChunk(': keepalive\n\n')
+            if (!streamDone) void writeChunk(': keepalive\n\n')
           }, keepaliveMs)
           if (typeof (keepalive as unknown as { unref?: () => void }).unref === 'function') {
             ;(keepalive as unknown as { unref: () => void }).unref()
@@ -2820,7 +2857,10 @@ export function compose<E extends Env>(
               'data: ' + JSON.stringify({ dispatched: false, error: message }) + '\n\n',
             )
           } finally {
+            streamDone = true
             clearInterval(keepalive)
+            clearTimeout(workerHardCap)
+            request.signal.removeEventListener('abort', onRequestAbort)
             await writer.close().catch(() => undefined)
           }
         })()
@@ -3092,6 +3132,7 @@ export declare namespace create {
       request: Request,
       env: E,
     ): Promise<string | Principal | null> | string | Principal | null
+    backgroundSliceMs?: number
     cellYieldMs?: number
     chaos?: boolean
     codeMode?: {
@@ -3124,6 +3165,8 @@ export declare namespace create {
     payers?: readonly Contracts.Payer[]
     plans?: Plans.Options<E>
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
+    recoverHardCapMs?: number
+    recoverSliceMs?: number
     remoteSubagents?: boolean
     remoteTimeoutMs?: number
     retainedTurns?: number

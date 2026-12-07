@@ -241,6 +241,7 @@ export async function instantiate(_wasm, sql, options = {}) {
       rtOptions = nextOpts ?? {}
       inst.sessionId = String(cfg.session_id ?? '')
       inst.scope = String(cfg.scope ?? 'owner')
+      inst.lastConfig = cfg
       inst.attachedHands.clear()
       inst.configHandsCount = 0
       const attachedList = cfg.attached_hands ?? cfg.hands
@@ -575,6 +576,9 @@ export async function instantiate(_wasm, sql, options = {}) {
       }
       inst.disposed = true
       inst.reusable = false
+      if (runtimeRegistry.faults.onDispose) {
+        await runtimeRegistry.faults.onDispose({ id, sessionId: inst.sessionId })
+      }
       await rtOptions.remote?.dispose?.().catch?.(() => undefined)
     },
   }

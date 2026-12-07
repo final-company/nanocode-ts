@@ -96,9 +96,9 @@ describe('IsolateMemory', () => {
   })
 
   it('accounts for active memory + workspace overhead and rejects excess before WASM open', async () => {
-    const budget = 20 * MiB
+    const budget = 16 * MiB
     const perWs = runtimeFloorBytes + runtimeJsOverheadBytes + workspaceShellOverheadBytes
-    Assert.equal(perWs, 12 * MiB)
+    Assert.equal(perWs, 9.5 * MiB)
 
     const r1 = await IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: true, maxActive: 3, waitMs: 0 })
     try {
@@ -113,7 +113,7 @@ describe('IsolateMemory', () => {
         waitMs: 0,
       })
       try {
-        Assert.equal(IsolateMemory.totalBytes(), 18 * MiB)
+        Assert.equal(IsolateMemory.totalBytes(), 15 * MiB)
       } finally {
         r2.release()
       }
@@ -183,5 +183,64 @@ describe('IsolateMemory', () => {
     })
     r2.release()
     Assert.equal(IsolateMemory.activeCount(), 0)
+  })
+
+  it('gates readOnly opens by raw WASM bytes so 12 grown drives never 503-starve GET /events', async () => {
+    const ids: symbol[] = []
+    for (let i = 0; i < 12; i++) {
+      ids.push(
+        IsolateMemory.register({
+          active: true,
+          child: false,
+          evict: async () => {},
+          hasWorkspace: false,
+          lastUsedAt: () => Date.now(),
+          memoryBytes: () => 7.5 * MiB,
+        }),
+      )
+    }
+    try {
+      // 12 * (7.5 + 1.5) = 108 MiB padded > 88 MiB budget and equal to readCeiling,
+      // while actual raw WASM is 12 * 7.5 = 90 MiB -> readOnly MUST still succeed!
+      Assert.equal(IsolateMemory.totalBytes(), 108 * MiB)
+      Assert.equal(IsolateMemory.rawWasmBytes(), 90 * MiB)
+      const reads = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          IsolateMemory.admit({ hasWorkspace: false, readOnly: true, waitMs: 0 }),
+        ),
+      )
+      try {
+        Assert.equal(IsolateMemory.readOnlyCount(), 4)
+        Assert.equal(IsolateMemory.rawWasmBytes(), 106 * MiB)
+      } finally {
+        for (const r of reads) r.release()
+      }
+    } finally {
+      for (const id of ids) IsolateMemory.unregister(id)
+    }
+    Assert.equal(IsolateMemory.totalBytes(), 0)
+  })
+
+  it('leaves bin-packing headroom for concurrent workspace sessions alongside 12 bare-metal drives', async () => {
+    const bare = await Promise.all(
+      Array.from({ length: 12 }, () => IsolateMemory.admit({ hasWorkspace: false, waitMs: 0 })),
+    )
+    const ws: IsolateMemory.Reservation[] = []
+    try {
+      // 12 bare-metal = 66 MiB (4 slots & 22 MiB remain in default 88 MiB / 16 slot budget)
+      Assert.equal(IsolateMemory.totalBytes(), 66 * MiB)
+      ws.push(await IsolateMemory.admit({ hasWorkspace: true, waitMs: 0 }))
+      ws.push(await IsolateMemory.admit({ hasWorkspace: true, waitMs: 0 }))
+      Assert.equal(IsolateMemory.activeCount(), 14)
+      Assert.equal(IsolateMemory.totalBytes(), 85 * MiB)
+      await Assert.rejects(
+        () => IsolateMemory.admit({ hasWorkspace: true, waitMs: 0 }),
+        IsolateMemory.CapacityError,
+      )
+    } finally {
+      for (const r of ws) r.release()
+      for (const r of bare) r.release()
+    }
+    Assert.equal(IsolateMemory.totalBytes(), 0)
   })
 })

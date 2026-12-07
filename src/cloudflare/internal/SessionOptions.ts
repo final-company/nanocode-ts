@@ -50,6 +50,7 @@ export type Host = {
     subagent(): Promise<Contracts.Subagent | null>
     tool(name: string, input: unknown, context: unknown): Promise<unknown>
   }
+  signal?: (() => AbortSignal) | undefined
   sleep: ((milliseconds: number, signal: AbortSignal) => Promise<void>) | undefined
   spares: {
     adopt(
@@ -96,13 +97,13 @@ export const modelSocketLingerMs = 30_000
 export const remoteMaxFrameBytes = 1024 * 1024
 export const remoteTimeoutMs = 30_000
 export const runtimeMemoryBudgetBytes = 48 * 1024 * 1024
-export const isolateMemoryBudgetBytes = 84 * 1024 * 1024
-export const isolateReadCeilingBytes = 104 * 1024 * 1024
-export const maxConcurrentActiveRuntimes = 12
+export const isolateMemoryBudgetBytes = 88 * 1024 * 1024
+export const isolateReadCeilingBytes = 108 * 1024 * 1024
+export const maxConcurrentActiveRuntimes = 16
 export const maxConcurrentReadOnlyRuntimes = 4
 export const runtimeFloorBytes = 4 * 1024 * 1024
-export const runtimeJsOverheadBytes = 2 * 1024 * 1024
-export const workspaceShellOverheadBytes = 6 * 1024 * 1024
+export const runtimeJsOverheadBytes = 1_572_864
+export const workspaceShellOverheadBytes = 4 * 1024 * 1024
 export const snapshotGates = 96
 
 export function codexOptions(
@@ -340,6 +341,22 @@ export function raced<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   })
 }
 
+function combineSignals(signal: AbortSignal, hostSignal: AbortSignal | undefined): AbortSignal {
+  if (!hostSignal || signal === hostSignal) return signal
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, hostSignal])
+  const controller = new AbortController()
+  const abort = (source: AbortSignal) => {
+    if (!controller.signal.aborted) controller.abort(source.reason)
+  }
+  if (signal.aborted) abort(signal)
+  else if (hostSignal.aborted) abort(hostSignal)
+  else {
+    signal.addEventListener('abort', () => abort(signal), { once: true })
+    hostSignal.addEventListener('abort', () => abort(hostSignal), { once: true })
+  }
+  return controller.signal
+}
+
 export function runtime<E extends App.Env>(
   descriptor: App.SessionDescriptor,
   options: runtime.Options<E>,
@@ -409,7 +426,7 @@ export function runtime<E extends App.Env>(
             grant: host.grant(),
           },
           env,
-          signal,
+          combineSignals(signal, host.signal?.()),
         )
       },
     },
@@ -464,12 +481,25 @@ export function runtime<E extends App.Env>(
           host.hand.record(request.connection, request)
         host.hand.active(1)
         try {
-          return await executor.execute(
+          const hostSignal = host.signal?.()
+          const executing = executor.execute(
             request.op === 'remote_send' && request.connection != null
               ? attributed(request)
               : request,
             id,
           )
+          if (!hostSignal) return await executing
+          if (hostSignal.aborted) {
+            executor.cancel(id)
+            throw hostSignal.reason
+          }
+          const onHostAbort = () => executor.cancel(id)
+          hostSignal.addEventListener('abort', onHostAbort, { once: true })
+          try {
+            return await raced(executing, hostSignal)
+          } finally {
+            hostSignal.removeEventListener('abort', onHostAbort)
+          }
         } finally {
           host.hand.active(-1)
         }
@@ -487,6 +517,7 @@ export function runtime<E extends App.Env>(
     },
     dispatch: async (request, signal, timing) => {
       if (host.blocked()) throw new Error('request authority stopped')
+      const combinedSignal = combineSignals(signal, host.signal?.())
       host.dispatched()
       host.count('model_dispatches')
       if (request.provider == null && mcp.servers.length) {
@@ -501,7 +532,7 @@ export function runtime<E extends App.Env>(
               request.method === 'GET' || request.method === 'HEAD'
                 ? undefined
                 : (request.body as Uint8Array<ArrayBuffer>),
-            signal,
+            signal: combinedSignal,
           },
         )
         host.dispatching()
@@ -529,7 +560,7 @@ export function runtime<E extends App.Env>(
       const responding = host.egress().fetch(
         new Request('https://egress.internal/model', {
           method: 'POST',
-          signal,
+          signal: combinedSignal,
           headers: {
             'content-type': 'application/octet-stream',
             'x-nanocode-model': headerJson(dispatch),
@@ -557,8 +588,9 @@ export function runtime<E extends App.Env>(
     socket: {
       open: async (request, signal, timing) => {
         if (host.blocked()) throw new Error('request authority stopped')
+        const combinedSignal = combineSignals(signal, host.signal?.())
         host.dispatched()
-        const spare = host.spares.take(request) ?? (await host.spares.adopt(request, signal))
+        const spare = host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
         if (spare) {
           host.dispatching()
           return {
@@ -589,9 +621,9 @@ export function runtime<E extends App.Env>(
         host.dispatching()
         let response: Response
         try {
-          response = await raced(handshake, signal)
+          response = await raced(handshake, combinedSignal)
         } catch (error) {
-          if (signal.aborted) host.spares.park(request, handshake)
+          if (combinedSignal.aborted) host.spares.park(request, handshake)
           throw error
         }
         host.diagnostic(response.headers.get('x-nanocode-model-diagnostic'), timing)
