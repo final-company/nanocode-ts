@@ -2113,6 +2113,12 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         if let Some(max_tokens) = root.max_tokens {
             harness = harness.max_output_tokens(max_tokens);
         }
+        if let Some(deadline) = deadline {
+            harness = harness.deadline(nanocode::pi::Deadline::new(
+                deadline.at_ms,
+                Duration::from_millis(deadline.limit_ms),
+            ));
+        }
         if let Some(workspace_root) = config.workspace.as_deref() {
             harness = harness.workspace(workspace_root);
         }
