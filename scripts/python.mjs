@@ -10,6 +10,7 @@ import {
   symlinkSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
@@ -90,7 +91,29 @@ export function build() {
       '--target-dir',
       '../target/python',
     ],
-    { cwd: join(root, 'python'), stdio: 'inherit' },
+    {
+      cwd: join(root, 'python'),
+      // The same source builds the same python.wasm on any machine: panic locations would embed
+      // this checkout's path and cargo home without the remaps, sys.version would hold the build's
+      // clock and time zone without SOURCE_DATE_EPOCH, and the interpreter's build script would
+      // describe whichever git repository holds the extracted source without GIT_DIR pointing at
+      // none (the source is an archive of the pinned revision, not a checkout).
+      env: {
+        ...process.env,
+        SOURCE_DATE_EPOCH: process.env.SOURCE_DATE_EPOCH || '0',
+        GIT_DIR: join(root, 'target', 'python-no-git'),
+        RUSTFLAGS: [
+          process.env.RUSTFLAGS,
+          '--remap-path-prefix=' + root.replace(/\/$/, '') + '=/nanocode-ts',
+          '--remap-path-prefix=' +
+            (process.env.CARGO_HOME || join(homedir(), '.cargo')) +
+            '=/cargo',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      },
+      stdio: 'inherit',
+    },
   )
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)
