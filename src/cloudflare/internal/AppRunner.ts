@@ -1965,6 +1965,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     while (ref.steering.size > 0) await Promise.all(ref.steering)
   }
 
+  // pending_steers keeps a steer until the turn that took it finishes, so after a crash it can
+  // hold a steer the turn's log already has: that one was delivered and runs no turn of its own.
+  function logged(runtime: AgentRuntime.AgentRuntime, steer: Lease.PendingSteer): Promise<boolean> {
+    return runtime.steered(steer.request_id, steer.prompt).catch(() => false)
+  }
+
   async function drainSteers(
     runtime: AgentRuntime.AgentRuntime,
     ref: RunnerRef<E>,
@@ -1976,6 +1982,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const batch = ref.pendingSteers.splice(0)
     const done: number[] = []
     for (const steer of batch) {
+      if (await logged(runtime, steer)) {
+        takeSteer(ref, activeId, steer.id)
+        continue
+      }
       const existing = await runtime.turn(scope, steer.request_id).catch(() => null)
       if (existing) {
         if (unfinishedStatuses.has(existing.report.status))
@@ -4121,6 +4131,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await evict(key, session)
         return 'busy'
       }
+      const held: number[] = []
+      for (const steer of session.ref.pendingSteers.splice(0)) {
+        if (await logged(session.runtime, steer)) {
+          session.ref.takenSteers.add(steer.id)
+          held.push(steer.id)
+        } else session.ref.pendingSteers.push(steer)
+      }
+      await ackSteers(session.ref, held)
       if (
         deferredQueued.length === 0 &&
         pending.length === 0 &&
@@ -4131,11 +4149,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (keepsCrossRequestIo(session)) await evict(key, session)
         return 'done'
       }
-      const requestId =
-        pending[0]?.report.request_id ??
-        deferredQueued[0]?.request_id ??
-        session.ref.pendingSteers[0]?.request_id ??
-        'resume'
       const slice =
         resumeOptions.maxDurationMs !== undefined
           ? { maxDurationMs: resumeOptions.maxDurationMs, yielded: false }
@@ -4163,8 +4176,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       try {
         const work = (async () => {
           if (aborted) return
-          if (pending.length > 0 || session.ref.pendingSteers.length > 0) {
-            await driveToCompletion({
+          const drive = (requestId: string) =>
+            driveToCompletion({
               activeKey: key,
               descriptor: session.ref.descriptor,
               ref: session.ref,
@@ -4175,7 +4188,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               sessionId: session.sessionId,
               slice,
             })
-          }
+          if (pending.length > 0) await drive(pending[0]!.report.request_id)
+          // A crash can cut off the running turn before its log took it, leaving it only in the
+          // session object's queue: it runs, and takes the steers sent to it, before any steer
+          // left over runs as a turn of its own.
           if (!aborted && !slice?.yielded && deferredQueued.length > 0) {
             await runQueued({
               activeKey: key,
@@ -4188,6 +4204,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               slice,
             })
           }
+          const steer = session.ref.pendingSteers[0]
+          if (!aborted && !slice?.yielded && steer) await drive(steer.request_id)
         })()
           .then(async () => {
             if (!aborted) {

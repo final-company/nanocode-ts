@@ -2856,6 +2856,11 @@ async function create(
       )
     },
 
+    // Whether the session's log already holds the steer with this id and prompt.
+    async steered(requestId: string, prompt: string): Promise<boolean> {
+      return (await internal.command('steered', { request_id: requestId, prompt })) === true
+    },
+
     async replaceQueued(
       scope: string,
       request_id: string,

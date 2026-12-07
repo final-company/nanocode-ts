@@ -50,7 +50,7 @@ use nanocode::{
 use nanocode::{
     ClaudeClient, ClaudeHarness, ClaudeModel,
     HarnessFamily, ModelInfo, ModelSelection, ModelTransport, Nanocode, NanocodeError,
-    PromptRejection, ServiceTier, Thinking, Tools,
+    PromptRejection, ServiceTier, SteerReceiptStatus, Thinking, Tools,
     agent::input::UserInput,
     backend::Prompt,
     claude::ClaudeEnvironment,
@@ -4373,6 +4373,10 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
             #[serde(default)]
             instruction_revision: Option<u64>,
         },
+        Steered {
+            request_id: String,
+            prompt: String,
+        },
         Replace {
             scope: String,
             request_id: String,
@@ -4649,6 +4653,15 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
                 .await
                 .map_err(text)?;
             Ok(Value::Bool(steered))
+        }),
+        Cold::Steered { request_id, prompt } => pending_value(async move {
+            let receipt = ready()?
+                .inbox
+                .agent()
+                .steer_receipt(request_id, Prompt::from(prompt))
+                .await
+                .map_err(text)?;
+            Ok(Value::Bool(receipt == SteerReceiptStatus::Accepted))
         }),
         #[cfg(not(nanocode_gates_only))]
         Cold::Agents {} => pending_raw(async move {
