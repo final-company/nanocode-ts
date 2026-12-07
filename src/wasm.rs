@@ -67,7 +67,7 @@ use nanocode::{
     CodexHarness, Model, OpenAi,
     agent::ExecutionEnvironment,
     codex::{
-        CONTEXT_WINDOW_TOKENS, CyberAccessProgram as SdkCyberAccessProgram, OpenAiAuth,
+        CyberAccessProgram as SdkCyberAccessProgram, OpenAiAuth,
         auto_compact_token_limit,
         transport::{ChatGateway, ResponsesGateway, ResponsesHistory, ResponsesTransport},
     },
@@ -1196,7 +1196,7 @@ fn antigravity_harness(
     model: &ModelSelection,
     workspace: Option<&str>,
 ) -> Result<nanocode::antigravity::AntigravityHarness, Opening> {
-    use nanocode::antigravity::{Auth, AuthMethod, Route};
+    use nanocode::antigravity::{Auth, Route};
     let plan = matches!(google.auth, GoogleRoute::Antigravity);
     if endpoint.subscription && !plan {
         return Err(configuration(
@@ -1263,7 +1263,7 @@ fn antigravity_harness(
         .endpoint(nanocode::antigravity::Endpoint {
             base_url,
             auth: Auth::None,
-            user_agent: format!("nanocode-ts ({})", AuthMethod::name(method)),
+            user_agent: route.user_agent().to_owned(),
             route,
             notice: None,
         })
@@ -3910,7 +3910,9 @@ fn models() -> Value {
                 model.clone(),
                 vec!["direct", "vercel"],
                 window,
-                Some(window.saturating_sub(nanocode::claude::DEFAULT_COMPACTION_RESERVED_TOKENS)),
+                Some(nanocode::claude::default_auto_compact_token_limit(
+                    model.as_str(),
+                )),
             )
         })
         .collect::<Vec<_>>();
@@ -3935,11 +3937,9 @@ fn models() -> Value {
                 Model::Glm53 => "glm-5.3",
                 _ => model.as_str(),
             };
-            let default_window = match model {
-                Model::Sol62 | Model::Sol | Model::Terra => 500_000,
-                _ => CONTEXT_WINDOW_TOKENS,
-            };
-            let window = default_window.min(model.max_context_window_tokens());
+            let window = model
+                .default_context_window_tokens()
+                .min(model.max_context_window_tokens());
             entry(
                 id,
                 ModelSelection::Codex(model),
@@ -3953,13 +3953,13 @@ fn models() -> Value {
     let antigravity = [nanocode::antigravity::DEFAULT_MODEL]
         .into_iter()
         .map(|model| {
-            let window = nanocode::antigravity::Profile::for_model(model).compaction_limit;
+            let profile = nanocode::antigravity::Profile::for_model(model);
             entry(
                 model,
                 nanocode::antigravity::AntigravityHarness::selection(model),
                 vec!["direct"],
-                window,
-                None,
+                profile.context_window,
+                Some(profile.compaction_limit),
             )
         })
         .collect::<Vec<_>>();
