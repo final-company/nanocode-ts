@@ -1907,6 +1907,213 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       Fs.rmSync(restartDir, { force: true, recursive: true })
     }
   })
+
+  test('Pinned-hand sessions (pi, claude direct, codex) never fire zero-tool model calls when hand is missing, and pi exposes read/bash/edit/write on slow attach and reconnect', async () => {
+    const handDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-pinned-hand-'))
+    const modules = await bundleWorker(handDir)
+    const capnp = writeCapnp(handDir, modules, { NO_WORKSPACE: '1' }, 'HandOnlySession')
+    const worker = await launchWorkerd(handDir, capnp)
+
+    const fnDef = (name: string) => ({
+      description: `${name} tool`,
+      name,
+      parameters: {
+        properties: { command: { type: 'string' } },
+        required: [],
+        type: 'object',
+      },
+      strict: false,
+      type: 'function',
+    })
+
+    const submitRaw = async (session: string, body: Record<string, unknown>) => {
+      const response = await fetch(`${worker.base}/sessions/${encodeURIComponent(session)}/turns`, {
+        body: JSON.stringify(body),
+        headers: { ...authHeaders, 'content-type': 'application/json' },
+        method: 'POST',
+      })
+      return { body: await response.text(), status: response.status }
+    }
+
+    const pollTurn = async (session: string, requestId: string, timeoutMs = 6_000) => {
+      const deadline = Date.now() + timeoutMs
+      let report: Record<string, unknown> = {}
+      while (Date.now() < deadline) {
+        const res = await fetch(`${worker.base}/sessions/${session}/turns/${requestId}`, {
+          headers: authHeaders,
+        })
+        Assert.equal(res.status, 200)
+        report = (await res.json()) as Record<string, unknown>
+        if (report.status === 'completed' || report.status === 'failed') return report
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      throw new Error(
+        `timed out polling ${session}/${requestId}: ${JSON.stringify(report)} log=${worker.log().slice(-2000)}`,
+      )
+    }
+
+    const connectPiHand = async (session: string, handToken: string, runtimeId: string) => {
+      const ws = new WebSocket(
+        `${worker.base.replace(/^http:/, 'ws:')}/sessions/${session}/hands/slot`,
+        ['bearer', handToken],
+      )
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('open', () => resolve(), { once: true })
+        ws.addEventListener('error', (error) => reject(error), { once: true })
+      })
+      ws.addEventListener('message', (event) => {
+        if (typeof event.data !== 'string') return
+        const frame = JSON.parse(event.data) as { id?: number; operation?: Record<string, unknown>; type?: string }
+        if (frame.type === 'request' && typeof frame.id === 'number') {
+          const op = frame.operation ?? {}
+          const isCancel = 'Cancel' in op || 'CancelTurn' in op
+          ws.send(
+            JSON.stringify({
+              id: frame.id,
+              result: { Ok: isCancel ? null : { is_error: false, text: 'hand-ok' } },
+              type: 'reply',
+            }),
+          )
+        }
+      })
+      ws.send(
+        JSON.stringify({
+          capabilities: [],
+          definitions: ['read', 'bash', 'edit', 'write'].map(fnDef),
+          name: 'slot',
+          resumable: true,
+          runtime_id: runtimeId,
+          tool_selection: true,
+          tools_only: false,
+          type: 'catalog',
+        }),
+      )
+      return ws
+    }
+
+    try {
+      // 1. Calling /warm before hand attaches must not block on remoteTimeoutMs or poison warm cache.
+      const warmStarted = Date.now()
+      const warmRes = await fetch(`${worker.base}/sessions/missing-hand-pi/warm`, {
+        body: JSON.stringify({
+          hand: 'slot',
+          model: 'gpt-6.1-sol',
+          prompt: '',
+          provider: 'pi',
+          request_id: '',
+        }),
+        headers: { ...authHeaders, 'content-type': 'application/json' },
+        method: 'POST',
+      })
+      Assert.equal(warmRes.status, 204)
+      Assert.ok(Date.now() - warmStarted < 1_500, 'warm should skip remoteTimeoutMs wait when hand is absent')
+
+      // 2. Missing pinned hand must fail BEFORE any model call for pi, claude direct, and codex.
+      const missingCases = [
+        {
+          session: 'missing-hand-pi',
+          turn: { hand: 'slot', model: 'gpt-6.1-sol', prompt: 'prove theorem', provider: 'pi', request_id: 'm1' },
+        },
+        {
+          session: 'missing-hand-claude-direct',
+          turn: {
+            claude_orchestration: 'direct',
+            hand: 'slot',
+            model: 'claude-haiku-5-5',
+            prompt: 'prove theorem',
+            provider: 'claude',
+            request_id: 'm1',
+          },
+        },
+        {
+          session: 'missing-hand-codex',
+          turn: {
+            codex_orchestration: 'code_mode',
+            hand: 'slot',
+            model: 'gpt-6.1-sol',
+            prompt: 'prove theorem',
+            provider: 'codex',
+            request_id: 'm1',
+          },
+        },
+      ]
+      for (const entry of missingCases) {
+        const queued = await submitRaw(entry.session, entry.turn)
+        Assert.equal(queued.status, 202, `${entry.session}: ${queued.body}`)
+        const report = await pollTurn(entry.session, 'm1')
+        Assert.equal(report.status, 'failed', `${entry.session}: ${JSON.stringify(report)}`)
+        Assert.match(String(report.error ?? ''), /hand `slot` selected for this session is not connected/i)
+        const reqs = (await (
+          await fetch(`${worker.base}/test/requests?session=${entry.session}`, { headers: authHeaders })
+        ).json()) as { requests: { tools: string[] }[] }
+        Assert.equal(
+          reqs.requests.length,
+          0,
+          `${entry.session}: must fire 0 model calls when pinned hand is missing, got ${JSON.stringify(reqs)}`,
+        )
+      }
+
+      // 3. Slow attach + disconnect/reconnect for pi always exposes read, bash, edit, write cleanly.
+      const session = 'pi-slow-attach-and-reconnect'
+      const mintRes = await fetch(`${worker.base}/sessions/${session}/hands`, {
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(mintRes.status, 200)
+      const { token: handToken } = (await mintRes.json()) as { token: string }
+
+      let firstWs: WebSocket | undefined
+      const attachLater = new Promise<void>((resolve, reject) => {
+        setTimeout(() => {
+          connectPiHand(session, handToken, 'rt-pi-1')
+            .then((ws) => {
+              firstWs = ws
+              resolve()
+            })
+            .catch(reject)
+        }, 250)
+      })
+      const queued1 = await submitRaw(
+        session,
+        { hand: 'slot', model: 'gpt-6.1-sol', prompt: 'USE_HAND_TOOL first', provider: 'pi', request_id: 'p1' },
+      )
+      await attachLater
+      Assert.equal(queued1.status, 202, queued1.body)
+      const report1 = await pollTurn(session, 'p1')
+      Assert.equal(report1.status, 'completed', JSON.stringify(report1))
+      const reqs1 = (await (
+        await fetch(`${worker.base}/test/requests?session=${session}`, { headers: authHeaders })
+      ).json()) as { requests: { tools: string[] }[] }
+      Assert.ok(reqs1.requests.length >= 1)
+      Assert.deepEqual([...reqs1.requests[0]!.tools].sort(), ['bash', 'edit', 'read', 'write'])
+
+      // Reconnect hand and verify second turn also exposes read/bash/edit/write.
+      firstWs?.close()
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      const secondWs = await connectPiHand(session, handToken, 'rt-pi-2')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      try {
+        const queued2 = await submitRaw(
+          session,
+          { hand: 'slot', model: 'gpt-6.1-sol', prompt: 'USE_HAND_TOOL second', provider: 'pi', request_id: 'p2' },
+        )
+        Assert.equal(queued2.status, 202, queued2.body)
+        const report2 = await pollTurn(session, 'p2')
+        Assert.equal(report2.status, 'completed', JSON.stringify(report2))
+        const reqs2 = (await (
+          await fetch(`${worker.base}/test/requests?session=${session}`, { headers: authHeaders })
+        ).json()) as { requests: { tools: string[] }[] }
+        Assert.ok(reqs2.requests.length > reqs1.requests.length)
+        const latest = reqs2.requests[reqs2.requests.length - 1]!
+        Assert.deepEqual([...latest.tools].sort(), ['bash', 'edit', 'read', 'write'])
+      } finally {
+        secondWs.close()
+      }
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(handDir, { force: true, recursive: true })
+    }
+  })
 })
 describe('Cloudflare WorkerRunner steer into a running turn', () => {
   let dir: string

@@ -2419,6 +2419,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     input: Record<string, unknown>
     key: string
     scope: string
+    skipHandWait?: boolean | undefined
     stub: AgentSessionStub
   }): Promise<{
     busy?: boolean
@@ -2453,6 +2454,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     input: Record<string, unknown>
     key: string
     scope: string
+    skipHandWait?: boolean | undefined
     stub: AgentSessionStub
   }): Promise<{
     busy?: boolean
@@ -2479,6 +2481,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ) {
       const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
       if (boundError) return { error: boundError }
+      if (
+        descriptor.hand !== undefined &&
+        !existing.attachedHands.some((entry) => entry.hand === descriptor.hand)
+      ) {
+        // Do not reuse a handless warm session when a named hand is required.
+      } else {
       const held = stub
         .leaseHeld({ epoch: existing.epoch, scope })
         .catch(() => ({ attached_hands: [], held: false }))
@@ -2547,6 +2555,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         existing.ref.descriptor = descriptor
         existing.lastUsedAt = Date.now()
         return { session: existing }
+      }
       }
     }
 
@@ -2623,7 +2632,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
     const initialHandVersion = begun.sideband?.hand_version ?? 0
     const attached =
-      selected === undefined
+      selected === undefined || acquireOptions.skipHandWait
         ? { hands: begun.attached_hands ?? [], version: initialHandVersion }
         : await attachedWith(
             stub,
@@ -2631,7 +2640,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             selected,
             begun.attached_hands ?? [],
             initialHandVersion,
-            remoteTimeoutMs,
+            app.remoteTimeoutMs ?? remoteTimeoutMs,
             {
               epoch: begun.epoch,
               heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
@@ -4020,6 +4029,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       input,
       key,
       scope,
+      skipHandWait: true,
       stub,
     })
     if (acquired.busy) return new Response(null, { status: 204 })
@@ -4053,7 +4063,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await warmed.body?.cancel()
       return new Response(null, { status: warmed.ok ? 204 : warmed.status })
     } finally {
-      if (keepsCrossRequestIo(session)) await evict(key, session)
+      const requiredHand = typeof input.hand === 'string' ? input.hand : session.ref.descriptor.hand
+      const missingRequiredHand =
+        requiredHand !== undefined &&
+        !session.attachedHands.some((entry) => entry.hand === requiredHand)
+      if (keepsCrossRequestIo(session) || missingRequiredHand) await evict(key, session)
     }
   }
 

@@ -1598,14 +1598,23 @@ async fn setup_executors(
     }
     let mut hands = HashMap::new();
     for attached in attached_hands {
-        let Ok(host) = remote::host(Some(attached.connection.clone()), scope).await else {
-            continue;
+        let host = match remote::host(Some(attached.connection.clone()), scope).await {
+            Ok(host) => host,
+            Err(error) => {
+                if prompt_hand == Some(attached.hand.as_str()) {
+                    return Err(Opening::Failed(format!(
+                        "hand `{}` selected for this session is not connected: {error}",
+                        attached.hand
+                    )));
+                }
+                continue;
+            }
         };
         let host: Arc<dyn CodeModeHost> = Arc::new(host.with_tool_selection(hand_tools.clone()));
         executors.insert(attached.hand.as_str(), Arc::clone(&host));
         hands.insert(attached.connection, (attached.hand, host));
     }
-    if !hands.is_empty() {
+    if !hands.is_empty() || prompt_hand.is_some() {
         executors.select_prompt_hand(session_id, prompt_hand);
     }
     Ok(hands)

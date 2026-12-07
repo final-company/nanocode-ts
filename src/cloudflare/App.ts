@@ -2963,6 +2963,7 @@ export declare namespace create {
     plans?: Plans.Options<E>
     recordSession?(account: string, name: string, env: E): Promise<boolean> | boolean
     remoteSubagents?: boolean
+    remoteTimeoutMs?: number
     retainedTurns?: number
     selfPathPrefix?: string
     subagentBudgets?: boolean

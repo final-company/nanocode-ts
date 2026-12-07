@@ -28,6 +28,7 @@ const recordedRequests = new Map<
     output_config?: unknown
     reasoning?: unknown
     subscription: boolean
+    tools: string[]
   }[]
 >()
 const recordedAborts = new Map<string, number>()
@@ -200,12 +201,14 @@ async function fakeModel(
     tools?: { name?: string }[]
   }
   const list = recordedRequests.get(sessionName) ?? []
+  const toolNames = (body.tools ?? []).map((tool) => tool.name ?? '').filter(Boolean)
   if (Array.isArray(body.input)) {
     list.push({
       messages: body.input,
       model: body.model,
       reasoning: body.reasoning,
       subscription: dispatch.subscription === true,
+      tools: toolNames,
     })
     recordedRequests.set(sessionName, list)
     return responsesReply(body.model, body.input, body.tools)
@@ -216,6 +219,7 @@ async function fakeModel(
     model: body.model,
     output_config: body.output_config,
     subscription: dispatch.subscription === true,
+    tools: toolNames,
   })
   recordedRequests.set(sessionName, list)
 
