@@ -2582,7 +2582,7 @@ export function compose<E extends Env>(
           async (cursor) =>
             this.eventHub.recent(cursor) ?? { events: [], has_more: false, next_cursor: cursor },
           undefined,
-          { live },
+          { live, signal: request.signal },
         )
         if (!response.body) {
           this.sseWatchers = Math.max(0, this.sseWatchers - 1)
@@ -2590,7 +2590,7 @@ export function compose<E extends Env>(
         }
         const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
         void response.body
-          .pipeTo(writable)
+          .pipeTo(writable, { signal: request.signal })
           .catch(() => undefined)
           .finally(() => {
             this.sseWatchers = Math.max(0, this.sseWatchers - 1)
@@ -3050,7 +3050,9 @@ export function compose<E extends Env>(
             headers.set('x-nanocode-descriptor', headerJson(descriptor))
             const target = new URL(request.url)
             target.pathname = '/internal/events'
-            return await stub.fetch(new Request(target, { headers, method: 'GET' }))
+            return await stub.fetch(
+              new Request(target, { headers, method: 'GET', signal: request.signal }),
+            )
           }
           return await runner.handleEvents(request, env, params)
         }

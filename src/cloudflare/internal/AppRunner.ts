@@ -2110,7 +2110,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         }
         const pending = await runtime.pending(scope)
         const next = pending[0]
-        if (!next) break
+        if (!next) {
+          if (await runtime.settle()) break
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          continue
+        }
         const activeId = next.report.request_id
         driveEntry.requestId = activeId
         ref.current = activeId
@@ -2187,6 +2191,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
           const settled = await runtime.settle()
           if (settled && (await runtime.pending(scope)).length === 0) break
+          if (!settled && (await runtime.pending(scope)).length === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            continue
+          }
         }
         if (driven.waiting) await new Promise((resolve) => setTimeout(resolve, 10))
       }

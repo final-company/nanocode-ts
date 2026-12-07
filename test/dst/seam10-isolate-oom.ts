@@ -817,6 +817,52 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     assert.equal(((await yield2Poll.json()) as { status: string }).status, 'completed')
     ops += 2
 
+    // -------------------------------------------------------------------------
+    // INVARIANT G: Live GET /sessions/:id/events?live=1 propagates request.signal
+    // abort through Worker -> DO /internal/events -> EventHub.stream() cleanly
+    // so SSE watchers never leak into exceededWallTime
+    // -------------------------------------------------------------------------
+    const sseController = new AbortController()
+    const sseRes = await appPrimary.fetch(
+      new Request('https://test.local/sessions/' + sessionA + '/events?live=1', {
+        headers: { accept: 'text/event-stream' },
+        method: 'GET',
+        signal: sseController.signal,
+      }),
+      envPrimary,
+    )
+    assert.equal(sseRes.status, 200)
+    assert.ok(sseRes.body, 'expected SSE response body')
+    const sseReader = sseRes.body.getReader()
+    const sseDo = doMap.get(JSON.stringify(['acct-oom', sessionA]))?.instance as
+      | { sseWatchers?: number }
+      | undefined
+    assert.equal(sseDo?.sseWatchers, 1, 'expected 1 active SSE watcher before abort')
+    const startedAbort = Date.now()
+    sseController.abort()
+    try {
+      for (;;) {
+        const { done } = await sseReader.read()
+        if (done) break
+      }
+    } catch {
+      // Expected abort error on reader
+    } finally {
+      sseReader.releaseLock()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const elapsedAbort = Date.now() - startedAbort
+    assert.ok(
+      elapsedAbort < 1_000,
+      'aborted SSE stream must close immediately (took ' + elapsedAbort + 'ms)',
+    )
+    assert.equal(
+      sseDo?.sseWatchers,
+      0,
+      'aborted SSE stream must decrement DO sseWatchers back to 0 immediately',
+    )
+    ops++
+
     // Global safety assertions
     assert.equal(runtimeRegistry.doubleDisposes, 0, 'double dispose detected')
     assert.equal(runtimeRegistry.useAfterDisposes, 0, 'use after dispose detected')

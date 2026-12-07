@@ -323,7 +323,12 @@ export function create(retained: () => number, retainedBytes: () => number) {
       interval: number,
       read: (after: number) => Promise<Contracts.LogPage>,
       finished?: (event: Event) => boolean,
-      options: { consumed?: () => void; requestId?: string; live?: boolean } = {},
+      options: {
+        consumed?: () => void
+        requestId?: string
+        live?: boolean
+        signal?: AbortSignal | undefined
+      } = {},
     ): Response {
       let consumed = options.consumed
       const consume = () => {
@@ -337,15 +342,36 @@ export function create(retained: () => number, retainedBytes: () => number) {
       let closed = false
       let complete = false
       let release: (() => void) | undefined
+      let activeController: ReadableStreamDefaultController<Uint8Array> | undefined
+      const closeStream = () => {
+        if (closed) return
+        closed = true
+        consume()
+        options.signal?.removeEventListener('abort', onAbort)
+        release?.()
+        release = undefined
+        try {
+          activeController?.close()
+        } catch {}
+        activeController = undefined
+      }
+      const onAbort = () => closeStream()
+      if (options.signal) {
+        if (options.signal.aborted) closed = true
+        else options.signal.addEventListener('abort', onAbort, { once: true })
+      }
       const encoder = new TextEncoder()
       const body = new ReadableStream<Uint8Array>({
         pull: async (controller) => {
+          activeController = controller
           if (pulled) consume()
           pulled = true
           try {
-            if (complete) {
+            if (closed || complete) {
+              options.signal?.removeEventListener('abort', onAbort)
               controller.close()
               closed = true
+              activeController = undefined
               return
             }
             while (!closed) {
@@ -421,10 +447,7 @@ export function create(retained: () => number, retainedBytes: () => number) {
           }
         },
         cancel: () => {
-          consume()
-          closed = true
-          release?.()
-          release = undefined
+          closeStream()
         },
       })
       return new Response(body, {

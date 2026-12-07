@@ -195,15 +195,15 @@ describe('IsolateMemory', () => {
           evict: async () => {},
           hasWorkspace: false,
           lastUsedAt: () => Date.now(),
-          memoryBytes: () => 7.5 * MiB,
+          memoryBytes: () => 7 * MiB,
         }),
       )
     }
     try {
-      // 12 * (7.5 + 1.5) = 108 MiB padded > 88 MiB budget and equal to readCeiling,
-      // while actual raw WASM is 12 * 7.5 = 90 MiB -> readOnly MUST still succeed!
-      Assert.equal(IsolateMemory.totalBytes(), 108 * MiB)
-      Assert.equal(IsolateMemory.rawWasmBytes(), 90 * MiB)
+      // 12 * (7 + 1.5) = 102 MiB padded > 80 MiB budget and near 104 MiB readCeiling,
+      // while actual raw WASM is 12 * 7 = 84 MiB -> 4 concurrent readOnly MUST still succeed!
+      Assert.equal(IsolateMemory.totalBytes(), 102 * MiB)
+      Assert.equal(IsolateMemory.rawWasmBytes(), 84 * MiB)
       const reads = await Promise.all(
         Array.from({ length: 4 }, () =>
           IsolateMemory.admit({ hasWorkspace: false, readOnly: true, waitMs: 0 }),
@@ -211,7 +211,7 @@ describe('IsolateMemory', () => {
       )
       try {
         Assert.equal(IsolateMemory.readOnlyCount(), 4)
-        Assert.equal(IsolateMemory.rawWasmBytes(), 106 * MiB)
+        Assert.equal(IsolateMemory.rawWasmBytes(), 100 * MiB)
       } finally {
         for (const r of reads) r.release()
       }
@@ -221,18 +221,18 @@ describe('IsolateMemory', () => {
     Assert.equal(IsolateMemory.totalBytes(), 0)
   })
 
-  it('leaves bin-packing headroom for concurrent workspace sessions alongside 12 bare-metal drives', async () => {
+  it('leaves bin-packing headroom for concurrent workspace sessions alongside 10 bare-metal drives', async () => {
     const bare = await Promise.all(
-      Array.from({ length: 12 }, () => IsolateMemory.admit({ hasWorkspace: false, waitMs: 0 })),
+      Array.from({ length: 10 }, () => IsolateMemory.admit({ hasWorkspace: false, waitMs: 0 })),
     )
     const ws: IsolateMemory.Reservation[] = []
     try {
-      // 12 bare-metal = 66 MiB (4 slots & 22 MiB remain in default 88 MiB / 16 slot budget)
-      Assert.equal(IsolateMemory.totalBytes(), 66 * MiB)
+      // 10 bare-metal = 55 MiB (2 slots & 25 MiB remain in default 80 MiB / 12 slot budget)
+      Assert.equal(IsolateMemory.totalBytes(), 55 * MiB)
       ws.push(await IsolateMemory.admit({ hasWorkspace: true, waitMs: 0 }))
       ws.push(await IsolateMemory.admit({ hasWorkspace: true, waitMs: 0 }))
-      Assert.equal(IsolateMemory.activeCount(), 14)
-      Assert.equal(IsolateMemory.totalBytes(), 85 * MiB)
+      Assert.equal(IsolateMemory.activeCount(), 12)
+      Assert.equal(IsolateMemory.totalBytes(), 74 * MiB)
       await Assert.rejects(
         () => IsolateMemory.admit({ hasWorkspace: true, waitMs: 0 }),
         IsolateMemory.CapacityError,
