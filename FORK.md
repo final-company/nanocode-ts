@@ -36,7 +36,9 @@ sessions pass `code_mode: false`, so `final` now follows upstream. The old branc
   them in `../nanocodex` with `git apply ../nanocode-ts/patches/nanocode/*.patch`.
 - `scripts/wasm.mjs` publishes and downloads WASM builds from this repository, and
   `.github/workflows/release.yml` runs `scripts/release.mjs` on every push to `final` (upstream
-  releases by hand).
+  releases by hand). Its WASM size check compares with the fork's latest release built against
+  the same SDK revision, or else upstream's, so a rebase onto a newer SDK measures only the fork's
+  own growth.
 
 Apart from `patches/nanocode/`, the Rust SDK is not patched: the bridge only uses its public
 `ToolRecovery` hook and the `tool_recovery` tool-set builder. If an upstream SDK change removes

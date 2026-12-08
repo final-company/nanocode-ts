@@ -14,6 +14,8 @@ import { join } from 'node:path'
 import { fingerprint, outputs, repository, root, tag } from './wasm.mjs'
 
 const growthLimit = 1.1
+// The repository this fork follows (FORK.md).
+const upstream = 'nanocodexyz/nanocode-ts'
 
 const run = (command) => {
   const result = spawnSync(command[0], command.slice(1), { cwd: root, stdio: 'inherit' })
@@ -75,30 +77,45 @@ try {
   if (!published) run(['node', 'scripts/build.mjs'])
   run(['npm', 'run', 'prepare'])
 
-  const previous = read([
-    'gh',
-    'release',
-    'view',
-    '--repo',
-    repository,
-    '--json',
-    'tagName',
-    '--jq',
-    '.tagName',
-  ])
-  if (!previous) {
-    console.error('no latest release of ' + repository + ' to compare WASM sizes with')
+  // The fork compares with its latest release built against the same SDK, or else upstream's:
+  // after a rebase onto a newer SDK, the fork's latest release measures upstream's growth too.
+  const against = 'against SDK ' + sdk + ' '
+  const sameSdk = (repo) =>
+    read([
+      'gh',
+      'api',
+      'repos/' + repo + '/releases?per_page=100',
+      '--jq',
+      '[.[] | select(.tag_name | startswith("build-")) | select((.body // "") | contains("' +
+        against +
+        '"))][0].tag_name // ""',
+    ])
+  const baseline =
+    [repository, upstream]
+      .map((repo) => ({ repo, tag: sameSdk(repo) }))
+      .find((candidate) => candidate.tag !== '') ?? null
+  if (baseline == null) {
+    console.error(
+      'no release of ' +
+        repository +
+        ' or ' +
+        upstream +
+        ' built ' +
+        against +
+        'to compare WASM sizes with',
+    )
     process.exit(1)
   }
-  const before = join(scratch, previous)
+  const previous = baseline.repo + ' ' + baseline.tag
+  const before = join(scratch, baseline.tag)
   mkdirSync(before)
   run([
     'gh',
     'release',
     'download',
-    previous,
+    baseline.tag,
     '--repo',
-    repository,
+    baseline.repo,
     '--pattern',
     '*.tgz',
     '--dir',
