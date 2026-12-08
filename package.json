@@ -156,5 +156,9 @@
     "durable-harness": "0.0.1-beta.6",
     "typescript": "6.0.2",
     "vite-plus": "0.2.4"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "tinypool": "^2.2.0"
   }
 }
