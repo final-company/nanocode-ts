@@ -40,10 +40,30 @@ const print = fingerprint()
 const sdk = JSON.parse(readFileSync(join(root, 'sdk-revision.json'), 'utf8')).revision
 const nanocode = join(root, '..', 'nanocodex')
 const held = read(['git', '-C', nanocode, 'rev-parse', 'HEAD'])
-if (held !== sdk || spawnSync('git', ['-C', nanocode, 'diff', '--quiet', 'HEAD']).status !== 0) {
-  console.error('../nanocodex must be a clean checkout of the pinned ' + sdk + ', not ' + held)
+// The fork builds the pinned SDK with patches/nanocode applied (FORK.md): take them off to
+// check that the checkout is otherwise clean, then put them back.
+const patches = readdirSync(join(root, 'patches', 'nanocode'))
+  .filter((name) => name.endsWith('.patch'))
+  .sort()
+  .map((name) => join(root, 'patches', 'nanocode', name))
+const unpatched =
+  held === sdk &&
+  patches
+    .toReversed()
+    .every(
+      (patch) =>
+        spawnSync('git', ['-C', nanocode, 'apply', '-R', patch], { stdio: 'inherit' }).status === 0,
+    )
+if (!unpatched || spawnSync('git', ['-C', nanocode, 'diff', '--quiet', 'HEAD']).status !== 0) {
+  console.error(
+    '../nanocodex must be a clean checkout of the pinned ' +
+      sdk +
+      ' with patches/nanocode applied, not ' +
+      held,
+  )
   process.exit(1)
 }
+for (const patch of patches) run(['git', '-C', nanocode, 'apply', patch])
 const scratch = mkdtempSync(join(tmpdir(), 'nanocode-ts-'))
 
 try {
