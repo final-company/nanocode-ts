@@ -14,13 +14,24 @@ describe('IsolateMemory', () => {
     const budget = 80 * MiB
     const maxActive = 2
 
-    const r1 = await IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive, waitMs: 0 })
-    const r2 = await IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive, waitMs: 0 })
+    const r1 = await IsolateMemory.admit({
+      budgetBytes: budget,
+      hasWorkspace: false,
+      maxActive,
+      waitMs: 0,
+    })
+    const r2 = await IsolateMemory.admit({
+      budgetBytes: budget,
+      hasWorkspace: false,
+      maxActive,
+      waitMs: 0,
+    })
 
     try {
       Assert.equal(IsolateMemory.activeCount(), 2)
       await Assert.rejects(
-        () => IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive, waitMs: 0 }),
+        () =>
+          IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive, waitMs: 0 }),
         IsolateMemory.CapacityError,
       )
     } finally {
@@ -100,10 +111,16 @@ describe('IsolateMemory', () => {
     const perWs = runtimeFloorBytes + runtimeJsOverheadBytes + workspaceShellOverheadBytes
     Assert.equal(perWs, 9.5 * MiB)
 
-    const r1 = await IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: true, maxActive: 3, waitMs: 0 })
+    const r1 = await IsolateMemory.admit({
+      budgetBytes: budget,
+      hasWorkspace: true,
+      maxActive: 3,
+      waitMs: 0,
+    })
     try {
       await Assert.rejects(
-        () => IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: true, maxActive: 3, waitMs: 0 }),
+        () =>
+          IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: true, maxActive: 3, waitMs: 0 }),
         IsolateMemory.CapacityError,
       )
       const r2 = await IsolateMemory.admit({
@@ -134,7 +151,13 @@ describe('IsolateMemory', () => {
       Assert.equal(IsolateMemory.activeCount(), 12)
       // 13th drive MUST be refused cleanly before WASM open
       await Assert.rejects(
-        () => IsolateMemory.admit({ budgetBytes: budget, hasWorkspace: false, maxActive: 12, waitMs: 0 }),
+        () =>
+          IsolateMemory.admit({
+            budgetBytes: budget,
+            hasWorkspace: false,
+            maxActive: 12,
+            waitMs: 0,
+          }),
         IsolateMemory.CapacityError,
       )
 

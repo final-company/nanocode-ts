@@ -430,15 +430,13 @@ export function Chat(props: Chat.Props) {
       items: (query) => {
         const words = query.toLowerCase().split(/\s+/).filter(Boolean)
         const listed = threads.conversations
-          .map(
-            (item): Pickers.Item => ({
-              kind: 'choice',
-              label: item.title || 'New conversation',
-              detail: ago(item.updated),
-              current: item.id === threads.current,
-              value: item.id,
-            }),
-          )
+          .map((item): Pickers.Item => ({
+            kind: 'choice',
+            label: item.title || 'New conversation',
+            detail: ago(item.updated),
+            current: item.id === threads.current,
+            value: item.id,
+          }))
           .filter((item) => words.every((word) => item.label.toLowerCase().includes(word)))
         return [
           { kind: 'choice', label: '+ New conversation', detail: 'start fresh', value: '' },

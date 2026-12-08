@@ -201,7 +201,11 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       }
       assert.equal(bodyDone.status, 'completed')
       assert.equal(bodyDone.request_id, reqA)
-      assert.equal(runtimeRegistry.readOnlyOpens, 0, 'settled completed poll must not open read-only WASM')
+      assert.equal(
+        runtimeRegistry.readOnlyOpens,
+        0,
+        'settled completed poll must not open read-only WASM',
+      )
       ops++
     }
 
@@ -508,9 +512,11 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       envPrimary,
     )
     assert.equal(wsRes.status, 101)
-    const clientWs = (wsRes as unknown as {
-      webSocket: { accept(): void; close(): void; peer?: unknown; send(msg: string): void }
-    }).webSocket
+    const clientWs = (
+      wsRes as unknown as {
+        webSocket: { accept(): void; close(): void; peer?: unknown; send(msg: string): void }
+      }
+    ).webSocket
     clientWs.accept()
     const readyFrame = JSON.stringify({
       capabilities: [],
@@ -616,8 +622,18 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     // Hold capacity while submitting so seedAbortRes takes the zero-WASM pending_turns queue path
     // (no background drive), ensuring DO alarm() exercises the real POST /recover SSE slice!
     const holdForSeed = await Promise.all([
-      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
-      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
+      IsolateMemory.admit({
+        budgetBytes: isolateBudget,
+        hasWorkspace: false,
+        maxActive,
+        waitMs: 0,
+      }),
+      IsolateMemory.admit({
+        budgetBytes: isolateBudget,
+        hasWorkspace: false,
+        maxActive,
+        waitMs: 0,
+      }),
     ])
     const ctxAbortSeed = createExecutionContext(true)
     const seedAbortRes = await appShortCap.fetch(
@@ -775,8 +791,18 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     // Pre-queue reqYield1 on DO without running background work, then submit reqYield2 with
     // backgroundSliceMs=15 and a 25ms drive step so slice.yielded triggers between the two turns!
     const holdForYield = await Promise.all([
-      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
-      IsolateMemory.admit({ budgetBytes: isolateBudget, hasWorkspace: false, maxActive, waitMs: 0 }),
+      IsolateMemory.admit({
+        budgetBytes: isolateBudget,
+        hasWorkspace: false,
+        maxActive,
+        waitMs: 0,
+      }),
+      IsolateMemory.admit({
+        budgetBytes: isolateBudget,
+        hasWorkspace: false,
+        maxActive,
+        waitMs: 0,
+      }),
     ])
     const ctxYieldPre = createExecutionContext(true)
     await appShortCap.fetch(
@@ -1140,7 +1166,9 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       'zombie-acquire-' + seed,
       'bg-hardcap-' + seed,
     ]) {
-      await appPrimary.deleteSession(envPrimary, { account: 'acct-oom', name: s }).catch(() => undefined)
+      await appPrimary
+        .deleteSession(envPrimary, { account: 'acct-oom', name: s })
+        .catch(() => undefined)
     }
   }
 }

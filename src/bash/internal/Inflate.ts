@@ -115,7 +115,7 @@ export function inflate(input: Uint8Array, offset: number, size: number): inflat
     throw new InflateError('the deflate stream holds an invalid code')
   }
 
-  for (let last = 0; !last; ) {
+  for (let last = 0; !last;) {
     while (held < 3) {
       if (position >= end) throw short()
       buffer |= input[position++]! << held
@@ -167,7 +167,7 @@ export function inflate(input: Uint8Array, offset: number, size: number): inflat
       for (let index = 0; index < codeCount; index++) codeLengths[order[index]!] = bits(3)
       const codes = huffman(codeLengths)
       const lengths = new Uint8Array(literalCount + distanceCount)
-      for (let index = 0; index < lengths.length; ) {
+      for (let index = 0; index < lengths.length;) {
         while (held < fastBits && position < end) {
           buffer |= input[position++]! << held
           held += 8

@@ -2241,7 +2241,7 @@ describe('Cloudflare WorkerRunner steer into a running turn', () => {
       false,
     )
     Assert.equal(queued.status, 202, queued.body)
-    for (const deadline = Date.now() + 10_000; ; ) {
+    for (const deadline = Date.now() + 10_000; ;) {
       const requests = (await (
         await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
       ).json()) as { requests: unknown[] }
@@ -2299,7 +2299,7 @@ describe('Cloudflare WorkerRunner steer into a running turn', () => {
       false,
     )
     Assert.equal(queued.status, 202, queued.body)
-    for (const deadline = Date.now() + 10_000; (await requests()).length === 0; ) {
+    for (const deadline = Date.now() + 10_000; (await requests()).length === 0;) {
       Assert.ok(Date.now() < deadline, 'the turn never reached the model')
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
@@ -2315,7 +2315,7 @@ describe('Cloudflare WorkerRunner steer into a running turn', () => {
     // second; the kill lands in that model call, before the turn finishes and acks the steer.
     const carried = (body: { messages: unknown[] }) =>
       JSON.stringify(body.messages).includes('"text":"recorded steer one"')
-    for (const deadline = Date.now() + 10_000; !(await requests()).some(carried); ) {
+    for (const deadline = Date.now() + 10_000; !(await requests()).some(carried);) {
       Assert.ok(Date.now() < deadline, 'no model request carried the steer')
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
@@ -2327,7 +2327,7 @@ describe('Cloudflare WorkerRunner steer into a running turn', () => {
       writeCapnp(dir, await bundleWorker(dir), { MODEL_DELAY_FIXED_MS: '0', SUBSCRIBED: '0' }),
     )
     // Reading the killed turn wakes the session, which retries it.
-    for (const deadline = Date.now() + 30_000; ; ) {
+    for (const deadline = Date.now() + 30_000; ;) {
       const read = await fetch(running.base + '/sessions/' + session + '/turns/sr1', {
         headers: authHeaders,
       })
@@ -2356,7 +2356,7 @@ describe('Cloudflare WorkerRunner steer into a running turn', () => {
   test('A turn queued behind a running turn survives a kill after the running turn writes', async () => {
     const session = 'admit-kill'
     const requested = async (count: number) => {
-      for (const deadline = Date.now() + 15_000; ; ) {
+      for (const deadline = Date.now() + 15_000; ;) {
         const requests = (await (
           await fetch(running!.base + '/test/requests?session=' + session, {
             headers: authHeaders,
@@ -2466,7 +2466,7 @@ describe('Cloudflare WorkerRunner remote children', () => {
   }
 
   const until = async (what: string, ready: () => boolean, ms: number) => {
-    for (const deadline = Date.now() + ms; !ready(); ) {
+    for (const deadline = Date.now() + ms; !ready();) {
       Assert.ok(Date.now() < deadline, what)
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
@@ -2479,7 +2479,7 @@ describe('Cloudflare WorkerRunner remote children', () => {
     log.filter((entry) => entry.kind === 'tool' && (entry.input as { key?: string }).key === key)
 
   const completed = async (session: string, requestId: string) => {
-    for (const deadline = Date.now() + 10_000; ; ) {
+    for (const deadline = Date.now() + 10_000; ;) {
       const turn = (await (
         await fetch(running!.base + '/sessions/' + session + '/turns/' + requestId, {
           headers: authHeaders,

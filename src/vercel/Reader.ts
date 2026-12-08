@@ -84,7 +84,7 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
       if (!view || view.report.status !== 'completed' || view.report.ok !== undefined) return view
 
       let message: string | undefined
-      for (let after = 0; ; ) {
+      for (let after = 0; ;) {
         const chunk = await runtime.page(Harness.scope, after, 1000, request_id)
         for (const entry of chunk.events) {
           const inner = (

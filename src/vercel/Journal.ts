@@ -772,7 +772,7 @@ function carryDigest(body: Uint8Array): string {
 
 async function fetchCarried(world: DriveContext['world'], entry: Carried): Promise<Uint8Array> {
   const name = carryStream(entry.run)
-  for (let cursor: string | undefined; ; ) {
+  for (let cursor: string | undefined; ;) {
     const page = await world.streams.getChunks(entry.run, name, cursor ? { cursor } : {})
     for (const chunk of page.data)
       if (chunk.data.byteLength === entry.bytes && carryDigest(chunk.data) === entry.digest)

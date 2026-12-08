@@ -59,7 +59,7 @@ async function eachLine(
     carry = text.slice(cut + 1)
     if (cut < 0) return
     let out = ''
-    for (let start = 0; start <= cut; ) {
+    for (let start = 0; start <= cut;) {
       const end = text.indexOf('\n', start)
       out += visit(text.slice(start, end)) + '\n'
       start = end + 1
@@ -225,7 +225,7 @@ async function headTail(ctx: CommandContext, tail: boolean): Promise<number> {
     header(operand)
     const n = count(byteSpec ?? lineSpec, 10)
     if (!tail && byteSpec !== undefined && !byteSpec.startsWith('-')) {
-      for (let remaining = n; remaining > 0; ) {
+      for (let remaining = n; remaining > 0;) {
         const want = Math.min(remaining, 1 << 20)
         const text = await ctx.stdin.readChars(want)
         const bytes = encode(text)
@@ -1466,7 +1466,7 @@ async function compactSort(
   if (integral) {
     packed.sort()
     if (!order.stable && !order.unique) {
-      for (let lo = 0; lo < n; ) {
+      for (let lo = 0; lo < n;) {
         let hi = lo + 1
         while (hi < n && words[2 * hi + 1] === words[2 * lo + 1]) hi++
         if (hi - lo > 1) {

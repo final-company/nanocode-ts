@@ -309,7 +309,7 @@ describe('Cloudflare session objects in their own script', () => {
         false,
       )
       Assert.equal(queued.status, 202, await queued.text())
-      for (const deadline = Date.now() + 10_000; (await requests(worker.base)) === 0; ) {
+      for (const deadline = Date.now() + 10_000; (await requests(worker.base)) === 0;) {
         Assert.ok(Date.now() < deadline, 'the turn never reached the model')
         await new Promise((resolve) => setTimeout(resolve, 25))
       }

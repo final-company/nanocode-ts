@@ -199,21 +199,19 @@ async function cycle() {
         ? Array.from({ length: turns }, (_, index) => ({ ...sample, turn: index + 1 }))
         : [sample],
     )
-    .map(
-      (sample): Row => ({
-        at: started,
-        cycle: id,
-        error: sample.error,
-        lane: sample.lane,
-        model: kind(sample.lane).model,
-        name: kind(sample.lane).name,
-        pair: kind(sample.lane).pair,
-        ready: sample.ready,
-        source: 'native',
-        ttft: sample.e2e,
-        turn: sample.turn,
-      }),
-    )
+    .map((sample): Row => ({
+      at: started,
+      cycle: id,
+      error: sample.error,
+      lane: sample.lane,
+      model: kind(sample.lane).model,
+      name: kind(sample.lane).name,
+      pair: kind(sample.lane).pair,
+      ready: sample.ready,
+      source: 'native',
+      ttft: sample.e2e,
+      turn: sample.turn,
+    }))
   append(samplesFile, nativeRows)
   const nativeDone = Date.now()
   const workerRows: Row[] = []
