@@ -206,7 +206,7 @@ export async function fetchPack(fetcher: typeof fetch, options: fetchPack.Option
     }
     const band = packet[0]
     if (band === 1) {
-      for (let at = 1; at < packet.length; ) {
+      for (let at = 1; at < packet.length;) {
         const take = Math.min(packet.length - at, current.length - filled)
         current.set(packet.subarray(at, at + take), filled)
         filled += take

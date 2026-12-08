@@ -624,17 +624,15 @@ export function invalidTurn(
     return json({ error: 'codesign must be a boolean' }, 400)
   if (input.deadline !== undefined) {
     const deadline = input.deadline as Record<string, unknown> | null
-    if (
-      !(
-        typeof deadline === 'object' &&
-        deadline !== null &&
-        Number.isSafeInteger(deadline.at_ms) &&
-        Number.isSafeInteger(deadline.limit_ms) &&
-        (deadline.at_ms as number) > 0 &&
-        (deadline.limit_ms as number) > 0 &&
-        Object.keys(deadline).length === 2
-      )
-    )
+    if (!(
+      typeof deadline === 'object' &&
+      deadline !== null &&
+      Number.isSafeInteger(deadline.at_ms) &&
+      Number.isSafeInteger(deadline.limit_ms) &&
+      (deadline.at_ms as number) > 0 &&
+      (deadline.limit_ms as number) > 0 &&
+      Object.keys(deadline).length === 2
+    ))
       return json(
         { error: 'deadline must be { at_ms, limit_ms } with positive whole milliseconds' },
         400,
@@ -690,21 +688,17 @@ export function invalidTurn(
     return json({ error: 'yield_share must be a whole percent from 1 to 100' }, 400)
   if (input.escalate !== undefined) {
     const escalate = input.escalate as Record<string, unknown> | null
-    if (
-      !(
-        typeof escalate === 'object' &&
-        escalate !== null &&
-        typeof escalate.model === 'string' &&
-        escalate.model.length > 0 &&
-        (escalate.context_tokens !== undefined || escalate.tool_errors !== undefined) &&
-        [escalate.context_tokens, escalate.tool_errors].every(
-          (value) => value === undefined || (Number.isSafeInteger(value) && (value as number) > 0),
-        ) &&
-        Object.keys(escalate).every((key) =>
-          ['context_tokens', 'model', 'tool_errors'].includes(key),
-        )
-      )
-    )
+    if (!(
+      typeof escalate === 'object' &&
+      escalate !== null &&
+      typeof escalate.model === 'string' &&
+      escalate.model.length > 0 &&
+      (escalate.context_tokens !== undefined || escalate.tool_errors !== undefined) &&
+      [escalate.context_tokens, escalate.tool_errors].every(
+        (value) => value === undefined || (Number.isSafeInteger(value) && (value as number) > 0),
+      ) &&
+      Object.keys(escalate).every((key) => ['context_tokens', 'model', 'tool_errors'].includes(key))
+    ))
       return json(
         {
           error:
@@ -1338,8 +1332,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }): Promise<void> {
     const { env, epoch, ref, requestId, runtime, scope, sessionId } = persistOptions
     if (!ref.stub.saveTurnReport) return
-    const view =
-      persistOptions.turnView ?? (await runtime.turn(scope, requestId).catch(() => null))
+    const view = persistOptions.turnView ?? (await runtime.turn(scope, requestId).catch(() => null))
     if (!view || unfinishedStatuses.has(view.report.status)) return
     const full = await reported(
       runtime,
@@ -2105,15 +2098,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (evictingStarted) return
       evictingStarted = true
       ref.releaseHands()
-      void settledWithin(runtime.dispose().catch(() => undefined))
-        .finally(() => {
-          const isolateId = runtimeIsolateIds.get(runtime)
-          if (isolateId !== undefined) {
-            runtimeIsolateIds.delete(runtime)
-            IsolateMemory.unregister(isolateId)
-          }
-          driveEntry.evictApplied = true
-        })
+      void settledWithin(runtime.dispose().catch(() => undefined)).finally(() => {
+        const isolateId = runtimeIsolateIds.get(runtime)
+        if (isolateId !== undefined) {
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
+        }
+        driveEntry.evictApplied = true
+      })
     }
     const cancelPoll = setInterval(() => {
       if (driveEntry.evicting) {
@@ -2773,7 +2765,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (active.hasHeartbeat) {
         const remaining =
           driveStaleMs - (Date.now() - Math.max(active.lastHeartbeatAt, active.lastProgressAt))
-        await settledWithin(active.done.catch(() => undefined), Math.max(50, remaining))
+        await settledWithin(
+          active.done.catch(() => undefined),
+          Math.max(50, remaining),
+        )
       } else {
         await active.done.catch(() => undefined)
       }
@@ -2902,14 +2897,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ...(existing ? { reuse_epoch: existing.epoch } : {}),
         scope,
       })
-      if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
+      if (begun.kind === 'busy')
+        return { busy: true, error: json({ error: 'session is busy' }, 409) }
       const pending = begun.pending_turns ?? []
       const hasExplicitInput = Object.keys(input).length > 0
       let effectiveInput: Record<string, unknown> = input
       if (!hasExplicitInput && pending.length > 0) {
         try {
           const parsed = JSON.parse(pending[0]!.input) as unknown
-          if (parsed && typeof parsed === 'object') effectiveInput = parsed as Record<string, unknown>
+          if (parsed && typeof parsed === 'object')
+            effectiveInput = parsed as Record<string, unknown>
         } catch {}
       } else if (
         !hasExplicitInput &&
@@ -2918,354 +2915,355 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ) {
         try {
           const parsed = JSON.parse(begun.metadata.turn_shape) as unknown
-          if (parsed && typeof parsed === 'object') effectiveInput = parsed as Record<string, unknown>
+          if (parsed && typeof parsed === 'object')
+            effectiveInput = parsed as Record<string, unknown>
         } catch {}
       }
 
-    const initialized = Object.keys(begun.metadata).length > 0
-    const identity = JSON.stringify({
-      account_id: descriptor.account_id,
-      session_name: descriptor.session_name,
-    })
-    if (begun.metadata.authority && begun.metadata.authority !== identity)
-      throw new Error('session authority mismatch')
+      const initialized = Object.keys(begun.metadata).length > 0
+      const identity = JSON.stringify({
+        account_id: descriptor.account_id,
+        session_name: descriptor.session_name,
+      })
+      if (begun.metadata.authority && begun.metadata.authority !== identity)
+        throw new Error('session authority mismatch')
 
-    const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor)
-    if (boundError) return { error: boundError }
+      const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor)
+      if (boundError) return { error: boundError }
 
-    shapeTurn(descriptor, effectiveInput)
-    if (
-      descriptor.max_output_tokens === undefined &&
-      begun.metadata.max_output_tokens !== undefined
-    ) {
-      const boundMax = Number(begun.metadata.max_output_tokens)
-      if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
-    }
-    const coldBoundThinking =
-      typeof begun.metadata.thinking === 'string' &&
-      thinkingLevels.includes(begun.metadata.thinking as Contracts.Thinking)
-        ? (begun.metadata.thinking as Contracts.Thinking)
-        : undefined
-    const effectiveThinking =
-      typeof effectiveInput.thinking === 'string' &&
-      thinkingLevels.includes(effectiveInput.thinking as Contracts.Thinking)
-        ? (effectiveInput.thinking as Contracts.Thinking)
-        : undefined
-    descriptor.thinking = effectiveThinking ?? coldBoundThinking
-    descriptor.web_search = effectiveInput.web_search as boolean | undefined
-    descriptor.project_instructions =
-      (effectiveInput.project_instructions as string | undefined) || undefined
-
-    await resolveSubscription(
-      descriptor,
-      descriptor.provider ?? 'claude',
-      descriptor.model,
-      descriptor.payer,
-      env,
-      started,
-    )
-    if (
-      !subscribes &&
-      Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
-    )
-      descriptor.subscription = descriptor.codex_subscription ?? true
-    const subscribed = descriptor.subscription
-    descriptor.subscription = served(
-      descriptor.provider ?? 'claude',
-      descriptor.model,
-      descriptor.subscription,
-      descriptor.payer,
-    )
-    if (descriptor.payer === 'plan' && !descriptor.subscription)
-      return {
-        error: json(
-          {
-            error: subscribed
-              ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
-              : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
-          },
-          403,
-        ),
+      shapeTurn(descriptor, effectiveInput)
+      if (
+        descriptor.max_output_tokens === undefined &&
+        begun.metadata.max_output_tokens !== undefined
+      ) {
+        const boundMax = Number(begun.metadata.max_output_tokens)
+        if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
       }
+      const coldBoundThinking =
+        typeof begun.metadata.thinking === 'string' &&
+        thinkingLevels.includes(begun.metadata.thinking as Contracts.Thinking)
+          ? (begun.metadata.thinking as Contracts.Thinking)
+          : undefined
+      const effectiveThinking =
+        typeof effectiveInput.thinking === 'string' &&
+        thinkingLevels.includes(effectiveInput.thinking as Contracts.Thinking)
+          ? (effectiveInput.thinking as Contracts.Thinking)
+          : undefined
+      descriptor.thinking = effectiveThinking ?? coldBoundThinking
+      descriptor.web_search = effectiveInput.web_search as boolean | undefined
+      descriptor.project_instructions =
+        (effectiveInput.project_instructions as string | undefined) || undefined
 
-    const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
-    const initialHandVersion = begun.sideband?.hand_version ?? 0
-    const attached =
-      selected === undefined || acquireOptions.skipHandWait
-        ? { hands: begun.attached_hands ?? [], version: initialHandVersion }
-        : await attachedWith(
-            stub,
-            scope,
-            selected,
-            begun.attached_hands ?? [],
-            initialHandVersion,
-            app.remoteTimeoutMs ?? remoteTimeoutMs,
+      await resolveSubscription(
+        descriptor,
+        descriptor.provider ?? 'claude',
+        descriptor.model,
+        descriptor.payer,
+        env,
+        started,
+      )
+      if (
+        !subscribes &&
+        Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
+      )
+        descriptor.subscription = descriptor.codex_subscription ?? true
+      const subscribed = descriptor.subscription
+      descriptor.subscription = served(
+        descriptor.provider ?? 'claude',
+        descriptor.model,
+        descriptor.subscription,
+        descriptor.payer,
+      )
+      if (descriptor.payer === 'plan' && !descriptor.subscription)
+        return {
+          error: json(
             {
-              epoch: begun.epoch,
-              heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+              error: subscribed
+                ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
+                : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
             },
-          )
-    const attachedHands = attached.hands
-    const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
-
-    if (
-      existing &&
-      !keepsCrossRequestIo(existing) &&
-      existing.epoch === begun.epoch &&
-      existing.runtime.reusable &&
-      existing.runtime.memoryBytes <= retireBytes &&
-      existing.configKey ===
-        configDigest(
-          descriptor,
-          descriptor.provider ?? 'claude',
-          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
-          attachedHands,
-        )
-    ) {
-      existing.attachedHands = attachedHands
-      existing.ref.abort = new AbortController()
-      existing.ref.attachedHands = attachedHands
-      existing.ref.handVersion = Math.max(existing.ref.handVersion, attached.version)
-      existing.ref.syncedHandVersion = attached.version
-      existing.ref.env = env
-      existing.ref.stub = stub
-      if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
-      if (begun.sideband) applySideband(existing.ref, begun.sideband)
-      let deferredQueued: readonly Lease.PendingTurn[] | undefined
-      if (begun.pending_turns?.length) {
-        if (acquireOptions.deferQueued) {
-          deferredQueued = begun.pending_turns
-        } else {
-          await runQueued({
-            activeKey: key,
-            queued: begun.pending_turns,
-            ref: existing.ref,
-            remoteSql: existing.remoteSql,
-            runtime: existing.runtime,
-            scope,
-            sessionId: existing.sessionId,
-          })
+            403,
+          ),
         }
-      }
-      if (descriptor.thinking !== undefined) {
-        const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
-        if (thinkingError) return { error: thinkingError }
-      }
-      existing.ref.descriptor = descriptor
-      if (begun.has_subagent_events) existing.ref.hasSubagentEvents = true
-      if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
-        existing.metadata.codex_calls = begun.metadata.codex_calls
-      existing.lastUsedAt = Date.now()
-      if (acquireOptions.active) beginUse(key, existing)
-      return { ...(deferredQueued ? { deferredQueued } : {}), session: existing }
-    }
 
-    await evict(key)
-    await evictOldest(retireBytes)
+      const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
+      const initialHandVersion = begun.sideband?.hand_version ?? 0
+      const attached =
+        selected === undefined || acquireOptions.skipHandWait
+          ? { hands: begun.attached_hands ?? [], version: initialHandVersion }
+          : await attachedWith(
+              stub,
+              scope,
+              selected,
+              begun.attached_hands ?? [],
+              initialHandVersion,
+              app.remoteTimeoutMs ?? remoteTimeoutMs,
+              {
+                epoch: begun.epoch,
+                heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+              },
+            )
+      const attachedHands = attached.hands
+      const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
 
-    if (!reservation) {
-      reservation = await IsolateMemory.admit({
-        budgetBytes: isolateBudget,
-        child: acquireOptions.child !== undefined,
-        hasWorkspace: app.workspace !== false,
-        maxActive: maxConcurrentActive,
-        waitMs: acquireOptions.admitWaitMs ?? 50,
-      })
-      ownsReservation = true
-    }
-
-    const serializedShape = (() => {
-      const shape = extractTurnShape(descriptor)
-      return shape === undefined ? '' : JSON.stringify(shape)
-    })()
-    const nextMeta: Record<string, string> = {
-      ...begun.metadata,
-      authority: identity,
-      claude_orchestration: descriptor.claude_orchestration ?? 'code_mode',
-      codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
-      executor: descriptor.executor_id ?? '',
-      model_provider: descriptor.provider ?? 'claude',
-      ...(descriptor.max_output_tokens === undefined
-        ? {}
-        : { max_output_tokens: String(descriptor.max_output_tokens) }),
-      ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
-      ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
-      ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
-      ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
-      ...(serializedShape ? { turn_shape: serializedShape } : {}),
-    }
-
-    const ref: RunnerRef<E> = {
-      abort: new AbortController(),
-      attachedHands,
-      cancelled: new Set(begun.sideband?.cancelled ?? []),
-      child:
-        begun.child === undefined ? undefined : (JSON.parse(begun.child) as SessionOptions.Child),
-      childAlarm: false,
-      childNotices: [...(begun.child_notices ?? [])],
-      childSpecs: new Map(),
-      descriptor,
-      env,
-      epoch: begun.epoch,
-      handCancels: new Set(),
-      handPending: new Set(),
-      handVersion: attached.version,
-      syncedHandVersion: attached.version,
-      hasSubagentEvents: begun.has_subagent_events ?? false,
-      live: () => {},
-      metadata: nextMeta,
-      pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
-      published: () => {},
-      releaseHands: () => {},
-      scope,
-      steerAcks: new Map(),
-      steering: new Set(),
-      stub,
-      takenSteers: new Set(),
-      watched: begun.sideband?.watched ?? false,
-    }
-
-    const remoteSql = RemoteSql.create(() => ref.stub, {
-      epoch: begun.epoch,
-      onSideband: (sideband) => applySideband(ref, sideband),
-      readAhead: begun.read_ahead,
-      valueLimit: begun.value_limit,
-    })
-    ref.remoteSql = remoteSql
-
-    if (!initialized) {
-      remoteSql.commitNext({
-        bind: metadataBindEntries(scope, descriptor),
-        session_id: begun.session_id,
-      })
-    } else {
-      const updated: Record<string, string> = {}
-      if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? ''))
-        updated[`hand:${scope}`] = descriptor.hand ?? ''
-      if (descriptor.thinking !== undefined && descriptor.thinking !== begun.metadata.thinking)
-        updated[`thinking:${scope}`] = descriptor.thinking
       if (
-        descriptor.max_output_tokens !== undefined &&
-        String(descriptor.max_output_tokens) !== begun.metadata.max_output_tokens
-      )
-        updated[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
-      if (
-        (hasExplicitInput || pending.length > 0) &&
-        serializedShape !== (begun.metadata.turn_shape ?? '')
-      )
-        updated[`turn_shape:${scope}`] = serializedShape
-      if (Object.keys(updated).length > 0) remoteSql.commitNext({ bind: updated })
-    }
+        existing &&
+        !keepsCrossRequestIo(existing) &&
+        existing.epoch === begun.epoch &&
+        existing.runtime.reusable &&
+        existing.runtime.memoryBytes <= retireBytes &&
+        existing.configKey ===
+          configDigest(
+            descriptor,
+            descriptor.provider ?? 'claude',
+            descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+            attachedHands,
+          )
+      ) {
+        existing.attachedHands = attachedHands
+        existing.ref.abort = new AbortController()
+        existing.ref.attachedHands = attachedHands
+        existing.ref.handVersion = Math.max(existing.ref.handVersion, attached.version)
+        existing.ref.syncedHandVersion = attached.version
+        existing.ref.env = env
+        existing.ref.stub = stub
+        if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
+        if (begun.sideband) applySideband(existing.ref, begun.sideband)
+        let deferredQueued: readonly Lease.PendingTurn[] | undefined
+        if (begun.pending_turns?.length) {
+          if (acquireOptions.deferQueued) {
+            deferredQueued = begun.pending_turns
+          } else {
+            await runQueued({
+              activeKey: key,
+              queued: begun.pending_turns,
+              ref: existing.ref,
+              remoteSql: existing.remoteSql,
+              runtime: existing.runtime,
+              scope,
+              sessionId: existing.sessionId,
+            })
+          }
+        }
+        if (descriptor.thinking !== undefined) {
+          const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
+          if (thinkingError) return { error: thinkingError }
+        }
+        existing.ref.descriptor = descriptor
+        if (begun.has_subagent_events) existing.ref.hasSubagentEvents = true
+        if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
+          existing.metadata.codex_calls = begun.metadata.codex_calls
+        existing.lastUsedAt = Date.now()
+        if (acquireOptions.active) beginUse(key, existing)
+        return { ...(deferredQueued ? { deferredQueued } : {}), session: existing }
+      }
 
-    const open = () =>
-      openRuntime({
+      await evict(key)
+      await evictOldest(retireBytes)
+
+      if (!reservation) {
+        reservation = await IsolateMemory.admit({
+          budgetBytes: isolateBudget,
+          child: acquireOptions.child !== undefined,
+          hasWorkspace: app.workspace !== false,
+          maxActive: maxConcurrentActive,
+          waitMs: acquireOptions.admitWaitMs ?? 50,
+        })
+        ownsReservation = true
+      }
+
+      const serializedShape = (() => {
+        const shape = extractTurnShape(descriptor)
+        return shape === undefined ? '' : JSON.stringify(shape)
+      })()
+      const nextMeta: Record<string, string> = {
+        ...begun.metadata,
+        authority: identity,
+        claude_orchestration: descriptor.claude_orchestration ?? 'code_mode',
+        codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
+        executor: descriptor.executor_id ?? '',
+        model_provider: descriptor.provider ?? 'claude',
+        ...(descriptor.max_output_tokens === undefined
+          ? {}
+          : { max_output_tokens: String(descriptor.max_output_tokens) }),
+        ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
+        ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
+        ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
+        ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
+        ...(serializedShape ? { turn_shape: serializedShape } : {}),
+      }
+
+      const ref: RunnerRef<E> = {
+        abort: new AbortController(),
         attachedHands,
+        cancelled: new Set(begun.sideband?.cancelled ?? []),
+        child:
+          begun.child === undefined ? undefined : (JSON.parse(begun.child) as SessionOptions.Child),
+        childAlarm: false,
+        childNotices: [...(begun.child_notices ?? [])],
+        childSpecs: new Map(),
         descriptor,
         env,
         epoch: begun.epoch,
-        ref,
+        handCancels: new Set(),
+        handPending: new Set(),
+        handVersion: attached.version,
+        syncedHandVersion: attached.version,
+        hasSubagentEvents: begun.has_subagent_events ?? false,
+        live: () => {},
+        metadata: nextMeta,
+        pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
+        published: () => {},
+        releaseHands: () => {},
         scope,
-        sessionDate,
-        sessionId: begun.session_id,
-        sql: remoteSql,
+        steerAcks: new Map(),
+        steering: new Set(),
         stub,
-      })
-    const runtime = await open()
-    let sessionRef: WarmSession<E> | undefined
-    const isolateId = IsolateMemory.register(
-      {
-        active: acquireOptions.active === true,
-        child: acquireOptions.child !== undefined,
-        evict: async () => {
-          if (sessionRef && warm.get(key) === sessionRef) {
-            await evict(key, sessionRef)
-          } else {
-            await retireRuntime(ref, runtime)
-          }
-          runtimeIsolateIds.delete(runtime)
-          IsolateMemory.unregister(isolateId)
-        },
-        hasWorkspace: app.workspace !== false,
-        lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
-        memoryBytes: () => runtime.memoryBytes,
-      },
-      reservation,
-    )
-    adoptedReservation = true
-    runtimeIsolateIds.set(runtime, isolateId)
+        takenSteers: new Set(),
+        watched: begun.sideband?.watched ?? false,
+      }
 
-    const drainDelivery = attachEventDelivery(ref, runtime, stub, scope)
-    const queued = begun.pending_turns ?? []
-    let deferredQueued: readonly Lease.PendingTurn[] | undefined
-    if (queued.length > 0) {
-      if (acquireOptions.deferQueued) {
-        deferredQueued = queued
+      const remoteSql = RemoteSql.create(() => ref.stub, {
+        epoch: begun.epoch,
+        onSideband: (sideband) => applySideband(ref, sideband),
+        readAhead: begun.read_ahead,
+        valueLimit: begun.value_limit,
+      })
+      ref.remoteSql = remoteSql
+
+      if (!initialized) {
+        remoteSql.commitNext({
+          bind: metadataBindEntries(scope, descriptor),
+          session_id: begun.session_id,
+        })
       } else {
-        await runQueued({
-          activeKey: key,
-          queued,
+        const updated: Record<string, string> = {}
+        if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? ''))
+          updated[`hand:${scope}`] = descriptor.hand ?? ''
+        if (descriptor.thinking !== undefined && descriptor.thinking !== begun.metadata.thinking)
+          updated[`thinking:${scope}`] = descriptor.thinking
+        if (
+          descriptor.max_output_tokens !== undefined &&
+          String(descriptor.max_output_tokens) !== begun.metadata.max_output_tokens
+        )
+          updated[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
+        if (
+          (hasExplicitInput || pending.length > 0) &&
+          serializedShape !== (begun.metadata.turn_shape ?? '')
+        )
+          updated[`turn_shape:${scope}`] = serializedShape
+        if (Object.keys(updated).length > 0) remoteSql.commitNext({ bind: updated })
+      }
+
+      const open = () =>
+        openRuntime({
+          attachedHands,
+          descriptor,
+          env,
+          epoch: begun.epoch,
           ref,
-          remoteSql,
-          runtime,
           scope,
+          sessionDate,
           sessionId: begun.session_id,
-        }).catch(async (error: unknown) => {
+          sql: remoteSql,
+          stub,
+        })
+      const runtime = await open()
+      let sessionRef: WarmSession<E> | undefined
+      const isolateId = IsolateMemory.register(
+        {
+          active: acquireOptions.active === true,
+          child: acquireOptions.child !== undefined,
+          evict: async () => {
+            if (sessionRef && warm.get(key) === sessionRef) {
+              await evict(key, sessionRef)
+            } else {
+              await retireRuntime(ref, runtime)
+            }
+            runtimeIsolateIds.delete(runtime)
+            IsolateMemory.unregister(isolateId)
+          },
+          hasWorkspace: app.workspace !== false,
+          lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
+          memoryBytes: () => runtime.memoryBytes,
+        },
+        reservation,
+      )
+      adoptedReservation = true
+      runtimeIsolateIds.set(runtime, isolateId)
+
+      const drainDelivery = attachEventDelivery(ref, runtime, stub, scope)
+      const queued = begun.pending_turns ?? []
+      let deferredQueued: readonly Lease.PendingTurn[] | undefined
+      if (queued.length > 0) {
+        if (acquireOptions.deferQueued) {
+          deferredQueued = queued
+        } else {
+          await runQueued({
+            activeKey: key,
+            queued,
+            ref,
+            remoteSql,
+            runtime,
+            scope,
+            sessionId: begun.session_id,
+          }).catch(async (error: unknown) => {
+            await runtime.dispose().catch(() => undefined)
+            runtimeIsolateIds.delete(runtime)
+            IsolateMemory.unregister(isolateId)
+            throw error
+          })
+          await drainDelivery.flush()
+        }
+      }
+
+      if (input.thinking !== undefined) {
+        descriptor.thinking = input.thinking as Contracts.Thinking
+        let thinkingError: Response | undefined
+        try {
+          thinkingError = await applyThinking(runtime, descriptor.thinking)
+        } catch (error) {
           await runtime.dispose().catch(() => undefined)
           runtimeIsolateIds.delete(runtime)
           IsolateMemory.unregister(isolateId)
           throw error
-        })
-        await drainDelivery.flush()
+        }
+        if (thinkingError) {
+          await runtime.dispose().catch(() => undefined)
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
+          return { error: thinkingError }
+        }
       }
-    }
 
-    if (input.thinking !== undefined) {
-      descriptor.thinking = input.thinking as Contracts.Thinking
-      let thinkingError: Response | undefined
-      try {
-        thinkingError = await applyThinking(runtime, descriptor.thinking)
-      } catch (error) {
-        await runtime.dispose().catch(() => undefined)
-        runtimeIsolateIds.delete(runtime)
-        IsolateMemory.unregister(isolateId)
-        throw error
-      }
-      if (thinkingError) {
-        await runtime.dispose().catch(() => undefined)
-        runtimeIsolateIds.delete(runtime)
-        IsolateMemory.unregister(isolateId)
-        return { error: thinkingError }
-      }
-    }
-
-    const session: WarmSession<E> = {
-      attachedHands,
-      configKey: configDigest(
-        descriptor,
-        descriptor.provider ?? 'claude',
-        descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+      const session: WarmSession<E> = {
         attachedHands,
-      ),
-      epoch: begun.epoch,
-      handVersion: ref.handVersion,
-      isolateId,
-      lastUsedAt: Date.now(),
-      metadata: nextMeta,
-      recorded: begun.recorded ?? false,
-      ref,
-      remoteSql,
-      runtime,
-      sessionDate,
-      sessionId: begun.session_id,
-      watched: ref.watched,
-    }
-    sessionRef = session
-    const prior = warm.get(key)
-    if (prior && prior !== session) await evict(key)
-    warm.set(key, session)
-    if (acquireOptions.active) beginUse(key, session)
-    else syncActive(key, session)
-    return { ...(deferredQueued ? { deferredQueued } : {}), session }
+        configKey: configDigest(
+          descriptor,
+          descriptor.provider ?? 'claude',
+          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+          attachedHands,
+        ),
+        epoch: begun.epoch,
+        handVersion: ref.handVersion,
+        isolateId,
+        lastUsedAt: Date.now(),
+        metadata: nextMeta,
+        recorded: begun.recorded ?? false,
+        ref,
+        remoteSql,
+        runtime,
+        sessionDate,
+        sessionId: begun.session_id,
+        watched: ref.watched,
+      }
+      sessionRef = session
+      const prior = warm.get(key)
+      if (prior && prior !== session) await evict(key)
+      warm.set(key, session)
+      if (acquireOptions.active) beginUse(key, session)
+      else syncActive(key, session)
+      return { ...(deferredQueued ? { deferredQueued } : {}), session }
     } finally {
       if (ownsReservation && !adoptedReservation) reservation?.release()
     }
@@ -4193,8 +4191,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   async function admitRecover(
     params: SessionParams,
   ): Promise<
-    | { admitted: false }
-    | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
+    { admitted: false } | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
   > {
     const key = warmKey(params.account, params.name, params.scope)
     const active = driving.get(key)
@@ -5215,8 +5212,7 @@ export declare namespace create {
     admitRecover?(
       params: SessionParams,
     ): Promise<
-      | { admitted: false }
-      | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
+      { admitted: false } | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
     >
     evict(account: string, name: string, options?: { deferActive?: boolean }): Promise<void>
     handleCancel(requestId: string, env: E, params: SessionParams): Promise<Response>

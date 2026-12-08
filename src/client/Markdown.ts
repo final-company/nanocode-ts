@@ -118,7 +118,7 @@ function closeInline(text: string): string {
   let codeAt = -1
   let destination = -1
   let destinationBracket = -1
-  for (let i = from; i < body.length; ) {
+  for (let i = from; i < body.length;) {
     const ch = body[i]
     if (ch === '\\') {
       i += 2

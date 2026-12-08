@@ -11,10 +11,9 @@ export function installDstHooks(): void {
   installed = true
 
   if (typeof (crypto.subtle as { timingSafeEqual?: unknown }).timingSafeEqual !== 'function') {
-    ;(crypto.subtle as { timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean }).timingSafeEqual = (
-      a: ArrayBufferView,
-      b: ArrayBufferView,
-    ) => NodeCrypto.timingSafeEqual(a, b)
+    ;(
+      crypto.subtle as { timingSafeEqual?: (a: ArrayBufferView, b: ArrayBufferView) => boolean }
+    ).timingSafeEqual = (a: ArrayBufferView, b: ArrayBufferView) => NodeCrypto.timingSafeEqual(a, b)
   }
 
   if (

@@ -729,15 +729,12 @@ function units(config: Config): Unit[] {
             {
               label: 'thinking ' + spec.megabytes + 'MBx' + spec.rounds,
               replies: [
-                ...Array.from(
-                  { length: spec.rounds - 1 },
-                  (): Model.Reply => ({
-                    inputBytes: 256,
-                    kind: 'tool',
-                    textBytes: 0,
-                    thinkingBytes: each,
-                  }),
-                ),
+                ...Array.from({ length: spec.rounds - 1 }, (): Model.Reply => ({
+                  inputBytes: 256,
+                  kind: 'tool',
+                  textBytes: 0,
+                  thinkingBytes: each,
+                })),
                 { kind: 'text', textBytes: 1024, thinkingBytes: each },
               ],
             },

@@ -1047,7 +1047,7 @@ class Writer {
   hunks(script: Change[]): Change[][] {
     const groups: Change[][] = []
     const context = this.s.context
-    for (let k = 0; k < script.length; ) {
+    for (let k = 0; k < script.length;) {
       let end = k
       while (end + 1 < script.length) {
         const top = script[end]!.line0 + script[end]!.deleted
@@ -1447,9 +1447,11 @@ const diff: CommandHandler = async (ctx) => {
     name0: string | null,
     name1: string | null,
   ): Promise<number> => {
-    if (
-      !((name0 !== null && name1 !== null) || (s.unidirectional && name1 !== null) || s.newFile)
-    ) {
+    if (!(
+      (name0 !== null && name1 !== null) ||
+      (s.unidirectional && name1 !== null) ||
+      s.newFile
+    )) {
       stdout('Only in ' + parent![name0 === null ? 1 : 0]!.name + ': ' + (name0 ?? name1) + '\n')
       return 1
     }

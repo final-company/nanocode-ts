@@ -719,7 +719,7 @@ export const sed: CommandHandler = streaming(async (ctx) => {
               last = at + (code >= 0xd800 && code <= 0xdbff ? 2 : 1)
               return true
             }
-            for (let position = 0; position <= space.length; ) {
+            for (let position = 0; position <= space.length;) {
               global.lastIndex = position
               const match = global.exec(space)
               if (!match) break

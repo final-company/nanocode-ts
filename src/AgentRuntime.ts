@@ -633,18 +633,15 @@ async function create(
     started: performance.now(),
     timings: Timing.create(),
     checkpointTimings: Timing.create(),
-    models: Array.from(
-      { length: Contracts.recentModelLimit },
-      (): Contracts.RuntimeTiming => ({
-        runtime_id: '',
-        dispatch_id: 0,
-        started_ms: 0,
-        body_read_wait_ms: 0,
-        body_reads: 0,
-        bytes: 0,
-        max_chunk_gap_ms: 0,
-      }),
-    ),
+    models: Array.from({ length: Contracts.recentModelLimit }, (): Contracts.RuntimeTiming => ({
+      runtime_id: '',
+      dispatch_id: 0,
+      started_ms: 0,
+      body_read_wait_ms: 0,
+      body_reads: 0,
+      bytes: 0,
+      max_chunk_gap_ms: 0,
+    })),
     modelCursor: 0,
     modelCount: 0,
     engine: undefined as unknown as Contracts.Engine,
@@ -1290,7 +1287,8 @@ async function create(
           if (!recover) return null
           const controller = new AbortController()
           internal.onCancel(id, () => controller.abort())
-          const recovered = (await recover(request.name, controller.signal, request.context)) ?? null
+          const recovered =
+            (await recover(request.name, controller.signal, request.context)) ?? null
           if (recovered === null) return null
           if (typeof recovered === 'object' && !Array.isArray(recovered)) {
             if ('result' in recovered) return { result: recovered.result ?? null }

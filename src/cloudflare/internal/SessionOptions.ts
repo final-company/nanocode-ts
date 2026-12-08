@@ -590,7 +590,8 @@ export function runtime<E extends App.Env>(
         if (host.blocked()) throw new Error('request authority stopped')
         const combinedSignal = combineSignals(signal, host.signal?.())
         host.dispatched()
-        const spare = host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
+        const spare =
+          host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
         if (spare) {
           host.dispatching()
           return {

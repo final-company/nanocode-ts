@@ -673,14 +673,12 @@ const tar: CommandHandler = async (ctx) => {
     wildcards || (mode[0] !== 'c' && wanted.some((name) => /[*?[]/.test(name)) && wildcards)
   const matched = new Set<string>()
   const select = (entry: TarEntry) => {
-    if (
-      !(
-        entry.type === 'file' ||
-        entry.type === 'directory' ||
-        entry.type === 'symlink' ||
-        entry.type === 'link'
-      )
-    )
+    if (!(
+      entry.type === 'file' ||
+      entry.type === 'directory' ||
+      entry.type === 'symlink' ||
+      entry.type === 'link'
+    ))
       return false
     if (excludedBy(entry.name)) return false
     if (!wanted.length) return true

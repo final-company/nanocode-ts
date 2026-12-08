@@ -63,7 +63,9 @@ const waiters = new Set<() => void>()
 const readWaiters = new Set<() => void>()
 
 export function reservationBytes(hasWorkspace: boolean): number {
-  return runtimeFloorBytes + runtimeJsOverheadBytes + (hasWorkspace ? workspaceShellOverheadBytes : 0)
+  return (
+    runtimeFloorBytes + runtimeJsOverheadBytes + (hasWorkspace ? workspaceShellOverheadBytes : 0)
+  )
 }
 
 export function estimatedBytes(entry: TrackedRuntime): number {
