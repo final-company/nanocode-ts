@@ -1882,6 +1882,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
     }
     let recovery = Arc::new(tools::Recovery::new(&config.tools));
+    {
+        let Log::Gates(gates) = log.as_ref();
+        gates.recovery(Arc::clone(&recovery), &config.session_id, model.as_str());
+    }
     shared.extend(tools::tools(config.tools));
     #[cfg(not(nanocode_gates_only))]
     if config.log_query {
