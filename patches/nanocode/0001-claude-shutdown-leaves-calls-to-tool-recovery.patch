@@ -1,4 +1,4 @@
-From a7b9b81ef68e117c767b531262f47755d8230cc3 Mon Sep 17 00:00:00 2001
+From c699f07d14b54fba943b6071fa3586970b0e5d62 Mon Sep 17 00:00:00 2001
 From: Ryan Lucia <ryan@luciaonline.net>
 Date: Thu, 19 Nov 2026 13:03:17 -0800
 Subject: [PATCH] fix(claude): leave a call a closing session stops to the
@@ -10,94 +10,97 @@ so the next runtime replays it and never reaches the host's ToolRecovery.
 When the tool runtime has a ToolRecovery, a call stopped while the
 session closes now returns TurnCancelled instead of a receipt, so settle
 releases the operation and the call stays admitted for recovery. Hosts
-without a ToolRecovery are unchanged.
+without a ToolRecovery are unchanged. The check runs before the
+effect gate abandons the call, because an abandoned call settles with
+a result in the fact log and would also never reach recovery.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/backends/claude/src/agent.rs             |  3 +++
- crates/backends/claude/src/agent/assemble.rs    |  5 +++++
- crates/backends/claude/src/agent/durable.rs     | 17 ++++++++++++++++-
- crates/backends/claude/src/claude_tools.rs      |  1 +
- .../runtime/tool-host/src/embedded/runtime.rs   |  6 ++++++
- .../runtime/tool-host/src/runtime/execution.rs  |  6 ++++++
- 6 files changed, 37 insertions(+), 1 deletion(-)
+ crates/backends/claude/src/agent.rs           |  3 +++
+ crates/backends/claude/src/agent/assemble.rs  |  5 ++++
+ crates/backends/claude/src/agent/durable.rs   | 23 +++++++++++++++----
+ crates/backends/claude/src/claude_tools.rs    |  1 +
+ .../runtime/tool-host/src/embedded/runtime.rs |  6 +++++
+ .../tool-host/src/runtime/execution.rs        |  6 +++++
+ 6 files changed, 40 insertions(+), 4 deletions(-)
 
 diff --git a/crates/backends/claude/src/agent.rs b/crates/backends/claude/src/agent.rs
-index db3781409..d62b9a74c 100644
+index 8794c80d..e2fb6105 100644
 --- a/crates/backends/claude/src/agent.rs
 +++ b/crates/backends/claude/src/agent.rs
-@@ -361,6 +361,7 @@ pub struct ClaudeTools {
-     pub(crate) code_quiet: Vec<CodeQuiet>,
-     pub(crate) nested_tools: Option<NestedToolLookup>,
-     pub(crate) recovery: Option<ToolRecovery>,
+@@ -462,6 +462,7 @@ pub struct ClaudeTools {
+         AgentHandle,
+         crate::claude_tools::InstallMode,
+     )>,
 +    pub(crate) recovers_tools: bool,
-     pub(crate) shared_catalog: Option<(nanocode_tool_host::Tools, std::path::PathBuf, AgentHandle)>,
      pub(crate) shared_tool_names: HashSet<String>,
      pub(crate) shared_shutdown: Option<ToolCleanup>,
-@@ -407,6 +408,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
-             self.code_quiet = replacement.code_quiet;
+     pub(crate) agent_bound: Vec<AgentBound>,
+@@ -508,6 +509,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
              self.nested_tools = replacement.nested_tools;
              self.recovery = replacement.recovery;
+             self.abandon = replacement.abandon;
 +            self.recovers_tools = replacement.recovers_tools;
              self.shared_catalog = replacement.shared_catalog;
              return Ok(self);
          }
-@@ -3612,6 +3614,7 @@ struct State {
-     code_only: bool,
+@@ -4175,6 +4177,7 @@ struct State {
      nested_tools: Option<NestedToolLookup>,
      recovery: Option<ToolRecovery>,
+     abandon: Option<ToolAbandon>,
 +    recovers_tools: bool,
      parallel_tools: bool,
  
      parallel_safe_tools: HashSet<String>,
 diff --git a/crates/backends/claude/src/agent/assemble.rs b/crates/backends/claude/src/agent/assemble.rs
-index 6179839ab..dbd5b5317 100644
+index d6274f1f..6bf810b6 100644
 --- a/crates/backends/claude/src/agent/assemble.rs
 +++ b/crates/backends/claude/src/agent/assemble.rs
-@@ -65,10 +65,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)>
-     let mut working_directory = None;
+@@ -114,11 +114,13 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
      let mut nested_tools = None;
      let mut recovery = None;
+     let mut abandon = None;
 +    let mut recovers_tools = false;
      if let Some(factory) = &builder.tools_factory {
          let native = factory(handle.clone())?;
          nested_tools = native.nested_tools;
          recovery = native.recovery;
+         abandon = native.abandon;
 +        recovers_tools = native.recovers_tools;
          custom_tool_search = native.custom_tool_search;
          builder.client_tool_search |= custom_tool_search;
          builder.tools.extend(native.tools);
-@@ -295,6 +297,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)>
-             code_quiet: Vec::new(),
+@@ -338,6 +340,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
              nested_tools: nested_tools.clone(),
              recovery: recovery.clone(),
+             abandon: abandon.clone(),
 +            recovers_tools,
              shared_catalog: None,
              shared_tool_names: HashSet::new(),
              shared_shutdown: None,
-@@ -306,6 +309,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)>
-         let adapted = adapter(catalog)?;
+@@ -350,6 +353,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
          nested_tools = adapted.nested_tools;
          recovery = adapted.recovery;
+         abandon = adapted.abandon;
 +        recovers_tools = adapted.recovers_tools;
-         for (mut definition, handler) in adapted.tools {
-             crate::instructions::upstream_tool(
-                 &builder.claude.model,
-@@ -583,6 +587,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)>
-         working_directory: working_directory.map(crate::environment::WorkingDirectory::new),
+         for (definition, handler) in adapted.tools {
+             if definition.name.is_empty()
+                 || !definition.input_schema.is_object()
+@@ -672,6 +676,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
          nested_tools,
          recovery,
+         abandon,
 +        recovers_tools,
          dynamic_tools: builder.dynamic_tools,
+         tools_ready: builder.tools_ready,
          tool_hooks: builder.tool_hooks,
-         server_tools: builder.server_tools,
 diff --git a/crates/backends/claude/src/agent/durable.rs b/crates/backends/claude/src/agent/durable.rs
-index a018563d5..4a0ab1357 100644
+index 33081aee..a13c883b 100644
 --- a/crates/backends/claude/src/agent/durable.rs
 +++ b/crates/backends/claude/src/agent/durable.rs
-@@ -826,6 +826,13 @@ impl State {
-         self.persistence_ready.notify_waiters();
-         settled
+@@ -1649,6 +1649,13 @@ impl State {
+             })
+             .await
      }
 +    /// A call that a closing session stops stays admitted, without a receipt, when the
 +    /// host answers interrupted calls (a `ToolRecovery` on its tools): its work may
@@ -109,35 +112,41 @@ index a018563d5..4a0ab1357 100644
      pub(super) async fn durable_tool(
          &self,
          control: (&Cursor, &Cancellation),
-@@ -931,6 +938,9 @@ impl State {
-         } else if interrupted {
-             ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
+@@ -1809,6 +1816,9 @@ impl State {
+             }
+             ContentBlock::tool_result_content(id, content, true)
          } else if cancel.is_cancelled() {
 +            if self.leaves_for_recovery() {
 +                return Err(NanocodeError::TurnCancelled);
 +            }
              unknown()
          } else if handler.is_some()
-             && let Some(unparsed) = input
-@@ -982,7 +992,12 @@ impl State {
+             && let Some((Some(raw), Some(len))) = &unparsed
+@@ -1853,10 +1863,15 @@ impl State {
          } else if let Some(handler) = handler {
              nanocode_sync::select! {
                  result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None)) => result?,
--                () = cancel.cancelled() => unknown(),
+-                () = cancel.cancelled() => match self.abandoned(id).await? {
+-                    Some(settled) => settled,
+-                    None => unknown(),
+-                },
 +                () = cancel.cancelled() => {
 +                    if self.leaves_for_recovery() {
 +                        return Err(NanocodeError::TurnCancelled);
 +                    }
-+                    unknown()
++                    match self.abandoned(id).await? {
++                        Some(settled) => settled,
++                        None => unknown(),
++                    }
 +                }
              }
          } else if self.code_only
              && name != "exec"
 diff --git a/crates/backends/claude/src/claude_tools.rs b/crates/backends/claude/src/claude_tools.rs
-index 8eccad83e..08101f020 100644
+index a93fa245..4dcb440e 100644
 --- a/crates/backends/claude/src/claude_tools.rs
 +++ b/crates/backends/claude/src/claude_tools.rs
-@@ -144,6 +144,7 @@ pub(super) fn install(
+@@ -165,6 +165,7 @@ pub(super) fn install(
      }
      let nested = Arc::clone(&runtime);
      native.nested_tools = Some(Arc::new(move |name| nested.contains(name)));
@@ -146,11 +155,11 @@ index 8eccad83e..08101f020 100644
      native.recovery = Some(Arc::new(move |name, invocation| {
          let runtime = Arc::clone(&recovery);
 diff --git a/crates/runtime/tool-host/src/embedded/runtime.rs b/crates/runtime/tool-host/src/embedded/runtime.rs
-index e174eb28a..072efc4e3 100644
+index c1b68851..4896cb0c 100644
 --- a/crates/runtime/tool-host/src/embedded/runtime.rs
 +++ b/crates/runtime/tool-host/src/embedded/runtime.rs
-@@ -650,6 +650,12 @@ impl EmbeddedToolRuntime {
-             .collect()
+@@ -742,6 +742,12 @@ impl EmbeddedToolRuntime {
+         }
      }
  
 +    /// Whether the host answers interrupted tool calls (a `ToolRecovery`).
@@ -163,10 +172,10 @@ index e174eb28a..072efc4e3 100644
          self.recovery
              .as_ref()?
 diff --git a/crates/runtime/tool-host/src/runtime/execution.rs b/crates/runtime/tool-host/src/runtime/execution.rs
-index 5f89a4cf6..232abcd71 100644
+index c3543d7f..86a2cdf9 100644
 --- a/crates/runtime/tool-host/src/runtime/execution.rs
 +++ b/crates/runtime/tool-host/src/runtime/execution.rs
-@@ -345,6 +345,12 @@ impl ToolRuntime {
+@@ -419,6 +419,12 @@ impl ToolRuntime {
          })
      }
  
