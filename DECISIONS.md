@@ -485,3 +485,9 @@
   - before: begin 200 per 200 turns, CPU 27.95 [27.1-28.35] ms, p50 19.71 ms, rows read 13.29, rows written 3.99, billed 18.85
   - after: begin 1 per 200 turns, CPU 11.9 [11.5-12.55] ms, p50 7.19 ms, rows read 1.11, rows written 1.185, billed 1.365
 - A session with an attached hand still reopens each turn. Its runtime's `remote_poll` loop belongs to the request that opened it (the worker-runner test of a hand across `/warm` and two turns times out when that runtime is reused).
+
+## 2026-12-08: pooled multi-payer plan/MPP egress, protocol translation, and MPP channel safety
+- Added host-agnostic `src/plans/Pool.ts`, `src/plans/Translate.ts`, and `src/plans/Mpp.ts` (exported from `nanocode-ts/plans`) plus Cloudflare adapter `src/plans/cloudflare/PoolEgress.ts` (exported from `nanocode-ts/plans/cloudflare`), and explicit `PLAN_SECRET` validation in `PlanVault`.
+- Why: multi-contributor apps (such as swarms) need one shared session or parallel worker fleet to load-balance concurrent calls fairly across N contributor PlanVault subscriptions (Claude, Codex, Antigravity) while bursting overflow and paid tool/infra calls onto MPP/credit, translating model IDs and wire formats (including Anthropic Messages <-> Codex Responses) and failing over mid-call on 429/401/403/402/503 without duplicating egress logic in host repos.
+- All limits come from caller-supplied `Pool.Policy` (no magic constants); `Mpp.mergeChannel` prevents concurrent voucher regression on shared channels and `Mpp.adaptiveMaxTokens` prevents low-balance upfront hold stalls.
+- Verified with `npm run check:types` (all 7 tsconfigs), `npx vp check`, `npm run build:ts`, `node --test test/plans/*.test.ts`, and `npm run dst -- --seam pool-egress --seeds 500 --timing` (500/500 seeds, 29,504 ops in 565 ms, deterministic trace `f024c2f59534`), plus `planvault`, `egress`, and `cross-provider` seams.
