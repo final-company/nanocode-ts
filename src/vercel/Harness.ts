@@ -1305,7 +1305,7 @@ export async function head(world: DriveContext['world'], sessionId: string): Pro
     known = new Map()
     successors.set(world, known)
   }
-  for (let id = sessionId; ; ) {
+  for (let id = sessionId; ;) {
     const cached = known.get(id)
     if (cached !== undefined) {
       id = cached

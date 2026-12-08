@@ -104,7 +104,7 @@ export function members(
   options: members.Options,
 ): Set<number> {
   const found = new Set([options.id])
-  for (let grown = options.subtree; grown; ) {
+  for (let grown = options.subtree; grown;) {
     grown = false
     for (const entry of listed) {
       if (entry.parent_agent_id === null || found.has(entry.agent_id)) continue

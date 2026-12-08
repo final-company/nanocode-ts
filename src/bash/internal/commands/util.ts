@@ -314,7 +314,7 @@ export async function put(ctx: CommandContext, text: string) {
     await pause(ctx)
     return
   }
-  for (let start = 0; start < text.length; ) {
+  for (let start = 0; start < text.length;) {
     let end = Math.min(text.length, start + SLICE)
     const code = text.charCodeAt(end - 1)
     if (end < text.length && code >= 0xd800 && code <= 0xdbff) end++

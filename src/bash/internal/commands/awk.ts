@@ -685,17 +685,15 @@ class Parser {
           else this.pos = save
         } else this.pos = save
         if (this.pos === save) args = this.list('', true)
-      } else if (
-        !(
-          this.is(';') ||
-          this.is('}') ||
-          this.is('>') ||
-          this.is('>>') ||
-          this.is('|') ||
-          this.peek().type === 'newline' ||
-          this.peek().type === 'eof'
-        )
-      )
+      } else if (!(
+        this.is(';') ||
+        this.is('}') ||
+        this.is('>') ||
+        this.is('>>') ||
+        this.is('|') ||
+        this.peek().type === 'newline' ||
+        this.peek().type === 'eof'
+      ))
         args = this.list('', true)
       let redirect: { op: string; target: Expr } | undefined
       if (this.is('>') || this.is('>>') || this.is('|')) {
@@ -1146,7 +1144,7 @@ function translate(source: string): string {
     small = true
     quantified = anchor = false
   }
-  for (let i = 0; i < source.length; ) {
+  for (let i = 0; i < source.length;) {
     const c = source[i]
     if (c === '\\') {
       const [value, next] = unescape(source, i + 1)
@@ -2095,7 +2093,7 @@ class Interpreter {
 
   prepare() {
     const functions = this.program.functions
-    for (let changed = true; changed; ) {
+    for (let changed = true; changed;) {
       changed = false
       for (const [name, fn] of functions) {
         if (this.asyncFns.has(name)) continue
@@ -3188,7 +3186,7 @@ class Interpreter {
     if (!text.includes('\t') && !text.includes('\n')) {
       const pieces: string[] = []
       const length = text.length
-      for (let i = 0; i < length; ) {
+      for (let i = 0; i < length;) {
         if (text.charCodeAt(i) === 32) {
           i++
           continue

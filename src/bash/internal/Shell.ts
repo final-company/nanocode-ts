@@ -1089,13 +1089,11 @@ export class Runner {
       await this.script(parse(action), io)
     } catch (error) {
       if (error instanceof ExitSignal) return error.status
-      if (
-        !(
-          error instanceof ReturnSignal ||
-          error instanceof LoopSignal ||
-          error instanceof ParseError
-        )
-      )
+      if (!(
+        error instanceof ReturnSignal ||
+        error instanceof LoopSignal ||
+        error instanceof ParseError
+      ))
         throw error
     }
     return status

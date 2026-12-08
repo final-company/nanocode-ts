@@ -163,7 +163,7 @@ function renumber(query: string): { query: string; order: number[] } | undefined
   const order: number[] = []
   let out = ''
   let next = 1
-  for (let i = 0; i < query.length; ) {
+  for (let i = 0; i < query.length;) {
     const c = query[i]!
     const close = c === "'" || c === '"' || c === '`' ? c : c === '[' ? ']' : undefined
     if (close) {

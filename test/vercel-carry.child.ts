@@ -133,7 +133,7 @@ const settled = async () => {
 
 const runs = async () => {
   const found: { carried: string[]; run: string }[] = []
-  for (let run: string | undefined = sessionId; run; ) {
+  for (let run: string | undefined = sessionId; run;) {
     const state = await agent.sessions.inspect(run).catch(() => undefined)
     const seed = state?.effects.get(Journal.batchKey(0))?.input as
       | { c?: { run: string }[] }

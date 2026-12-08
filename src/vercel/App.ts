@@ -223,7 +223,7 @@ export function create(options: create.Options) {
     ...agent.sessions,
     inspect: async (id) => agent.sessions.inspect(await head(id)),
     async send(id, ...rest) {
-      for (let run = await head(id); ; ) {
+      for (let run = await head(id); ;) {
         try {
           return await agent.sessions.send(run, ...rest)
         } catch (error) {

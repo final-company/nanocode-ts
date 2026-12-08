@@ -58,6 +58,10 @@ take upstream's change otherwise. Read `DECISIONS.md` for what came in, especial
 "Breaks": the SDK migrates session storage forward only, and some changes (the `OneLog` turn log of
 2026-11-12) leave sessions stored before them empty.
 
+The `style: format with vite-plus 1.9` commit only reformats upstream files for the formatter of
+the newer vite-plus the fork pins (its own alerts): drop it when rebasing, and run
+`npx vp check --fix` and commit the result again if `vp check` still fails.
+
 Check that every patch in `patches/nanocode/` still applies to the new `sdk-revision.json`
 (`git -C ../nanocodex apply --check ../nanocode-ts/patches/nanocode/*.patch`). Delete a patch
 once the pinned SDK includes its upstream change; re-export one that no longer applies.
