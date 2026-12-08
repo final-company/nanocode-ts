@@ -22,7 +22,8 @@ sessions pass `code_mode: false`, so `final` now follows upstream. The old branc
   across a Durable Object reset, to recover MCP calls, and to ask an interrupted approval again.
 - `patches/nanocode/` holds SDK changes this fork applies to the checkout of `sdk-revision.json`
   until upstream takes them. `0001-claude-shutdown-leaves-calls-to-tool-recovery.patch`
-  ([nanocodexyz/nanocode#1250](https://github.com/nanocodexyz/nanocode/pull/1250)): since nanocode
+  ([nanocodexyz/nanocode#1250](https://github.com/nanocodexyz/nanocode/pull/1250), closed
+  unmerged; re-exported for nanocode 4434efa): since nanocode
   9708674f4 made `Runtime::shutdown` durable, a Claude host tool call stopped by a graceful shutdown
   kept an `outcome unknown` receipt and never reached `tools.recover`; with a `ToolRecovery`
   installed, the call now stays admitted for the next runtime. The release workflow applies every
