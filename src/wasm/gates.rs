@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use nanocode::{
+    ToolRecovery,
     durability::{SessionStore, StoreError},
     gates::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
@@ -10,7 +11,7 @@ use nanocode::{
             ThinkingRetention,
         },
     },
-    tool_contract::ToolOutput,
+    tool_contract::{ToolContext, ToolOutput},
 };
 use nanocode_tool_host::{
     effects::{EffectGate, Recovered},
@@ -20,7 +21,7 @@ use nanocode_turnlog::{EffectClass, Effects};
 use nanocode_sync::Atom;
 use serde_json::value::RawValue;
 
-use super::{shard::HostShards, store::GateWorker};
+use super::{shard::HostShards, store::GateWorker, tools::Recovery};
 
 pub const CODE_MODE_TOOLS: [&str; 2] = ["exec", "wait"];
 
@@ -121,11 +122,37 @@ impl Extract for HostExtract {
     }
 }
 
-pub struct HostTools(Atom<Effects>);
+pub struct HostTools(Atom<Effects>, OnceLock<HostRecovery>);
+
+/// The host's `tools.recover`, which answers the calls a reopened gate log finds
+/// unresolved (a call a closing session stopped leaves no result for it to read).
+struct HostRecovery {
+    recovery: Arc<Recovery>,
+    session_id: String,
+    model: String,
+}
 
 impl Tools for HostTools {
     fn effect(&self, tool: &str) -> EffectClass {
         self.0.read(|effects| effects.of(tool))
+    }
+
+    fn recover_call<'a>(
+        &'a self,
+        tool: &'a str,
+        id: &'a str,
+        key: &'a Key,
+    ) -> HostFuture<'a, Result<Recovered, String>> {
+        let Some(host) = self.1.get().filter(|_| !CODE_MODE_TOOLS.contains(&tool)) else {
+            return self.recover(tool, key);
+        };
+        Box::pin(async move {
+            let context = ToolContext::new(&host.model, &host.session_id, id, &[], usize::MAX);
+            Ok(match host.recovery.recover(tool, context).await {
+                Some(output) => Recovered::Output(output),
+                None => Recovered::Unknown,
+            })
+        })
     }
 
     fn recover<'a>(
@@ -253,7 +280,7 @@ impl Gates {
         let effects = CODE_MODE_TOOLS
             .iter()
             .fold(Effects::builtin(), |e, name| e.declare(*name, EffectClass::None));
-        let tools = Arc::new(HostTools(Atom::new(effects)));
+        let tools = Arc::new(HostTools(Atom::new(effects), OnceLock::new()));
         let facts = GateFacts::new(GateConfig {
             store: store().await?,
             policy: Policy {
@@ -289,6 +316,16 @@ impl Gates {
         self.tools
             .0
             .update(|effects| effects.insert(tool.clone(), class));
+    }
+
+    /// Answers the calls this session's log finds unresolved when it opens through
+    /// the host's `tools.recover`; the first configuration's recovery holds.
+    pub(crate) fn recovery(&self, recovery: Arc<Recovery>, session_id: &str, model: &str) {
+        let _ = self.tools.1.set(HostRecovery {
+            recovery,
+            session_id: session_id.to_owned(),
+            model: model.to_owned(),
+        });
     }
 
     pub fn extract(&self, extract: Arc<dyn Extract>) -> Result<(), String> {

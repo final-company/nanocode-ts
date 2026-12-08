@@ -26,7 +26,12 @@ sessions pass `code_mode: false`, so `final` now follows upstream. The old branc
   unmerged; re-exported for nanocode 4434efa): since nanocode
   9708674f4 made `Runtime::shutdown` durable, a Claude host tool call stopped by a graceful shutdown
   kept an `outcome unknown` receipt and never reached `tools.recover`; with a `ToolRecovery`
-  installed, the call now stays admitted for the next runtime. The release workflow applies every
+  installed, the call now stays admitted for the next runtime.
+  `0002-gates-reconcile-recovers-calls-through-the-host.patch` adds `Tools::recover_call`, which
+  passes the call id: the gate log resolves the calls it finds unresolved when it opens, before a
+  backend could reach `ToolRecovery`, so without it such a call read as `outcome unknown`.
+  `src/wasm/gates.rs` answers it through the same `tool_recover` bridge op (`HostTools`, set up by
+  `src/wasm.rs` before the session's log opens). The release workflow applies every
   patch, and `scripts/wasm.mjs` fingerprints them. Before a local `node scripts/build.mjs`, apply
   them in `../nanocodex` with `git apply ../nanocode-ts/patches/nanocode/*.patch`.
 - `scripts/wasm.mjs` publishes and downloads WASM builds from this repository, and

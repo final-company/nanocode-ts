@@ -1,0 +1,35 @@
+diff --git a/crates/runtime/gates/src/effects.rs b/crates/runtime/gates/src/effects.rs
+index 37a359c..5b27ffa 100644
+--- a/crates/runtime/gates/src/effects.rs
++++ b/crates/runtime/gates/src/effects.rs
+@@ -31,6 +31,17 @@ pub trait Tools: Send + Sync {
+     ) -> HostFuture<'a, Result<Recovered, String>> {
+         Box::pin(async { Ok(Recovered::Unknown) })
+     }
++
++    /// Recovers the call `id` a reopened gate log found unresolved; hosts that answer
++    /// interrupted calls by their id override it.
++    fn recover_call<'a>(
++        &'a self,
++        tool: &'a str,
++        _id: &'a str,
++        key: &'a Key,
++    ) -> HostFuture<'a, Result<Recovered, String>> {
++        self.recover(tool, key)
++    }
+ }
+ 
+ pub trait Workspace: Send + Sync {
+diff --git a/crates/runtime/gates/src/open.rs b/crates/runtime/gates/src/open.rs
+index 047b6c3..47dbe02 100644
+--- a/crates/runtime/gates/src/open.rs
++++ b/crates/runtime/gates/src/open.rs
+@@ -400,7 +400,7 @@ impl GateSession {
+             {
+                 Recovery::NotDispatched
+             } else if tools.effect(&tool).needs_row() {
+-                match tools.recover(&tool, &open.key).await {
++                match tools.recover_call(&tool, &id, &open.key).await {
+                     Ok(Recovered::Output(output)) => extract
+                         .recovered(&output)
+                         .and_then(|json| extract.result(&json).ok())
